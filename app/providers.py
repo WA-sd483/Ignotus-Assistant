@@ -125,6 +125,21 @@ def label_for(base_url) -> str:
     return str(base_url or "").strip()
 
 
+def name_for(base_url) -> str:
+    """回显用：地址在表里 ⇒ **服务商显示名**；不在表里（自定义）⇒ **空串**。
+
+    ★专门给「接口地址」框左侧那段**只读前缀**用（`app/gui.py::PrefixComboBox`）：
+      值不在表里就返回空 ⇒ 前缀整段消失、只剩用户手输的网址。
+      **不要**在这里退回成「地址本身」—— 那会让前缀区冒出一段"能看不能改"的网址，
+      看上去就像输入框坏了。同理值空也要返回空（调用方会连带把前缀清掉）。
+    """
+    key = _norm(base_url)
+    for p in PROVIDERS:
+        if _norm(p["base_url"]) == key:
+            return p["name"]
+    return ""
+
+
 def models_for(base_url) -> list:
     """按地址取这一家的模型清单。
 

@@ -21,6 +21,7 @@ import subprocess
 import tarfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -40,8 +41,23 @@ CODE_ZIP_BYTES = 0          # codeload 是流式响应，不给 Content-Length �
 #   ⇒ 这 15 MB 要下 ~7 分钟，所以那一屏**必须显示「已下多少 MB」**，不能只给百分比。
 CODE_EST_BYTES = 15 * 1024 * 1024
 
-# 模型 4 个文件走 hf-mirror（逐文件可达且长度齐全）
+# 模型 8 个文件（5 个大权重 + 3 个配套小文件；`lid.176.bin` 不在内，见下）：**主源 + 备源**。
+#   - 主源 = **ModelScope**：2026-10-06 真下 10 MB 实测 **12.2 / 13.0 MB/s**（1.1 GB ≈ 1.5 分钟）；
+#   - 备源 = hf-mirror：当年唯一「逐文件可达」的源（github 直连下不动），但 2026-10-06 同一方法
+#     实测只有 **0.49 / 0.59 MB/s** ⇒ 1.1 GB 要 ~20 分钟（用户 2026-10-06 报「重下花了很久」的真因）。
+#   ★两个源上这 8 个文件的**字节数逐个相等**（ModelScope 的仓库文件清单对着 HF 核过）⇒
+#     `voice_model.MODEL_FILES` 那份尺寸真值对两边都成立，**不必**分两套。
+MODELSCOPE_REPO = "AI-ModelScope/GPT-SoVITS"
 HF_MODEL_BASE = "https://hf-mirror.com/lj1995/GPT-SoVITS/resolve/main"
+
+
+def modelscope_file_url(rel: str) -> str:
+    """ModelScope 的单文件下载地址（`FilePath` 要**整段 URL 编码**）。
+
+    ★`safe=""` 不能省：这些相对路径里有 `/` 和 `=`，不编码直接拼会 404。
+    """
+    return ("https://www.modelscope.cn/api/v1/models/%s/repo?Revision=master&FilePath=%s"
+            % (MODELSCOPE_REPO, urllib.parse.quote(rel, safe="")))
 # ★`lid.176.bin` **不在 hf 仓库**（实测 404）——它的真源是 `fast_langdetect` 包内置的
 #   `FASTTEXT_LARGE_MODEL_URL`（fast_langdetect/infer.py:23）。实测 len 与 voice_model.MODEL_FILES
 #   里的 131266198 **逐字节一致**。这条曾经写错过，测试里有断言钉住主机名。
@@ -170,21 +186,23 @@ def size_matches(path, expected) -> bool:
 
 
 def model_targets():
-    """模型全部所需文件的 `[{"rel", "url", "bytes"}]`（权重 + 配套小文件）。
+    """模型全部所需文件的 `[{"rel", "url", "backup", "bytes"}]`（权重 + 配套小文件）。
 
     `rel` / `bytes` **直接取自 `voice_model.required_model_files()`** —— 那是「已下载」判据的
     真值，这里绝不再抄一份（两个真值迟早会漂移）。
     ★★**必须是「全部所需」而不是「5 个大权重」**：2026-09-27 实测，只下 5 个大权重会漏掉
       `chinese-*/config.json`、`tokenizer.json` 这 4 个小文件 ⇒ `api.py` 起来就崩、没有声音，
       但「已下载」判据那边却一直是绿的。两处**同源**才不会再次劈叉。
+    ★`url` = **主源**、`backup` = 备源（`None` = 没有备源）。谁主谁备、为什么，见上面那组源常量
+      的注释与 `docs/02 §22.6.1`。
     """
     out = []
     for rel, n in voice_model.required_model_files().items():
         if rel.endswith("lid.176.bin"):
-            url = LID176_URL
+            url, backup = LID176_URL, None
         else:
-            url = "%s/%s" % (HF_MODEL_BASE, rel)
-        out.append({"rel": rel, "url": url, "bytes": n})
+            url, backup = modelscope_file_url(rel), "%s/%s" % (HF_MODEL_BASE, rel)
+        out.append({"rel": rel, "url": url, "backup": backup, "bytes": n})
     return out
 
 
@@ -769,7 +787,20 @@ class _Job:
                             "%s：%s" % (label, name))
 
             self._set(message="%s：%s" % (label, name))
-            if not download_file(t["url"], md / t["rel"], t["bytes"], on_bytes, self._cancelled):
+            ok = download_file(t["url"], md / t["rel"], t["bytes"], on_bytes, self._cancelled)
+            if not ok and not self._cancelled() and t.get("backup"):
+                # ★主源挂了 ⇒ 换备源。**换源前先丢掉上一源留下的半截**：两个源上的文件同名同大小，
+                #   跨源续传相当于把两份内容拼起来，而大小照样吻合 ⇒ `download_file` 那句「大小不对
+                #   就丢掉重来」抓不到，落成的就是 2026-09-27 那种「装完了、界面说已装好、她却一声
+                #   不吭」的静默失败（§22.5）。
+                #   ⚠️丢掉的字节**不从 `on_bytes` 里退回**：那会让进度条倒退，而 `download_file` 的
+                #   既有口径是「不倒退」；代价只是这条**罕见**路径下本段百分比虚高一点，
+                #   `min(1.0, …)` 已经夹住。
+                _unlink(Path(str(md / t["rel"]) + PART_SUFFIX))
+                self._set(message="模型主源不可用，正在换备用源：%s" % name)
+                ok = download_file(t["backup"], md / t["rel"], t["bytes"],
+                                   on_bytes, self._cancelled)
+            if not ok:
                 if self._cancelled():
                     self._finish_cancel()
                     return False

@@ -73,11 +73,11 @@ from .volume import VolumeSlider
 STATES = ("idle", "listening", "thinking", "speaking", "working")
 DISPLAY_HEIGHT = 250  # 桌宠固定显示高度（px），宽度按原图比例缩放
 
-# ---- 节能形态（桌宠「压扁」成扁平待机形态）----
-# 文件名带这个标记的贴图（如 `爱丽丝_节能.png`）**不参与普通帧循环** —— 否则它会和站姿
-# 交替闪烁；它只在节能模式下单独显示。
-POWER_SAVE_MARK = "_节能"
-# 进入 / 退出节能形态的**整体**动画时长（ms）：前半段压扁 + 变淡，后半段淡回来。
+# ---- 防遮挡形态（桌宠「压扁」成扁平待机形态）----
+# 文件名带这个标记的贴图（如 `爱丽丝_防遮挡.png`）**不参与普通帧循环** —— 否则它会和站姿
+# 交替闪烁；它只在防遮挡模式下单独显示。
+POWER_SAVE_MARK = "_防遮挡"
+# 进入 / 退出防遮挡形态的**整体**动画时长（ms）：前半段压扁 + 变淡，后半段淡回来。
 POWER_SAVE_MS = 600
 # 交换贴图发生的那个不透明度（用户指定 30%）：降到 30% 时换图，再从这里升回 100%。
 POWER_SAVE_SWAP_OPACITY = 0.30
@@ -161,7 +161,7 @@ FACE_UP = "up"
 #     教训：平台开关不能靠"记忆里的名字"，要 `hasattr` 之后**在真机上打一行日志验证**。
 #   ⚠️ 非 Windows（`sys.platform`）或真没有 `windll` ⇒ `_HAS_WIN32` 为假，整套空转。
 PETS_TOP_BAND_MS = 1500      # 看门狗周期（ms）：登录时序是随机漏的，一次重设不够，得盯着
-PETS_TOP_BAND_PS_MS = 400    # 节能态那只手亮着时的周期：手压在贴图上，掉带窗口一冒头就得抢回
+PETS_TOP_BAND_PS_MS = 400    # 防遮挡态那只手亮着时的周期：手压在贴图上，掉带窗口一冒头就得抢回
 _HAS_WIN32 = sys.platform == "win32" and hasattr(ctypes, "windll")
 
 if _HAS_WIN32:
@@ -814,7 +814,7 @@ class _PetBubble(QWidget):
     （左右 / 上下翻转，见 `bubble_side()` / `bubble_face()`）。
 
     为什么不做成桌宠窗的子控件：桌宠窗的「窗口尺寸 == 贴图尺寸」是承重不变量（`_normal_size` /
-    `_apply_window_size` / 节能变形逐帧 `move(x, 底边-h)` 全按它算），气泡要挂在贴图**外面**，
+    `_apply_window_size` / 防遮挡变形逐帧 `move(x, 底边-h)` 全按它算），气泡要挂在贴图**外面**，
     加宽窗口就得给贴图补横向偏移、那一串几何算法全得跟着改。详见 design.md 4.16 与 docs/02 14.1。
     """
 
@@ -1643,7 +1643,7 @@ class _PatPatOverlay(QWidget):
     用户口径：左键点贴图 → 按顺序显示 `抬起`（0.3s）→ `下压`（0.3s）。
 
     ⚠️ 为什么是独立顶层窗、不是 `PetWindow` 的子控件 —— 与 `_PetBubble` / `_PetToast` 同一个理由：
-    节能态下叠加图会**高出贴图窗口的顶边**（爱丽丝扁平贴图 150×100 + 手 150×113 ⇒ 顶边 −50px），
+    防遮挡态下叠加图会**高出贴图窗口的顶边**（爱丽丝扁平贴图 150×100 + 手 150×113 ⇒ 顶边 −50px），
     子控件会被父窗直接裁掉，而顶层窗想画到哪儿就画到哪儿。
 
     ⚠️ 三个属性都不能少：
@@ -1687,7 +1687,7 @@ class _PatPatOverlay(QWidget):
         self.raise_()
 
     def move_to(self, pos):
-        """只挪位置（贴图被拖动 / 节能变形时跟着走）。"""
+        """只挪位置（贴图被拖动 / 防遮挡变形时跟着走）。"""
         if self.isVisible():
             self.move(int(pos[0]), int(pos[1]))
 
@@ -1826,7 +1826,7 @@ class _ThinkingOverlay(QWidget):
     def set_scale_provider(self, fn):
         """注入缩放比例回调（`PetWindow._thinking_ratio`）—— 返回「贴图显示宽 ÷ 原图宽」。
 
-        ★为什么用回调而不是直接传值：贴图会换角色、会在站姿/节能态之间变形，比例是**变的**；
+        ★为什么用回调而不是直接传值：贴图会换角色、会在站姿/防遮挡态之间变形，比例是**变的**；
         而这个窗每帧都要用（`follow()` / `play()` 都要重算）⇒ 让它**每次来问**，别存快照。
         本窗**不** import `app.pet`（否则循环依赖），所以「怎么算」留在 `PetWindow` 里。
         """
@@ -2079,7 +2079,7 @@ class _ThinkingOverlay(QWidget):
         self._avail = QRect(avail)
         if not self.isVisible():
             return
-        # ★换角色 / 站姿↔节能态都会改比例 ⇒ 这里每次都重问一次，气泡才会跟着「缩」。
+        # ★换角色 / 站姿↔防遮挡态都会改比例 ⇒ 这里每次都重问一次，气泡才会跟着「缩」。
         self.refresh_scale()
         want = self.want_orientation()
         if want != (self._side, self._face):
@@ -2088,7 +2088,7 @@ class _ThinkingOverlay(QWidget):
             self._move_to(self._target_pos())
 
     def hide_now(self):
-        """立刻收掉（关模式 / 换角色 / 关窗 / 进节能都走这一条）。"""
+        """立刻收掉（关模式 / 换角色 / 关窗 / 进防遮挡都走这一条）。"""
         self._stop_all()
         self.hide()
 
@@ -3186,7 +3186,7 @@ class PetWindow(QWidget):
         self._base_h = height
         self._muted = False
         self._volume_before_mute = 0.5
-        # 节能形态：`_power_save` = 当前是否处于节能态；`_ps_pixmap` = 那张扁平贴图（懒加载）。
+        # 防遮挡形态：`_power_save` = 当前是否处于防遮挡态；`_ps_pixmap` = 那张扁平贴图（懒加载）。
         self._power_save = False
         self._ps_pixmap = None
         self._ps_scanned = False
@@ -3212,7 +3212,7 @@ class PetWindow(QWidget):
 
         # ---- patpat 模式（左键抚摸）----
         # 状态 + 叠加窗 + 音效。叠加窗是**独立顶层窗**（与气泡 / 状态提示同款）——
-        # 节能态下那只手会高出贴图窗口的顶边，做子控件会被父窗裁掉（见 `_PatPatOverlay`）。
+        # 防遮挡态下那只手会高出贴图窗口的顶边，做子控件会被父窗裁掉（见 `_PatPatOverlay`）。
         self._patpat = False
         self._on_patpat = lambda on: None
         self._patpat_ov = _PatPatOverlay()
@@ -3234,7 +3234,7 @@ class PetWindow(QWidget):
         self._patpat_end_timer = QTimer(self)
         self._patpat_end_timer.setSingleShot(True)
         self._patpat_end_timer.timeout.connect(self._patpat_hide)
-        # 角色贴图的形变（十九改；二十改起**按形态分两套量**：站姿 35/每侧12、节能态 20/每侧8）：
+        # 角色贴图的形变（十九改；二十改起**按形态分两套量**：站姿 35/每侧12、防遮挡态 20/每侧8）：
         # 进度 0..1，由 `_patpat_sq_anim` 平滑驱动。
         # `_patpat_sq_base` = **形变前**的 (x, y, w, h)，还原时逐像素写回。
         self._patpat_sq = 0.0
@@ -3256,7 +3256,7 @@ class PetWindow(QWidget):
         # ★2026-09-27 起第一类只剩 2 句：「今日 Token 用量」按用户要求**整项去掉**（显示不准）。
         self._thinking_api = None
         self._thinking_ov.set_content_provider(self._thinking_content)
-        # 缩放比例（贴图显示宽 ÷ 原图宽，爱丽丝 0.5）：也用回调注入 —— 换角色 / 站姿↔节能态
+        # 缩放比例（贴图显示宽 ÷ 原图宽，爱丽丝 0.5）：也用回调注入 —— 换角色 / 站姿↔防遮挡态
         # 都会改比例，气泡每次来问都是最新的（见 `_ThinkingOverlay.set_scale_provider`）。
         self._thinking_ov.set_scale_provider(self._thinking_ratio)
 
@@ -3268,7 +3268,7 @@ class PetWindow(QWidget):
         self._label = QLabel(self)
         self._label.setScaledContents(True)
         self._label.setAlignment(Qt.AlignCenter)
-        # 节能变形动画要改「贴图的不透明度」——挂在 label 上（而不是整个窗口），
+        # 防遮挡变形动画要改「贴图的不透明度」——挂在 label 上（而不是整个窗口），
         # 语义上就是用户说的「贴图不透明度降到 30%」。
         self._label_effect = QGraphicsOpacityEffect(self._label)
         self._label_effect.setOpacity(1.0)
@@ -3426,7 +3426,7 @@ class PetWindow(QWidget):
         self._on_mute = cb or (lambda m: None)
 
     def set_on_power_save(self, cb):
-        """设置节能形态切换回调，参数为 bool（**真的发生切换时**才回调一次）。
+        """设置防遮挡形态切换回调，参数为 bool（**真的发生切换时**才回调一次）。
 
         主程序用它落一条系统消息 —— 语音入口和右键菜单入口都会走到，所以提示不会漏、
         也不会重。
@@ -3434,14 +3434,14 @@ class PetWindow(QWidget):
         self._on_power_save = cb or (lambda on: None)
 
     def is_power_save(self) -> bool:
-        """当前是否处于节能形态。"""
+        """当前是否处于防遮挡形态。"""
         return self._power_save
 
     def set_on_bubble_preview(self, cb):
         """设置「显示聊天气泡」（检验开关）的回调，参数为 bool。
 
         真正把气泡叫出来 / 收起来的是主程序（它才知道要写什么预览文字），
-        这里只记状态 + 回调一次 —— 与节能形态同一套写法。
+        这里只记状态 + 回调一次 —— 与防遮挡形态同一套写法。
         """
         self._on_bubble_preview = cb or (lambda on: None)
 
@@ -3502,7 +3502,7 @@ class PetWindow(QWidget):
 
     # ---- patpat 模式（左键摸贴图）----
     # 规格见 design.md 4.10 / docs/02 §18。**与其他模式互不冲突**（用户口径「可直接打开」）：
-    # 节能态、静音模式、睡下，全都能同时开着 —— 它不改角色贴图的尺寸（形变只在点的那一下、到点弹回）。
+    # 防遮挡态、静音模式、睡下，全都能同时开着 —— 它不改角色贴图的尺寸（形变只在点的那一下、到点弹回）。
     # ★二十一改：模式开了 = 「叠那只手 + 出声」；模式关着单击**照样形变**（只是没有手、没有声音）。
 
     def set_on_patpat(self, cb):
@@ -3520,7 +3520,7 @@ class PetWindow(QWidget):
     def set_patpat(self, on: bool) -> bool:
         """开 / 关 patpat 模式。返回**是否真的发生了切换**。
 
-        ⚠️ 与节能形态（`set_power_save`）不同：这里**不做素材门禁** ——
+        ⚠️ 与防遮挡形态（`set_power_save`）不同：这里**不做素材门禁** ——
         `pet/patpat/` 缺图时也照样能把模式打开（用户口径「可直接打开」）。
         ★（二十一改）缺图**不等于「点下去没反应」**：贴图照常形变，只是不叠手、不出声
         （见 `_patpat_play` 的返回值语义）。
@@ -3577,8 +3577,8 @@ class PetWindow(QWidget):
         爱丽丝原图 300×500 → 显示 150×250 ⇒ ×0.5 → 摸摸图 300×225 显示 **150×113**；
         艾莲原图 256×256 → 显示 250×250 ⇒ ×0.9766 → **293×220**。
 
-        ⚠️ 用**站姿**宽（`_normal_w`）而不是当前窗口宽：节能态下贴图被压扁，
-        但那只手不该跟着缩小 —— 用户给节能态单独指定了落点，说明手的大小是**不变的**。
+        ⚠️ 用**站姿**宽（`_normal_w`）而不是当前窗口宽：防遮挡态下贴图被压扁，
+        但那只手不该跟着缩小 —— 用户给防遮挡态单独指定了落点，说明手的大小是**不变的**。
         """
         for state in STATES:
             frames = [pm for pm in self._frames_for(state) if not pm.isNull()]
@@ -3710,7 +3710,7 @@ class PetWindow(QWidget):
 
         ★（二十二改）这里把 **`_patpat_audio` 与 `_normal_pet_audio` 都 `stop()`** —— 它不是
         「择一停」，而是「停下时**把声音全收干净**」，保证任何时刻**最多只有一套在响**
-        （连点 / 关模式 / 换角色 / 关窗 / 切节能全走这一条）。
+        （连点 / 关模式 / 换角色 / 关窗 / 切防遮挡全走这一条）。
         """
         self._patpat_swap_timer.stop()
         self._patpat_end_timer.stop()
@@ -3723,7 +3723,7 @@ class PetWindow(QWidget):
         # ⚠️★**这里不再收思考气泡**（二十三改）：本方法在**每次单击**时都会被
         #   `_patpat_play()` 第一句调到，而思考气泡在连点时要**续着**（每 2s 换一句、
         #   不重放淡入）—— 在这儿收掉会让它闪一下、还逼着下一句立刻重新淡入。
-        #   真正要收的四个出口（关模式 / 换角色 / 切节能 / 关窗）各自显式调
+        #   真正要收的四个出口（关模式 / 换角色 / 切防遮挡 / 关窗）各自显式调
         #   `_thinking_dismiss()`，安全网没丢。
 
     def _thinking_dismiss(self):
@@ -3800,7 +3800,7 @@ class PetWindow(QWidget):
     def _sprite_natural_w(self):
         """当前形态贴图的**原图宽**（像素）—— 即素材文件里那张图的宽。
 
-        ⚠️ 走「当前形态」：站姿取状态目录里第一张的原宽，节能态取那张扁平图的原宽。
+        ⚠️ 走「当前形态」：站姿取状态目录里第一张的原宽，防遮挡态取那张扁平图的原宽。
         ★**不用 `_sprite_rect().width()`**（那是在屏显示宽，是分子不是分母）。
         """
         if self._power_save:
@@ -3830,7 +3830,7 @@ class PetWindow(QWidget):
 
         用户口径（2026-09-21 二轮）「贴图在文件夹内的原图尺寸为 300×500，但实际贴图在桌面的
         显示尺寸是按一定比例缩放后再显示的，所以我要求新添加的第二款聊天气泡也要按相同的比例
-        进行尺寸的缩小后显示」⇒ 爱丽丝 150/300 = **0.5**（站姿与节能态同值：节能图 300×200、
+        进行尺寸的缩小后显示」⇒ 爱丽丝 150/300 = **0.5**（站姿与防遮挡态同值：防遮挡图 300×200、
         显示宽仍是 150）。取不到原宽（0）⇒ 回 1.0，绝不 0。
         """
         nat = self._sprite_natural_w()
@@ -3919,13 +3919,13 @@ class PetWindow(QWidget):
         """把形变进度画到窗口上：**底边不动**、水平中心不动，只把高度压短、宽度撑宽。
 
         ⚠️ 靠 `QLabel.setScaledContents(True)` 拉伸 —— 所以**只要改窗口 + 标签的几何**，图就跟着变形
-        （节能态的「原地压扁」走的是同一条路，见 `_ps_set_geometry()`）。
+        （防遮挡态的「原地压扁」走的是同一条路，见 `_ps_set_geometry()`）。
         """
         base = self._patpat_sq_base
         if base is None:
             return
         bx, by, bw, bh = base
-        # ★按形态取量（二十改）：站姿 35/每侧12、节能态 20/每侧8。`_patpat_sq_base` 记的是**当前形态**的几何，
+        # ★按形态取量（二十改）：站姿 35/每侧12、防遮挡态 20/每侧8。`_patpat_sq_base` 记的是**当前形态**的几何，
         # 所以这里必须用**同一个形态**去算 —— 否则「压下去多少」和「顶边下沉多少」会对不上，手会跳。
         w, h = patpat_squash_size(bw, bh, progress, power_save=self._power_save)
         self._patpat_sq = float(progress)
@@ -3963,7 +3963,7 @@ class PetWindow(QWidget):
         """贴图动了 / 变形了：那只手跟着走（只看模式与当前贴图矩形，与别的模式无关）。
 
         ⚠️ 形变期间**用「无形变」的贴图矩形算落点**，再单独给 y 加上下沉量 —— 否则
-        `sprite.x()` 会跟着窗口左边界左移（站姿 12px / 节能态 8px），手就**横着挪一下**了（用户口径
+        `sprite.x()` 会跟着窗口左边界左移（站姿 12px / 防遮挡态 8px），手就**横着挪一下**了（用户口径
         「除高度随着下层贴图往下降之外不要有其他改变」）。
         """
         if not self._patpat_ov.is_shown():
@@ -4039,7 +4039,7 @@ class PetWindow(QWidget):
         """挂一条状态提示：`待机中`（**带点 = 常驻**，一直挂着）/ `休眠中`（**瞬态**，2s 后淡出）；
         `text` 为空 = 收起。
 
-        「待机中」之所以常驻：关掉主界面、又是节能形态（贴图不换帧）时，抬眼就能看出她在等你下指令；
+        「待机中」之所以常驻：关掉主界面、又是防遮挡形态（贴图不换帧）时，抬眼就能看出她在等你下指令；
         `休眠中` 只是一次状态播报，报完就走（design.md 4.17）。
         """
         self._toast.set_state(text, dots=dots)
@@ -4082,7 +4082,7 @@ class PetWindow(QWidget):
     def _sprite_rect(self) -> QRect:
         """贴图在屏幕上的矩形。
 
-        取 `_label` 的 geometry，而不是 `_base_w/_base_h`：节能变形期间窗口每帧都在变高，
+        取 `_label` 的 geometry，而不是 `_base_w/_base_h`：防遮挡变形期间窗口每帧都在变高，
         `_base_*` 要到动画中点才更新，只有 `_label` 的 geometry 每一帧都是当前值。
         """
         g = self._label.geometry()
@@ -4150,7 +4150,7 @@ class PetWindow(QWidget):
     def set_pet_dir(self, pet_dir: Path):
         self.pet_dir = Path(pet_dir)
         self._frames = {}
-        # 节能贴图按角色缓存 → 换角色必须重扫
+        # 防遮挡贴图按角色缓存 → 换角色必须重扫
         self._ps_pixmap = None
         self._ps_scanned = False
         # patpat 那只手也在角色目录**旁边** → 换角色同样要重扫（并把手收掉，别留上一个角色的）
@@ -4162,7 +4162,7 @@ class PetWindow(QWidget):
         if self._ps_anim is not None:      # 变形动画途中换角色：直接停下，别让它改新角色的尺寸
             self._ps_anim.stop()
             self._ps_anim = None
-        # 新角色没有节能贴图（如 Ellen）→ 安静地退出节能，免得卡在一张不属于它的图上
+        # 新角色没有防遮挡贴图（如 Ellen）→ 安静地退出防遮挡，免得卡在一张不属于它的图上
         if self._power_save and self._power_save_pixmap() is None:
             self._power_save = False
         self._label_effect.setOpacity(1.0)
@@ -4176,11 +4176,11 @@ class PetWindow(QWidget):
     # ---- 帧加载与播放 ----
     @staticmethod
     def _is_power_save_file(f: Path) -> bool:
-        """带 `_节能` 标记的贴图是**节能形态专用图**，不进普通帧循环。"""
+        """带 `_防遮挡` 标记的贴图是**防遮挡形态专用图**，不进普通帧循环。"""
         return POWER_SAVE_MARK in f.stem
 
     def _files_in(self, state) -> list:
-        """某个状态目录下的贴图（已剔掉节能形态专用图）。"""
+        """某个状态目录下的贴图（已剔掉防遮挡形态专用图）。"""
         d = self.pet_dir / state
         if not d.exists():
             return []
@@ -4212,9 +4212,9 @@ class PetWindow(QWidget):
         return singles
 
     def _power_save_pixmap(self):
-        """**节能形态**那张贴图：先看 `idle/`，没有就扫其余状态目录；只扫一次。
+        """**防遮挡形态**那张贴图：先看 `idle/`，没有就扫其余状态目录；只扫一次。
 
-        返回 `QPixmap`，该角色没有这张图时返回 `None`（此时不进节能形态）。
+        返回 `QPixmap`，该角色没有这张图时返回 `None`（此时不进防遮挡形态）。
         """
         if not self._ps_scanned:
             self._ps_scanned = True
@@ -4244,10 +4244,10 @@ class PetWindow(QWidget):
         return self._fallback_w, self._fallback_h
 
     def _power_save_size(self):
-        """**节能形态**的显示尺寸：**宽度与站姿相同**，高度按它自己的比例（所以明显更扁）。
+        """**防遮挡形态**的显示尺寸：**宽度与站姿相同**，高度按它自己的比例（所以明显更扁）。
 
-        用户要求「原贴图高度被逐渐压短至节能贴图的高度」—— 节能图 300×200、站姿 300×500，
-        宽度不变 → 高度 250 压到 100。宽度不变也保证了横向占地不扩大（节能的本意是少挡视线）。
+        用户要求「原贴图高度被逐渐压短至防遮挡贴图的高度」—— 防遮挡图 300×200、站姿 300×500，
+        宽度不变 → 高度 250 压到 100。宽度不变也保证了横向占地不扩大（防遮挡的本意是少挡视线）。
         """
         pm = self._power_save_pixmap()
         if pm is None or pm.isNull() or pm.width() <= 0:
@@ -4256,13 +4256,13 @@ class PetWindow(QWidget):
         return w, max(1, round(w * pm.height() / pm.width()))
 
     def _current_frame(self):
-        """当前该显示的那一帧（节能形态退出时用它换回去）。"""
+        """当前该显示的那一帧（防遮挡形态退出时用它换回去）。"""
         if self._play_frames:
             return self._play_frames[self._index % len(self._play_frames)]
         return QPixmap()
 
     def _resize_to_frame(self):
-        """锁定显示尺寸：普通形态按站姿算；节能形态用那张扁平图自己的尺寸。"""
+        """锁定显示尺寸：普通形态按站姿算；防遮挡形态用那张扁平图自己的尺寸。"""
         self._normal_w, self._normal_h = self._normal_size()
         ps = self._power_save_size()
         if self._power_save and ps is not None:
@@ -4291,8 +4291,8 @@ class PetWindow(QWidget):
         else:
             self._play_frames = self._frames_for(state)
         if self._power_save:
-            # 节能形态是**静态**的：只记住该播哪套帧（退出节能时从这里恢复），
-            # 贴图与帧动画一律不动 —— 否则一说话就跳回站姿，节能白做。
+            # 防遮挡形态是**静态**的：只记住该播哪套帧（退出防遮挡时从这里恢复），
+            # 贴图与帧动画一律不动 —— 否则一说话就跳回站姿，防遮挡白做。
             self._timer.stop()
             return
         if self._play_frames:
@@ -4304,14 +4304,14 @@ class PetWindow(QWidget):
             self._timer.stop()
             self._label.clear()
 
-    # ---- 节能形态 ----
+    # ---- 防遮挡形态 ----
 
     def set_power_save(self, on: bool, animate: bool = True) -> bool:
-        """进入 / 退出节能形态。返回**是否真的发生了切换**。
+        """进入 / 退出防遮挡形态。返回**是否真的发生了切换**。
 
         用户指定的动画（整体 `POWER_SAVE_MS`，前后各一半）：
-        - **进入**：站姿高度逐渐压短到节能图的高度（300×500→宽度不变→250→100），
-          同时不透明度 100%→30%；降到 30% 时换成节能图，再从 30% 升回 100%。
+        - **进入**：站姿高度逐渐压短到防遮挡图的高度（300×500→宽度不变→250→100），
+          同时不透明度 100%→30%；降到 30% 时换成防遮挡图，再从 30% 升回 100%。
         - **退出**：反过来 —— 先淡到 30%、换回站姿，再一边拉高一边淡回 100%。
         整个过程**底边不动**（原地压扁，而不是往上缩）。
         """
@@ -4319,11 +4319,11 @@ class PetWindow(QWidget):
         if on == self._power_save:
             return False
         if on and self._power_save_pixmap() is None:
-            return False                      # 该角色没有节能贴图 → 保持原样
-        # ★patpat 的形变与节能变形**都改窗口几何**，同时跑会互相覆盖 ——
-        # 先把它收掉（几何还原到「切节能之前」），再让节能动画从那儿开始。
+            return False                      # 该角色没有防遮挡贴图 → 保持原样
+        # ★patpat 的形变与防遮挡变形**都改窗口几何**，同时跑会互相覆盖 ——
+        # 先把它收掉（几何还原到「切防遮挡之前」），再让防遮挡动画从那儿开始。
         self._patpat_stop()
-        # 进 / 出节能态贴图尺寸变了，第二款气泡的缩放要重来 ⇒ 当场收掉（下次单击按新尺寸弹）。
+        # 进 / 出防遮挡态贴图尺寸变了，第二款气泡的缩放要重来 ⇒ 当场收掉（下次单击按新尺寸弹）。
         self._thinking_dismiss()
         self._power_save = on
         self._ps_swapped = False
@@ -4333,7 +4333,7 @@ class PetWindow(QWidget):
             self._ps_mid_w, self._ps_mid_h = ps
             self._ps_to_w, self._ps_to_h = ps
         else:
-            self._ps_mid_w, self._ps_mid_h = self._base_w, self._base_h   # 此刻基准 = 节能尺寸
+            self._ps_mid_w, self._ps_mid_h = self._base_w, self._base_h   # 此刻基准 = 防遮挡尺寸
             self._ps_to_w, self._ps_to_h = self._normal_w, self._normal_h
         self._ps_bottom = self.y() + self.height()
         self._timer.stop()                    # 变形期间冻结帧动画
@@ -4361,7 +4361,7 @@ class PetWindow(QWidget):
     def _ps_apply(self, value):
         """变形动画的每一帧：压扁 / 拉高 + 淡出 / 淡入，中点换贴图。
 
-        两个方向可以共用一套算式：交换点的高度恒为**节能图的高度**（`_ps_mid_h`）——
+        两个方向可以共用一套算式：交换点的高度恒为**防遮挡图的高度**（`_ps_mid_h`）——
         进入时它是「压短的终点」，退出时它就是起点（还没开始拉高）。
         """
         p = max(0.0, min(1.0, float(value)))
@@ -4406,7 +4406,7 @@ class PetWindow(QWidget):
             self._label.setPixmap(self._current_frame())
 
     def _ps_finished(self):
-        """变形结束：落到终态尺寸，恢复帧动画（节能形态不播帧）。"""
+        """变形结束：落到终态尺寸，恢复帧动画（防遮挡形态不播帧）。"""
         self._ps_anim = None
         self._base_w, self._base_h = self._ps_to_w, self._ps_to_h
         self._ps_set_geometry(self._base_w, self._base_h)
@@ -4468,7 +4468,7 @@ class PetWindow(QWidget):
         self._press_moved = False
         self._drag = None
         self._dragging = False
-        # 释放后恢复帧动画（若当前状态有动画；节能形态是静态的，不恢复）
+        # 释放后恢复帧动画（若当前状态有动画；防遮挡形态是静态的，不恢复）
         if self._play_frames and not self._power_save:
             self._timer.start()
         if clicked:
@@ -4506,9 +4506,9 @@ class PetWindow(QWidget):
         """构造右键弹窗（**只构造，不弹**）。
 
         与 `MainWindow._build_pencil_menu()` 同一套作法：`run()` 是模态阻塞的，拆开后冒烟测试才能
-        拿到弹窗逐行断言。自上而下：**音量条 → 分隔线 → 切换 → 分隔线 → 节能模式 → patpat模式 →
-        桌宠固定 → 主界面 / 设置 / 退出**（十七改前是「节能模式 → 显示聊天气泡」，
-        2026-09-20 在节能模式下面插了「patpat模式」，2026-09-22 又在它下面插了「桌宠固定」——
+        拿到弹窗逐行断言。自上而下：**音量条 → 分隔线 → 切换 → 分隔线 → 防遮挡模式 → patpat模式 →
+        桌宠固定 → 主界面 / 设置 / 退出**（十七改前是「防遮挡模式 → 显示聊天气泡」，
+        2026-09-20 在防遮挡模式下面插了「patpat模式」，2026-09-22 又在它下面插了「桌宠固定」——
         三个都是「模式 / 行为」类开关，排在一起。★2026-09-28：检验用的「显示聊天气泡」**下架**
         （用户口径：实际使用时不需要，它只用来核对气泡显示与样式）—— 代码留着，要用时解注即可）。
 
@@ -4529,12 +4529,12 @@ class PetWindow(QWidget):
         menu.add_separator()
         menu.add_item("切换", submenu=self._build_switch_menu())
         menu.add_separator()
-        # 节能模式：勾选项直接反映当前状态（语音入口与这里共用 pet 内部那套落地逻辑）
-        menu.add_item("节能模式", checkable=True, checked=self._power_save,
+        # 防遮挡模式：勾选项直接反映当前状态（语音入口与这里共用 pet 内部那套落地逻辑）
+        menu.add_item("防遮挡模式", checkable=True, checked=self._power_save,
                       enabled=self._power_save or self._power_save_pixmap() is not None,
                       on_trigger=self.toggle_power_save)
         # patpat 模式（2026-09-20）：左键抚摸贴图。**不做素材门禁** —— 用户口径「可直接打开」，
-        # 与节能模式那一行的 `enabled=` 刻意不同（缺图时开着也只是点了没反应，不是不能开）。
+        # 与防遮挡模式那一行的 `enabled=` 刻意不同（缺图时开着也只是点了没反应，不是不能开）。
         menu.add_item("patpat模式", checkable=True, checked=self._patpat,
                       on_trigger=self.toggle_patpat)
         # 桌宠固定（2026-09-22）：勾选项，开着 = 贴图**不能被拖动**（只锁「拖」，

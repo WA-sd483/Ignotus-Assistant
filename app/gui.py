@@ -64,9 +64,12 @@ DLG_BTN_GHOST_HOVER = "#F1F5F9"
 DLG_BTN_RUN_TEXT = "立刻执行"       # 通用文案：关机 / 重启 / 注销…都用它
 DLG_BTN_CANCEL_TEXT = "取消"
 
-from .config import (DEFAULT_BASE_URL, DEFAULT_MODEL, apis_for, current_api_name,
-                     get_current_api, is_role_switchable, resolve_persona_text, role_keys,
-                     save_config, set_current_api)
+from .config import (DEFAULT_BASE_URL, DEFAULT_MODEL, PET_SIDES, apis_for, current_api_name,
+                     get_current_api, is_role_switchable, pet_default_side, resolve_persona_text,
+                     role_keys, save_config, set_current_api)
+# ★PET_SIDES / pet_default_side：桌宠「角色默认位置」的**唯一入口**（2026-10-06 第十四批 `rev57`）——
+#   界面那一行显示哪个侧别、main.py 往哪儿落位都走它，谁都不许自己
+#   `cfg["general"].get("pet_default_side")`（脏值的归一化只写在 config 里那一处）。
 # ★is_role_switchable：角色的可切换性真值（docs/02 §24）
 # ★resolve_persona_text：人设取值的**唯一入口**（「查看」弹窗用它，别再自己读文件；docs/02 §25.17）
 # ★apis_for / current_api_name / get_current_api / role_keys / set_current_api：API 现在是
@@ -231,14 +234,16 @@ class HoverComboBox(QComboBox):
             "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; "
             f"width:30px; height:30px; border:none; border-radius:15px; background:{bg}; margin-right:0; }}"
             f"QComboBox::down-arrow {{ image:url({_ARROW_GRAY}); width:15px; height:15px; }}"
-            # ★可编辑下拉（`setEditable(True)`，2026-10-02「添加 API」的地址/模型下拉）
-            #   内部自带一个 `QLineEdit`。卡片弹窗那套样式里有一条**裸的** `QLineEdit{…}`
-            #   （胶囊底 + 描边，`_CARD_EDIT_QSS`）—— 一旦它命中内部那个编辑框，就会出现
-            #   「胶囊里再套一个胶囊」的双层边框。这里把它抹平（后代选择器比裸标签更具体，
-            #   优先级更高）。★非可编辑的 combo 内部没有编辑框，这条对它们是空转。
-            "QComboBox QLineEdit { background:transparent; border:none; padding:0; color:#334155; }"
+            # ★★想让内部那个编辑框"扁平化 + 深色字"，**不要**在这里写
+            #   `QComboBox QLineEdit { … }` —— 实测这类**后代选择器对 combo 内部的编辑框
+            #   不生效**（2026-10-03：那条规则写着、看着像生效，其实 `color` 一点没吃上，
+            #   编辑框一直在用**系统调色板**的 `Text` 色 ⇒ 深色主题下就是"浅底白字"，
+            #   肉眼几乎看不见；同期靠"直接设在 lineEdit 上"的对照图才现形）。
+            #   正确做法见 `setEditable()`。
+            # ★下拉弹层也补一个 `color`：它是独立窗口，样式继承过来，不写就同样吃系统色。
             "QComboBox QAbstractItemView { background:#FFFFFF; border:1px solid #7DD3FC; "
-            "border-radius:8px; selection-background-color:#E6F1FB; selection-color:#0C447C; }"
+            "border-radius:8px; color:#334155; "
+            "selection-background-color:#E6F1FB; selection-color:#0C447C; }"
         )
 
     def setEditable(self, editable: bool):
@@ -247,6 +252,32 @@ class HoverComboBox(QComboBox):
         #   而 `__init__` 里那次 `_apply_hover(0.0)` 跑在 `setEditable` **之前** ——
         #   不在这里补一次，可编辑的那些会一直顶着"非可编辑"的 30px 白留白。
         self._apply_hover(self._hover)
+        self._style_line_edit()
+
+    # ★内部编辑框（combo 自带那个 `QLineEdit`）的"抹平 + 上色"。
+    #   `background/border/padding`：抹掉卡片样式里那条**裸的** `QLineEdit{…}`
+    #   （胶囊底 + 描边，`_CARD_EDIT_QSS`）命中内部编辑框造成的「胶囊套胶囊」；
+    #   `color`：不吃系统调色板 ⇒ 深色主题下不会再"浅底白字"。
+    _LINE_EDIT_QSS = "background:transparent; border:none; padding:0; color:#334155;"
+
+    def _style_line_edit(self):
+        """给内部编辑框抹平 + 上色。`lineEdit()` 随 editable 开关创建 / 销毁，故每次都要调。
+
+        ★★**光在 `setEditable()` 里设不够，必须在 `showEvent()` 里再补一次** —— 实测
+          （2026-10-03）：构造期设下去的 `color` 会被**弹窗级样式表**（`ApiFormDialog.__init__`
+          末尾那次 `setStyleSheet(_CARD_…_QSS)`）在解析时**丢掉**，编辑框又回到**系统调色板**
+          的 `Text` 色 ⇒ 深色主题下就是"浅底白字"，网址基本看不见（而同一个颜色在控件**显示
+          之后**再设就生效 ⇒ 问题只在时机；同一批里"模型名"那个下拉碰巧看着正常，是因为
+          它在弹窗样式表之前就被设过、没被冲掉，纯属运气）。
+          ★别改用 `setPalette()` 绕 —— 实测同样被吃掉（读回仍是 `#ffffff`）。
+        """
+        le = self.lineEdit()
+        if le is not None:
+            le.setStyleSheet(self._LINE_EDIT_QSS)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._style_line_edit()
 
     def _dropdown_rect(self) -> QRect:
         s = self._DROPDOWN_SIZE
@@ -305,6 +336,152 @@ class HoverComboBox(QComboBox):
         super().hidePopup()
         self._pressed = False
         self._update_hover_state(self.mapFromGlobal(QCursor.pos()))
+
+
+class PrefixComboBox(HoverComboBox):
+    """左侧带一段「只读前缀」的可编辑下拉（2026-10-03：「添加 / 编辑 API」的接口地址框）。
+
+    外观：`[ DeepSeek · ][ https://api.deepseek.com            ▾ ]`
+           └─只读、不可选─┘└─────── 可编辑的网址 ───────┘
+
+    ★★**前缀是浮在编辑框里的 `QLabel`，不是「文本里受保护的一段」** —— 这是刻意的：
+      若改用事件过滤器去守文本里的前缀，就得挡键盘、退格、全选删除、粘贴、拖选、
+      Home/End、右键菜单……漏掉任何一条都能把它改掉，而且**不会报错**（用户报的就是
+      「网址可编辑」而前缀不该动）。做成独立控件之后鼠标根本落不到那段文字上 ——
+      「不可编辑」是**结构上**成立的，不依赖任何判断；点前缀区也不会把光标放进编辑框。
+
+    ★数据口径（与 `ApiFormDialog.get()` 配套）：
+      - 编辑框里的文本**只放值本身**（纯网址）⇒ `currentText()` 直接就是干净的值；
+      - 下拉**候选项**照样显示 `服务商名 · 地址`（那是给人挑的），从列表里选一项后 Qt 会把
+        整行塞进编辑框 ⇒ 由 `strip_fn` 当场剥成纯值（见 `_on_text_changed`）。
+
+    prefix_fn: 值 → 前缀文字（空串 = 不显示前缀）。给地址用的是 `providers.name_for`。
+    strip_fn : 文本 → 值（把「名 · 地址」剥成「地址」）。给地址用的是 `providers.base_url_of`。
+
+    ★★**方向必须是「值 → 前缀」**（不能反过来）：用户手输网址时前缀要自动跟着变
+      （输了 moonshot 的地址就该显示「Kimi ·」）⇒ 唯一真值只能是**编辑框里的值**；
+      前缀永远是它的**派生显示**。用户口径：「要能自动识别右侧网址对应的模型名称」
+      「左侧的…在右侧为空时自动清空」。
+    """
+
+    GAP = 6          # 前缀文字与编辑区文字之间的间距（px）
+
+    def __init__(self, prefix_fn=None, strip_fn=None, separator=providers.SEP, parent=None):
+        super().__init__(parent)
+        self._prefix_fn = prefix_fn or (lambda _v: "")
+        self._strip_fn = strip_fn or (lambda t: t)
+        self._separator = str(separator or "")
+        self._prefix_lbl = None
+        self._prefix_raw = ""        # 上一次的前缀**原文**（不含分隔符）；resize / show 重排用它
+        self._normalizing = False
+        # ★构造期这次 `setEditable(True)` 要**跳过**下面 `setEditable` 里那段「切回来重刷前缀」
+        #   —— 此刻还没有候选项、`currentText()` 是空串，走一遍只会白建一个空 label。
+        #   真正需要重刷的是**运行期**再打开这个开关的那条路（见 `setEditable`）。
+        self._fn_ready = False
+        self.setEditable(True)
+        self._fn_ready = True
+        # ★与卡片里另外那个下拉同口径：不带它，「回车 = 确认」那一击会把编辑框里的字
+        #   **插进候选项列表**（越用越脏、且存不下来，最难查）。
+        self.setInsertPolicy(QComboBox.NoInsert)
+        self.currentTextChanged.connect(self._on_text_changed)
+
+    # ---------- 前缀 ----------
+
+    def _ensure_label(self):
+        """懒建前缀 label。★必须等 `lineEdit()` 存在（它由 Qt 随 `setEditable` 创建/销毁）。"""
+        if self._prefix_lbl is not None:
+            return self._prefix_lbl
+        le = self.lineEdit()
+        if le is None:
+            return None
+        lbl = QLabel(le)
+        lbl.setStyleSheet("background:transparent; color:#334155;")
+        lbl.setFont(le.font())          # 字号跟编辑框一致，否则两段文字会不一样高
+        lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        # ★★`parent` 已经显示时，新建的子控件**默认是隐藏的** —— 不显式 `show()` 就永远看不见，
+        #   而且不报任何错（2026-10-03 探针实测踩过：查 `isVisible()` 才发现）。
+        lbl.show()
+        self._prefix_lbl = lbl
+        return lbl
+
+    def prefix_text(self) -> str:
+        """当前前缀文字（没有前缀 ⇒ 空串）。守卫 / 测试用。"""
+        return self._prefix_lbl.text() if self._prefix_lbl is not None else ""
+
+    def _apply_prefix(self, text: str):
+        """把前缀设成 `text + 分隔符`（如「DeepSeek ·」），并把编辑框的文字起点让到它右边。
+
+        ★★`text` 永远是**服务商名原文**（不含分隔符）—— **别**把 `prefix_text()` 的结果喂回来：
+          那样每调一次就多叠一个「 · 」（2026-10-03 实测踩过：`resize` 与 `show` 各来一次，
+          前缀变成「DeepSeek ·  ·  · 」）。重排要刷新的是**几何**，所以原文另存
+          `self._prefix_raw`，由 `resizeEvent` / `showEvent` 拿它来重设。
+        """
+        raw = str(text or "")
+        self._prefix_raw = raw
+        # ★分隔符是**前缀的一部分**（用户口径里的那个「·」），没有前缀时整段消失
+        label_text = f"{raw}{self._separator}" if raw else ""
+        lbl = self._ensure_label()
+        le = self.lineEdit()
+        if lbl is None or le is None:
+            return
+        lbl.setText(label_text)
+        w = lbl.sizeHint().width() if label_text else 0
+        lbl.setGeometry(0, 0, w, le.height())       # 高度跟编辑框 ⇒ 自动垂直居中
+        # ★让位：文字从 label 右边 GAP 像素处开始；**没有前缀时必须归零**，
+        #   否则会白留一块空白（用户会以为输入框缩水了）。
+        le.setTextMargins((w + self.GAP) if label_text else 0, 0, 0, 0)
+
+    def _sync_prefix(self, value: str):
+        self._apply_prefix(self._prefix_fn(str(value or "").strip()))
+
+    def _on_text_changed(self, text: str):
+        t = str(text)
+        value = self._strip_fn(t)
+        # 从列表里选 / 键盘切项 ⇒ Qt 塞进来的是「服务商名 · 地址」，这里剥成纯值。
+        # ★用 `_normalizing` 防递归：`setEditText()` 会再发一次本信号，第二次进来时
+        #   `value == t`，直接走下面的前缀同步即可（幂等）。
+        if value != t and not self._normalizing:
+            self._normalizing = True
+            try:
+                self.setEditText(value)
+            finally:
+                self._normalizing = False
+        self._sync_prefix(value)
+
+    # ---------- 几何 ----------
+
+    def setEditable(self, editable: bool):
+        super().setEditable(editable)
+        # ★`lineEdit()` 是 Qt 随 editable 开关**创建 / 销毁**的 —— 旧的 label 作为它的子控件
+        #   会一起消失，引用必须清掉，否则下次拿到的是一块已销毁的对象。
+        self._prefix_lbl = None
+        if not getattr(self, "_fn_ready", False):
+            return                      # 构造期那次：函数刚就位、还没有候选项，交给后续流程
+        # ★★**运行期**再打开 editable 时必须主动补一次（2026-10-03 探针实测，两件事都得补）：
+        #   ① `lineEdit()` 是**新建的** ⇒ 前缀 label 得重建；不补就一直是空的（看着像前缀丢了，
+        #      而且这条路径下"父控件已经显示"，新建的子控件**默认隐藏**，`_ensure_label()` 里
+        #      那句 `show()` 正是为它准备的）；
+        #   ② 新编辑框里躺着的是**候选项整行**（「名 · 地址」）—— Qt 重建 `lineEdit()` 时是把
+        #      item 文本塞进去的，而且**不发 `currentTextChanged`** ⇒ 不在这里剥壳，界面上就
+        #      留着一段带前缀的脏文本（用户一确认，"名 · 地址"整行差点原样存进配置）。
+        value = self._strip_fn(self.currentText())
+        if value != self.currentText():
+            self.setEditText(value)
+        self._sync_prefix(value)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # 编辑框高度变了 ⇒ label 的高度与"让位"都要跟着重算（`_apply_prefix` 是幂等的）。
+        # ★喂**原文**（`_prefix_raw`），不要喂 `prefix_text()`（那样会越叠越长，见其文档）。
+        if self._prefix_lbl is not None:
+            self._apply_prefix(self._prefix_raw)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        # ★首次显示时才真正完成布局、`lineEdit().height()` 才有值 —— 前缀 label 若在
+        #   `addItem` 阶段就建好了（那时高度还是 0），不在这里补一次就会**高度为 0 ⇒ 看不见**。
+        if self._prefix_lbl is not None:
+            self._apply_prefix(self._prefix_raw)
 
 
 # ========== 嵌入面板 ==========
@@ -979,27 +1156,86 @@ def _status_dot(level: str) -> QLabel:
     return dot
 
 
+def _blend_hex(c1: str, c2: str, t: float) -> str:
+    """两色按 `t` 插值（0 → `c1`，1 → `c2`）成 `#RRGGBB`。
+
+    ★自检卡那条「灰 → 定案色」的逐条点亮用的就是它（`_CheckRow.set_reveal`）；`t` 会先夹到
+      [0,1]，调用方不必自己防越界。
+    """
+    t = 0.0 if t < 0 else (1.0 if t > 1 else float(t))
+    a, b = QColor(c1), QColor(c2)
+    return "#%02X%02X%02X" % (
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+    )
+
+
+def _wrap_ignored(lbl: QLabel) -> QLabel:
+    """把一个多行 `QLabel` 设成「换行 + 横向策略 `Ignored`」（**不顶宽容器**）。
+
+    ★不换行的长文本会把滚动区的 body 最小宽度顶到视口之外，右边一截被裁掉
+      （`_SettingRow` / `presetFieldBox` 都踩过）；★改策略时**基于现有 policy 改** ——
+      `setWordWrap` 带上的 `heightForWidth` 标志不能丢，别 `setSizePolicy(新对象)`。
+    """
+    lbl.setWordWrap(True)
+    pol = lbl.sizePolicy()
+    pol.setHorizontalPolicy(QSizePolicy.Ignored)
+    lbl.setSizePolicy(pol)
+    return lbl
+
+
+# 引导卡里那两件事各「去哪设置」——`health.Check.key` → (落点页, 顺带要展开的分组名)。
+# ★这张表落在 gui 里、**不进 `health.py`**：页索引（`MainWindow.PAGE_*`）与分组 key
+#   （`PermPanel._collapsible_group(key)`）都是**界面约定**，诊断内核只管判据（§32.1）。
+_FIRST_RUN_TARGETS = {
+    "api": (health.PAGE_API, None),
+    "whitelist": (health.PAGE_PERMISSIONS, "dirs"),
+}
+
+# 自检卡里**失败项**那颗「跳转」的去向（2026-10-06 第十四批 `rev57`）——
+# `health.Check.key` → (落点页, 顺带要展开的分组名)，与上面的 `_FIRST_RUN_TARGETS` 并列同源：
+#   api       ⇒ 管理 API 页
+#   whitelist ⇒ 权限管理页 + 展开「可操作目录/文件夹」（与引导卡那条**同一个落点**）
+#   tts       ⇒ 通用设置（「语音模型」那一组）
+# ★表里**没有的 key 一律不挂按钮**：当前只有 `asr`（麦克风初始化失败）—— 它没有对应的设置开关，
+#   「跳到一个没有相关控件的页面」比不给按钮更误导。★`health.Check` **不加** `page` 字段：
+#   页索引是界面约定，诊断内核只管判据（docs/02 §32.1 / §35.1）。
+_CHECK_TARGETS = {
+    "api": (health.PAGE_API, None),
+    "whitelist": (health.PAGE_PERMISSIONS, "dirs"),
+    "tts": (health.PAGE_GENERAL, None),
+}
+
+
 class FirstRunDialog(_CardDialog):
     """**首次使用引导**（P2）：还没配过 API 时自动弹一次；之后可随时从托盘 / 设置页重开。
 
     用户视角的问题：装完第一次打开，软件「什么都没发生」—— 因为默认**没有 API Key、
     白名单也是空的**（README 里那「第一次要自己做的两件事」）。本卡把那两件事摆在最前面，
-    并给一颗直通设置页的按钮。
+    每项右侧一颗「去设置」直接送到**那一项**的页面。
 
     - 宽度 360（design.md 4.5 的常规档）。
     - 两项的 ✓/✗ 由 `health.guide_items()` **现算** ⇒ 重新打开时显示的是**当前**进度，
       不是一张写死的说明图。
-    - 「去设置」= primary（`exec()` 回 Accepted）；「稍后再说」= 取消语义。
+    - ★2026-10-06（`rev55`）用户口径：正文 = 前言 + 两项 + 结束语（「显示✓则为配置完成。」，
+      那个 ✓ 与两项前缀**同一个**）；每项右侧一颗**镂空**「去设置」（`#outlineBtn`，与设置页
+      `_setting_outline_button` 同一份 QSS）；卡片右下**只留**「稍后再说」（原来那颗 primary
+      「去设置」删掉 —— 两项各有各的落点，一颗按钮送不了两个地方）。
+    - ★点某一项的「去设置」= 先关掉本卡、再跳那一项的落点（`_go` + `_FIRST_RUN_TARGETS`）。
     """
 
     CARD_W = 360
     BTN_W, BTN_H = 88, 34
 
-    def __init__(self, parent, items):
+    def __init__(self, parent, items, on_target=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedWidth(self.CARD_W)
+        # 「去设置」的去向（`MainWindow._go_health_target`）。None ⇒ 那些按钮**根本不挂**
+        # （留一条纯展示的路：别处也能拿它当只读清单）。
+        self._on_target = on_target
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1016,7 +1252,7 @@ class FirstRunDialog(_CardDialog):
         )
         card_lay.addWidget(title)
 
-        intro = QLabel("她装好了，但还差两件事才能开口。按下面的提示各做一步就行：")
+        intro = QLabel("软件本体已安装，需进行配置才能正常使用：")
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#334155; font-size:13px; background:transparent;")
         card_lay.addWidget(intro)
@@ -1024,10 +1260,17 @@ class FirstRunDialog(_CardDialog):
         for item in items:
             card_lay.addWidget(self._build_item(item))
 
-        tip = QLabel("做完之后这一步会自动打勾。也可以在「设置」里随时再打开这份引导。")
-        tip.setWordWrap(True)
-        tip.setStyleSheet("color:#64748B; font-size:12px; background:transparent;")
-        card_lay.addWidget(tip)
+        # 结束语：那个 ✓ 与两项「配置完成」时前缀的 ✓ **同一个**（同字形 `✓` + `#1E8E3E` 加粗，
+        # 色值取 `_HL_COLORS["ok"]` 那张表）—— 用户口径「这里的 ✓ 和上面两项配置前的 ✓ 一样」，
+        # 所以这一小段走**富文本**写死。灰字 12px：它是「图例」，不是第 3 步。
+        outro = QLabel(
+            '显示<span style="color:%s; font-weight:bold;">✓</span>则为配置完成。'
+            % _HL_COLORS["ok"]
+        )
+        outro.setTextFormat(Qt.RichText)
+        outro.setWordWrap(True)
+        outro.setStyleSheet("color:#64748B; font-size:12px; background:transparent;")
+        card_lay.addWidget(outro)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
@@ -1038,28 +1281,31 @@ class FirstRunDialog(_CardDialog):
         later.setFixedSize(self.BTN_W, self.BTN_H)
         later.clicked.connect(self.reject)
         btn_row.addWidget(later)
-        go = QPushButton("去设置")
-        go.setObjectName("confirmBtn")
-        go.setCursor(Qt.PointingHandCursor)
-        go.setFixedSize(self.BTN_W, self.BTN_H)
-        go.clicked.connect(self.accept)
-        btn_row.addWidget(go)
         card_lay.addLayout(btn_row)
 
         outer.addWidget(card)
         self.setStyleSheet(_CARD_FRAME_QSS + _CARD_BTN_QSS)
 
-    @staticmethod
-    def _build_item(item) -> QWidget:
-        """一项 = 「✓/✗ + 标题（加粗）+ 一句怎么办」。
+    def _build_item(self, item) -> QWidget:
+        """一项 = 「✓/✗ + 标题（加粗）+ 一句怎么办」+ **右侧一颗镂空「去设置」**。
 
-        ★这里的 ✓ 判据是 `item.ok`（= health 里的 `level == "ok"`），**不是**「有没有配置」
+        ★这里的 ✓ 判据是 `item.level`（= health 里的 `LEVEL_OK`），**不是**「有没有配置」
           之类的第二套逻辑 —— 引导页和自检页必须同一口径。
+        ★「去设置」直接用**设置页那个工厂** `_setting_outline_button`：`#outlineBtn` 在本项目
+          一向是透明底 + `1px #378ADD` + 圆角 8px + hover `#E6F1FB`，与设置行里那些按钮
+          **逐字同一份 QSS** —— 用户口径「采用镂空的样式」就是这一款。
+        ★落点按 `item.key` 查 `_FIRST_RUN_TARGETS`；查不到（或没给回调）⇒ **不挂按钮**。
         """
         done = (item.level == health.LEVEL_OK)
         wrap = QWidget()
         wrap.setStyleSheet("background:transparent;")
-        v = QVBoxLayout(wrap)
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+
+        col = QWidget()
+        col.setStyleSheet("background:transparent;")
+        v = QVBoxLayout(col)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(2)
 
@@ -1083,24 +1329,111 @@ class FirstRunDialog(_CardDialog):
         body.setSizePolicy(pol)
         body.setStyleSheet("color:#64748B; font-size:12px; background:transparent;")
         v.addWidget(body)
+        row.addWidget(col, 1)                  # 文字占满 ⇒ 按钮被顶到那一行的最右
+
+        page, expand = _FIRST_RUN_TARGETS.get(item.key, (None, None))
+        if page and self._on_target is not None:
+            go = _setting_outline_button("去设置")
+            go.clicked.connect(lambda _=False, p=page, e=expand: self._go(p, e))
+            row.addWidget(go, 0, Qt.AlignVCenter)
         return wrap
 
+    def _go(self, page, expand):
+        """点某一项的「去设置」：**先关掉引导卡**，再把落点交给主窗。
+
+        ★顺序不能反：跳页会把主窗提到最前（`bring_to_front`），而本卡是 **WindowModal**
+          子窗 —— 排在后面就会盖在刚跳过去的那一页上；先关掉卡片，用户落到的就是干净的目标页。
+        """
+        self.accept()
+        if self._on_target is not None:
+            self._on_target(page, expand)
+
     @staticmethod
-    def show_guide(parent, items, on_go=None):
+    def show_guide(parent, items, on_target=None):
         """弹一次引导。**非阻塞**（`open()`，不是 `exec()`）。
 
         ★★为什么必须非阻塞：`main()` 在启动末尾会调它，而 `exec()` 会**嵌一个模态事件循环**
           —— `main()` 从此回不去，`app.exec()` 也永远轮不到。那些「真跑一次 main() 再收尾」的
           探针（`tests/boot_probe.py` 等，它们的 `exec` 是跑一小段就 return 的替身）会当场挂死。
-        ★`on_go`：点了「去设置」之后的回调（给 `MainWindow.show_first_run` 用）。
+        ★`on_target(page, expand)`：点了某一项的「去设置」之后的回调（`page` 是 `health.PAGE_*`；
+          `expand` = 到了那一页要**顺带展开**的分组名，没有就是 `None`）。
         ★返回值是那个弹窗对象（**不阻塞**，所以拿不到「点了哪个按钮」的同步结果）——
-          非阻塞是这条路的硬约束，要结果就用 `on_go`。
+          非阻塞是这条路的硬约束，要结果就用 `on_target`。
         """
-        dlg = FirstRunDialog(parent, items)
-        if on_go is not None:
-            dlg.finished.connect(lambda code: on_go() if code == QDialog.Accepted else None)
+        dlg = FirstRunDialog(parent, items, on_target)
         dlg.open()
         return dlg
+
+
+class _SpinnerButton(QPushButton):
+    """**带转圈加载**的按钮（自检进行中显示；2026-10-06 用户口径，见 design.md §4.21）。
+
+    Qt 的按钮里塞不下子控件（布局会跟 QSS 打架），所以转圈**自绘**在 `paintEvent` 里：
+    先让基类照常画 QSS 皮肤与文字，再在文字左侧那 12px 里画一段圆弧。文字右移靠
+    `padding-left`（**只在转动时加、停下即撤**），不重排、不换字体。
+
+    - 禁用态的字色 / 描边按项目口径降成 `#94A3B8` / `#CBD5E1`（与 `_setting_outline_button`
+      的 `:disabled` 同一档）—— 「这个按钮现在按不动」这件事得看得见。
+    - 转圈也用 `#94A3B8`：它是「忙」的指示，不该抢主色。
+    """
+
+    TICK_MS = 60         # 每帧 60ms
+    STEP_DEG = 30        # 每帧 30° ⇒ 一圈 720ms
+    SPAN_DEG = 100       # 圆弧张角（画一段弧，不是整圈 —— 整圈看不出来在转）
+    RADIUS = 6           # 半径 6px ⇒ 直径 12px
+    PEN_W = 2
+    LEFT = 11            # 圆心距左边缘
+    PAD_LEFT = 24        # 转动时给文字让出的位置
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self._deg = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.TICK_MS)
+        self._timer.timeout.connect(self._tick)
+
+    def is_spinning(self) -> bool:
+        return self._timer.isActive()
+
+    def start_spin(self):
+        """开始转（同时把文字右移给转圈让位）。**幂等**：重复调用不会重置相位。"""
+        if not self._timer.isActive():
+            self._deg = 0
+            self._timer.start()
+        self._apply_spin_style(True)
+
+    def stop_spin(self):
+        self._timer.stop()
+        self._apply_spin_style(False)
+
+    def _apply_spin_style(self, on):
+        """转动时给自己补两条规则（`padding-left` + 禁用色）。
+
+        ★只写**这两条**：底色 / 描边 / 常态字色仍旧吃祖先那几条 QSS —— Qt 把祖先与自身的
+          样式表**按属性合并**，不是用自己这张表把祖先那张整个顶掉。
+        """
+        self.setStyleSheet(
+            ("QPushButton{padding-left:%dpx;}" % self.PAD_LEFT
+             + "QPushButton:disabled{color:#94A3B8; border-color:#CBD5E1;}")
+            if on else ""
+        )
+        self.update()
+
+    def _tick(self):
+        self._deg = (self._deg + self.STEP_DEG) % 360
+        self.update()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if not self._timer.isActive():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = self.RADIUS
+        cy = self.height() / 2.0
+        box = QRectF(self.LEFT - r, cy - r, 2 * r, 2 * r)
+        p.setPen(QPen(QColor("#94A3B8"), self.PEN_W, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(box, -self._deg * 16, -self.SPAN_DEG * 16)
 
 
 class SelfCheckDialog(_CardDialog):
@@ -1111,17 +1444,34 @@ class SelfCheckDialog(_CardDialog):
 
     ★宽度 440（同 `ChoiceDialog`）：每条要放「标题 + 一句状态 + 一句修复指引」，
       360 装不下、会频繁折行；高度给到 430，一屏能看全六条。
+
+    ★★2026-10-06（`rev56`）用户口径 —— 两件事：
+      ① **六条并进一张文本框（分组卡）**：与通用设置那批行**同一张卡、同一条 hover**
+         （白 `#FFFFFF` → 淡蓝 `#E6F1FB`、200ms）。以前每条各是一个 `#presetFieldBox` 小框。
+      ② **自检要看得见**：开跑时六条**全灰**，再从上到下**逐条点亮**（每条 0.2s）；这段
+         时间里「重新检查」**禁用**，并且文字前面转一个圈（`_SpinnerButton`）——
+         以前是「啪」一下把结果全画出来，用户分不清「点没点上」。
     """
 
     CARD_W, CARD_H = 440, 430
     BTN_W, BTN_H = 88, 34
+    ROW_MS = 200        # ★每条「点亮」的时长（用户口径 0.2s）
+    TICK_MS = 16        # 推进钟的步长（与全项目动画同一档）
 
-    def __init__(self, parent, checks, on_recheck=None):
+    def __init__(self, parent, checks, on_recheck=None, on_target=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(self.CARD_W, self.CARD_H)
         self._on_recheck = on_recheck
+        # 失败项那颗「跳转」的去向（`MainWindow._go_health_target`）。None ⇒ 那些按钮**根本不挂**
+        # （留一条纯展示的路：别处也能拿它当只读清单）。
+        self._on_target = on_target
+        self._rows = []
+        self._clock = 0
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setInterval(self.TICK_MS)
+        self._reveal_timer.timeout.connect(self._reveal_tick)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1148,7 +1498,7 @@ class SelfCheckDialog(_CardDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         btn_row.addStretch(1)
-        self._recheck_btn = QPushButton("重新检查")
+        self._recheck_btn = _SpinnerButton("重新检查")
         self._recheck_btn.setObjectName("cancelBtn")
         self._recheck_btn.setCursor(Qt.PointingHandCursor)
         self._recheck_btn.setFixedSize(self.BTN_W, self.BTN_H)
@@ -1163,16 +1513,32 @@ class SelfCheckDialog(_CardDialog):
         card_lay.addLayout(btn_row)
 
         outer.addWidget(card)
-        self.setStyleSheet(_CARD_FRAME_QSS + _CARD_BTN_QSS + _PRESET_BOX_QSS)
+        # ★不再拼 `_PRESET_BOX_QSS`（2026-10-06）：六条已经不住 `#presetFieldBox` 了，合并进的
+        #   是 `_SettingGroupCard`（那套皮肤写在卡片自己身上）—— 那句 QSS 归「查看」弹窗用。
+        self.setStyleSheet(_CARD_FRAME_QSS + _CARD_BTN_QSS)
 
         self.set_checks(checks)
 
     def set_checks(self, checks) -> None:
-        """灌一份清单（`on_recheck` 回来之后也走它 —— 重新检查不重建弹窗，只换内容）。"""
+        """灌一份清单（`on_recheck` 回来之后也走它 —— 重新检查不重建弹窗，只换内容）。
+
+        ★重建完**立刻开跑**那段「逐条点亮」（`_start_reveal`）—— 那就是「点了自检之后画面
+          该有的变化」（用户口径）。
+        """
         self._checks = list(checks)
+        self._reveal_timer.stop()
         _clear_body(self._body_lay)
+        self._rows = []
+        # 六条 = **一张**分组卡（`_SettingGroupCard`：§4.13 那张卡；行间无缝、行 hover 变色）
+        _card = _SettingGroupCard()
+        # ★`on_go` 只在**真有落点**时才给：直接传 `self._go` 等于「每行都可能挂按钮」，
+        #   而 `_on_target is None` 这条路（拿它当只读清单用）要求**一颗都不挂**——
+        #   挂不挂由 `_CheckRow` 再按「检查级别 == fail」+ 落点表决定。
+        _go = self._go if self._on_target is not None else None
         for c in self._checks:
-            self._body_lay.addWidget(self._build_row(c))
+            self._rows.append(_card.add_row(_CheckRow(c, on_go=_go)))
+        _card.finish()          # 首 / 末行补卡片内 9px 圆角
+        self._body_lay.addWidget(_card)
         self._body_lay.addStretch(1)
         ok, warn, fail = health.summary(self._checks)
         self._summary.setText("通过 %d · 提示 %d · 失败 %d" % (ok, warn, fail))
@@ -1181,53 +1547,65 @@ class SelfCheckDialog(_CardDialog):
             "color:%s; font-size:12px; background:transparent;"
             % ("#1E8E3E" if not fail else "#64748B")
         )
+        self._start_reveal()
 
-    def _build_row(self, c) -> QWidget:
-        wrap = QFrame()
-        wrap.setObjectName("presetFieldBox")     # 借用「框住内容」那套皮（淡蓝底 + 淡蓝边）
-        v = QVBoxLayout(wrap)
-        v.setContentsMargins(12, 8, 12, 8)
-        v.setSpacing(4)
+    # ---- 「逐条点亮」（2026-10-06 用户口径）----
 
-        head = QHBoxLayout()
-        head.setContentsMargins(0, 0, 0, 0)
-        head.setSpacing(8)
-        head.addWidget(_status_dot(c.level), 0, Qt.AlignVCenter)
-        name = QLabel(c.title)
-        name.setStyleSheet(
-            "font-size:13px; font-weight:bold; color:%s; background:transparent;"
-            % _HL_COLORS.get(c.level, "#334155")
-        )
-        head.addWidget(name, 1)
-        v.addLayout(head)
+    def _start_reveal(self):
+        """开跑：六条先**全灰** + 「重新检查」禁用并转圈，然后由 `_reveal_timer` 推进。"""
+        self._clock = 0
+        for row in self._rows:
+            row.set_reveal(0.0)
+        self._recheck_btn.setEnabled(False)
+        self._recheck_btn.start_spin()
+        if self._rows:
+            self._reveal_timer.start()
+        else:
+            self._finish_reveal()      # 一条都没有：没什么可点的，直接收尾
 
-        detail = QLabel(c.detail)
-        detail.setWordWrap(True)
-        pol = detail.sizePolicy()
-        pol.setHorizontalPolicy(QSizePolicy.Ignored)   # ★别顶宽卡片
-        detail.setSizePolicy(pol)
-        detail.setStyleSheet("color:#334155; font-size:12px; background:transparent;")
-        v.addWidget(detail)
+    def _reveal_tick(self):
+        """钟走一格：第 i 条在 `i × 0.2s` 起跑、各自跑 0.2s（**从上到下，逐条**）。"""
+        self._clock += self.TICK_MS
+        done = True
+        for i, row in enumerate(self._rows):
+            t = (self._clock - i * self.ROW_MS) / float(self.ROW_MS)
+            if t < 1.0:
+                done = False
+            row.set_reveal(t)
+        if done:
+            self._finish_reveal()
 
-        if c.fix:
-            fix = QLabel("怎么办：" + c.fix)
-            fix.setWordWrap(True)
-            pol = fix.sizePolicy()
-            pol.setHorizontalPolicy(QSizePolicy.Ignored)
-            fix.setSizePolicy(pol)
-            fix.setStyleSheet("color:#378ADD; font-size:12px; background:transparent;")
-            v.addWidget(fix)
-        return wrap
+    def _finish_reveal(self):
+        """收尾：全部落到定案色、停圈、把「重新检查」放回可用。
+
+        ★**必须**把按钮放回可用 —— 忘了这一步，这张卡从此点不动（测试与免动画路径也走它）。
+        """
+        self._reveal_timer.stop()
+        for row in self._rows:
+            row.set_reveal(1.0)
+        self._recheck_btn.stop_spin()
+        self._recheck_btn.setEnabled(True)
 
     def _recheck(self):
-        """「重新检查」：向调用方**再要一份清单**（现算，不吃缓存）。"""
+        """「重新检查」：向调用方**再要一份清单**（现算，不吃缓存），并重放那段点亮动画。"""
         if self._on_recheck is None:
             return
         self.set_checks(self._on_recheck())
 
+    def _go(self, page, expand):
+        """点某一行的「跳转」：**先关掉自检卡**，再把落点交给主窗。
+
+        ★顺序不能反，与 `FirstRunDialog._go` **逐字同一条理由**：跳页会把主窗提到最前
+          （`bring_to_front`），而本卡是 **WindowModal** 子窗 —— 排在后面就会盖在刚跳过去的那一页上；
+          先关掉卡片，用户落到的就是干净的目标页。
+        """
+        self.accept()
+        if self._on_target is not None:
+            self._on_target(page, expand)
+
     @staticmethod
-    def run_check(parent, checks, on_recheck=None):
-        dlg = SelfCheckDialog(parent, checks, on_recheck=on_recheck)
+    def run_check(parent, checks, on_recheck=None, on_target=None):
+        dlg = SelfCheckDialog(parent, checks, on_recheck=on_recheck, on_target=on_target)
         dlg.exec()
 
 
@@ -4445,6 +4823,9 @@ class PermPanel(_MessagePanel, QWidget):
         self._group_state = dict(self.DEFAULT_GROUP_COLLAPSED)
         # 软件名 → 该行的 `_PermRow`（开关落地失败时要拨回它）；rebuild 时整体重建
         self._app_rows = {}
+        # 分组 key（"dirs" / "apps" / …）→ 当前那一个 `_CollapsibleGroup`。★这批控件每次
+        # `_rebuild()` 都重建，所以 `_groups` 跟着 rebuild 一起清零重填（`expand_group` 依赖它）。
+        self._groups = {}
         self._build()
         self._apply_style()
         self._rebuild()
@@ -4491,6 +4872,23 @@ class PermPanel(_MessagePanel, QWidget):
         （rebuild 之类的内部刷新不调它 —— 删一行不该把分组弹回去。）
         """
         self._group_state = dict(self.DEFAULT_GROUP_COLLAPSED)
+
+    def expand_group(self, key, animate=False):
+        """把某个折叠分组**展开**（`key` 同 `_collapsible_group` 的 key，如 `"dirs"`）。
+
+        ★给「使用引导 → 权限白名单 → 去设置」用（`MainWindow._go_health_target`）：那条路的
+          落点是**权限页 + 展开「可操作目录/文件夹」** —— 收起时标题行右端的「添加目录」按钮
+          是淡出隐藏的，用户落到一屏只有标题的页面，根本不知道下一步该点哪。
+        ★走的是与点标题行**同一条** `set_collapsed`：箭头方向、添加按钮淡入、`_group_state`
+          记录（rebuild / 切页之后仍原样恢复）全都一致。
+        ★默认 `animate=False`：调用点紧接着一次跳页（面板可能还没显示），而 `set_collapsed`
+          在不可见时本来就直接落到终态 —— 显式关掉动画，免得白算一轮还闪一帧。
+        ★必须先写 `_group_state` 再动控件：`_rebuild()` 就是按 `_group_state` 摆初态的。
+        """
+        self._group_state[key] = False
+        group = self._groups.get(key)
+        if group is not None:
+            group.set_collapsed(False, animate=animate)
 
     # ---- 界面 ----
 
@@ -4556,6 +4954,7 @@ class PermPanel(_MessagePanel, QWidget):
             collapsed=self._group_state.get(key, True),
         )
         group.toggled.connect(lambda c, k=key: self._group_state.__setitem__(k, c))
+        self._groups[key] = group          # 给 `expand_group` 用（每次 rebuild 重填）
         self._body_lay.addWidget(group)
         # 组间间距 = 滚动区行距 8 + 这里 (GROUP_GAP-8) = GROUP_GAP（20px）
         self._body_lay.addSpacing(self.GROUP_GAP - self._BODY_SPACING)
@@ -4569,6 +4968,7 @@ class PermPanel(_MessagePanel, QWidget):
         _sb = self._scroll.verticalScrollBar()
         _keep = _sb.value()
         self._clear_body()
+        self._groups = {}      # ★旧分组控件已被 _clear_body 拆掉 ⇒ 那批引用一并作废
         eff = get_permissions()
         dirs = eff.get("allowed_dirs", [])
         apps = eff.get("allowed_apps", [])
@@ -4947,10 +5347,18 @@ def _setting_outline_button(text):
     return btn
 
 
-class _SettingRow(QFrame):
+class _SettingRow(_HoverRow, QFrame):
     """设置行基类：左「标题 13px #0C447C + **可选**说明 12px #64748B」，右侧挂控件。
 
-    高 58px、圆角 10px、`1px solid #CBD5E1` 边框（同 4.11 权限行视觉）。
+    高 58px。**两种形态**：
+    - `flat=False`（默认，独立卡片）：圆角 10px、`1px solid #CBD5E1` 边框（同 4.11 权限行视觉）。
+    - `flat=True`（合并进 `_SettingGroupCard` 分组卡）：**无边框、无圆角、行间无缝**，
+      只给首 / 末行补上与卡片内圆角对齐的圆角（`set_round_top` / `set_round_bottom`）。
+
+    ★**行底色随鼠标 hover 渐变**（2026-10-06 用户口径）：白 `#FFFFFF` → 淡蓝 `#E6F1FB`、
+    200ms（`_HoverRow` 混入类 + `QVariantAnimation`，与 API / 唤醒词 / 权限 / 设定卡
+    **同一条**插值）。以前每行各是一张带边框的小卡、没有 hover；合并成分组卡后靠这层变色
+    指示当前行。
 
     **说明行是可选的**（2026-09-18 用户口径）：通用设置里那些解释性小字**全部删掉**了 ——
     标题下再挂一行灰字只会显得拥挤。传空串时不显示那一行（`setVisible(False)`，不占位），
@@ -4965,10 +5373,19 @@ class _SettingRow(QFrame):
     `_apply_elide()` 按当前宽度做右侧省略 —— 行宽永远跟着可视区走，四边闭合。
     """
 
-    def __init__(self, title, hint, parent=None):
+    HOVER_MS = 200        # hover 渐变时长（与全项目 hover 同一档）
+    FLAT_RADIUS = 9       # flat 行贴卡片内侧的圆角（卡片 10px − 1px 边框）
+
+    def __init__(self, title, hint, parent=None, flat=False):
         super().__init__(parent)
         self.setObjectName("settingRow")
         self.setFixedHeight(58)
+        self._flat = bool(flat)
+        # hover 0↔1 渐变（`_HoverRow` 的 enter / leave 直接喂给 `_apply_bg`）
+        self._hover = 0.0
+        self._round_top = False
+        self._round_bottom = False
+        self._bg = QColor("#FFFFFF")
         # 文案原文：宽度变化时按可用宽度重新省略（见 `_apply_elide`）
         self._title_text = str(title)
         self._hint_text = str(hint or "")
@@ -4992,10 +5409,39 @@ class _SettingRow(QFrame):
         hl.addLayout(left, 1)
         self._row = hl
 
+        self._hover_anim = self._make_hover_anim(self.HOVER_MS)
+        self._apply_bg(0.0)
+
+    def _apply_bg(self, t):
+        """把 hover 强度落到行底色：白 `#FFFFFF` → 淡蓝 `#E6F1FB`（与别的卡片同一条插值）。"""
+        self._hover = float(t)
+        r = int(255 + (230 - 255) * self._hover)
+        g = int(255 + (241 - 255) * self._hover)
+        b = 255
+        self._bg = QColor(r, g, b)
+        if self._flat:
+            radius = ""
+            if self._round_top:
+                radius += ("border-top-left-radius:%dpx; border-top-right-radius:%dpx;"
+                           % (self.FLAT_RADIUS, self.FLAT_RADIUS))
+            if self._round_bottom:
+                radius += ("border-bottom-left-radius:%dpx; border-bottom-right-radius:%dpx;"
+                           % (self.FLAT_RADIUS, self.FLAT_RADIUS))
+            frame = ("QFrame#settingRow{background:rgb(%d,%d,%d); border:none; %s}"
+                     % (r, g, b, radius))
+        else:
+            frame = ("QFrame#settingRow{background:rgb(%d,%d,%d);"
+                     " border:1px solid #CBD5E1; border-radius:10px;}" % (r, g, b))
         self.setStyleSheet(
-            "QFrame#settingRow{background:#FFFFFF; border:1px solid #CBD5E1; border-radius:10px;}"
-            "QFrame#settingRow QLabel{background:transparent;}"
+            frame
+            + "QFrame#settingRow QLabel{background:transparent;}"
+            + "QFrame#settingRow QWidget{background:transparent;}"
         )
+
+    def set_round_top(self, flag=True):
+        """首行：补上圆角，与分组卡内圆角对齐（hover 色块不顶出卡片）。"""
+        self._round_top = bool(flag)
+        self._apply_bg(self._hover)
 
     def add_right(self, widget, alignment=None):
         """右侧控件（自动靠右：左侧标题占 stretch=1）。"""
@@ -5034,8 +5480,8 @@ class _SettingToggleRow(_SettingRow):
     由面板按**注册表实际状态**回拨 —— 写失败时滑块自动回到真实状态。
     """
 
-    def __init__(self, title, hint, enabled, on_toggle, parent=None):
-        super().__init__(title, hint, parent)
+    def __init__(self, title, hint, enabled, on_toggle, parent=None, flat=False):
+        super().__init__(title, hint, parent, flat=flat)
         self._enabled = bool(enabled)
         self._on_toggle = on_toggle
         sw = _ToggleSwitch(self._enabled)
@@ -5071,6 +5517,12 @@ class _SettingToggleRow(_SettingRow):
 
     def is_locked(self):
         return self._switch.is_locked()
+
+    def _apply_bg(self, t):
+        # 行底色变化时同步滑块「透明铺底」的底色，否则开关周围会留一块白（同 `_PermRow`）
+        super()._apply_bg(t)
+        if getattr(self, "_switch", None) is not None:
+            self._switch.set_bg(self._bg)
 
 
 # ---- 自绘小控件的颜色插值（`_PresetDot` 用；`_RadioDot` 已于 2026-10-01 整块删除）----
@@ -5130,8 +5582,8 @@ class _SettingChoiceRow(_SettingRow):
     选中态由**实心圆 + 外圈**表达，文字两侧不再有底色。改 `_PresetDot` = 同时改两处。
     """
 
-    def __init__(self, title, hint, options, current, on_pick, parent=None):
-        super().__init__(title, hint, parent)
+    def __init__(self, title, hint, options, current, on_pick, parent=None, flat=False):
+        super().__init__(title, hint, parent, flat=flat)
         self._on_pick = on_pick
         self._items = {}
         box = QWidget()
@@ -5156,6 +5608,133 @@ class _SettingChoiceRow(_SettingRow):
             item.setChecked(value == current, animate=animate)
 
 
+class _SideSwitch(QWidget):
+    """「角色默认位置」那颗**两段式切换件**（左侧 ｜ 右侧；2026-10-06 第十四批 `rev57`）。
+
+    ★视觉 = **用户口径逐字**：**选中段 = 蓝底 `#378ADD` + 浅色字 `#FFFFFF`**；**未选中段 = 界面底色
+      `#FFFFFF` + 深色字 `#334155`**。整颗是**一个带圆角的矩形**（圆角 `RADIUS`，与 `#outlineBtn` 同档：
+      白底 + `1px #CBD5E1` 边框），两段**共用一个底**。
+      ★用户括号里那句「与软件窗口顶端切换页面的效果相反」对比的是**形状** —— 顶部导航
+      （`_build_left_nav_page`）的选中态**也是**蓝底白字，只是形状是 15px 胶囊。**别照着括号把两档
+      颜色翻过来**（design.md §4.13 有记）。
+    ★切换动画 `DURATION`(140ms) OutCubic（与 `_ToggleSwitch` 的圆钮同一档）：蓝底滑块**平移到选中的
+      那一半**，两段文字色用 `_blend_hex` **交叉淡入 / 淡出**（见 design.md §5）。
+    ★**必须自绘**：「同底两段 + 会平移的滑块 + 交叉淡入的文字」QSS 做不出来；而且它所在的行高钉死
+      58px，每帧 `setStyleSheet` 会闪（与 `_ToggleSwitch` / `_PresetDot` 同一条理由）。
+    """
+
+    changed = Signal(str)
+
+    SEG_W = 52           # 每一段的宽
+    HEIGHT = 28          # 控件高（与行内其他右侧控件同档）
+    PAD = 2              # 滑块与控件内边缘的留白
+    RADIUS = 8           # 圆角矩形（与 #outlineBtn 同档）
+    DURATION = 140
+
+    TRACK = "#FFFFFF"    # 未选中段的底 = 界面底色
+    BORDER = "#CBD5E1"
+    ON_BG = "#378ADD"    # 选中段的底 = 主蓝
+    ON_INK = "#FFFFFF"   # 选中段的字 = 浅色
+    OFF_INK = "#334155"  # 未选中段的字 = 深色
+
+    def __init__(self, value="right", parent=None):
+        super().__init__(parent)
+        self.setFixedSize(self.SEG_W * 2 + self.PAD * 2, self.HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+        self._value = value if value in PET_SIDES else "right"
+        self._t = 0.0 if self._value == "left" else 1.0   # 滑块归一化位置：0=左 1=右
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(self.DURATION)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+
+    # ---- 状态 ----
+
+    def value(self) -> str:
+        return self._value
+
+    def set_value(self, value, animate=True):
+        """把滑块拨到 `"left"` / `"right"`。★**只动视觉**，不发 `changed`（外部同步用）。"""
+        v = value if value in PET_SIDES else "right"
+        self._value = v
+        target = 0.0 if v == "left" else 1.0
+        if not animate:
+            self._anim.stop()
+            self._t = target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._t)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def _on_anim(self, value):
+        self._t = float(value)
+        self.update()
+
+    # ---- 交互 ----
+
+    def mousePressEvent(self, e):
+        """点左 / 右半区即选中那一侧；**点已选中的那一半不回调**（避免重复落位 / 复发通知）。"""
+        if e.button() == Qt.LeftButton:
+            v = "left" if e.position().x() < self.width() / 2.0 else "right"
+            if v != self._value:
+                self.set_value(v)          # 先切视觉，再通知（面板落地后可能回拨）
+                self.changed.emit(v)
+        super().mousePressEvent(e)
+
+    # ---- 绘制 ----
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(self.BORDER), 1))
+        p.setBrush(QColor(self.TRACK))
+        p.drawRoundedRect(r, self.RADIUS, self.RADIUS)
+        x0 = r.left() + self.PAD
+        x1 = r.right() - self.PAD - self.SEG_W
+        knob = QRectF(x0 + (x1 - x0) * self._t, r.top() + self.PAD,
+                      self.SEG_W, r.height() - 2 * self.PAD)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(self.ON_BG))
+        p.drawRoundedRect(knob, self.RADIUS - self.PAD, self.RADIUS - self.PAD)
+        f = QFont(self.font())
+        f.setPixelSize(12)
+        p.setFont(f)
+        for i, text in enumerate(("左侧", "右侧")):
+            cell = QRectF(x0 + i * self.SEG_W, r.top(), self.SEG_W, r.height())
+            p.setPen(QColor(_blend_hex(self.OFF_INK, self.ON_INK,
+                                       (1.0 - self._t) if i == 0 else self._t)))
+            p.drawText(cell, Qt.AlignCenter, text)
+
+
+class _SettingSideRow(_SettingRow):
+    """侧别切换行：右侧一颗**两段式切换件**「左侧 ｜ 右侧」（`_SideSwitch`）。
+
+    **通用设置 → 桌宠调整的第四行**（在「重置角色位置」之下；`GeneralPanel.refresh()` 里挂）。
+    ★它管的是 `cfg["general"]["pet_default_side"]` —— **启动落位**与「重置角色位置」共用的那一个
+      默认位置（docs/02 §35.2）；改完由 main.py 把桌宠**立刻**挪过去。
+    """
+
+    def __init__(self, title, hint, value, on_pick, parent=None, flat=False):
+        super().__init__(title, hint, parent, flat=flat)
+        self._on_pick = on_pick
+        self._switch = _SideSwitch(value)
+        self._switch.changed.connect(self._pick)
+        self.add_right(self._switch, Qt.AlignVCenter)
+
+    def _pick(self, value):
+        self._on_pick(value)
+
+    def set_value(self, value, animate=True):
+        """把这一行同步到指定侧别（**只同步这一行、不整页重建** —— 同 `sync_volume`）。"""
+        self._switch.set_value(value, animate=animate)
+
+    def value(self) -> str:
+        return self._switch.value()
+
+
 class _SettingActionRow(_SettingRow):
     """动作行：右侧一个蓝色镂空按钮（`#outlineBtn`，高 28px），点一下就执行动作。
 
@@ -5163,8 +5742,8 @@ class _SettingActionRow(_SettingRow):
     点完只回调一次。通用设置里的「重置角色位置」用它（见 design.md 4.13）。
     """
 
-    def __init__(self, title, hint, button_text, on_click, parent=None):
-        super().__init__(title, hint, parent)
+    def __init__(self, title, hint, button_text, on_click, parent=None, flat=False):
+        super().__init__(title, hint, parent, flat=flat)
         self._on_click = on_click
         btn = _setting_outline_button(button_text)
         btn.clicked.connect(lambda _=False: self._on_click())
@@ -5190,8 +5769,9 @@ class _SettingDownloadRow(_SettingRow):
     #   （12px 字体，全角空格）—— 84px 会把最后的 `%` 裁掉。留 4px 余量。
     STATE_W = 100
 
-    def __init__(self, title, hint, state_text, on_download, on_uninstall, parent=None):
-        super().__init__(title, hint, parent)
+    def __init__(self, title, hint, state_text, on_download, on_uninstall, parent=None,
+                 flat=False):
+        super().__init__(title, hint, parent, flat=flat)
         self._on_download = on_download
         self._on_uninstall = on_uninstall
         self._state = QLabel(str(state_text))
@@ -5264,8 +5844,9 @@ class _SettingPathRow(_SettingRow):
 
     PATH_W = 240       # 路径文字区宽度（固定；超出用 `…` 截断）
 
-    def __init__(self, title, hint, path_text, button_text, on_click, parent=None):
-        super().__init__(title, hint, parent)
+    def __init__(self, title, hint, path_text, button_text, on_click, parent=None,
+                 flat=False):
+        super().__init__(title, hint, parent, flat=flat)
         self._on_click = on_click
         self._path_text = str(path_text or "")
         self._path = QLabel(self._path_text)
@@ -5313,8 +5894,8 @@ class _SettingVolumeRow(_SettingRow):
     SLIDER_H = 22       # 与桌宠那条同高
     STEP = 5            # 单击一次 ±5%（1% 要点十几次才听得出差别）
 
-    def __init__(self, title, hint, value, on_change, parent=None):
-        super().__init__(title, hint, parent)
+    def __init__(self, title, hint, value, on_change, parent=None, flat=False):
+        super().__init__(title, hint, parent, flat=flat)
         self._on_change = on_change
         box = QWidget()
         hl = QHBoxLayout(box)
@@ -5353,6 +5934,189 @@ class _SettingVolumeRow(_SettingRow):
     def _step(self, sign):
         self._slider.setValue(max(0, min(100, self._slider.value() + sign * self.STEP)))
 
+
+class _SettingGroupCard(QFrame):
+    """通用设置的分组卡：把同一小标题下的多行合并进**一张**带边框的卡（2026-10-06 用户口径）。
+
+    - 卡片：白底 + `1px solid #CBD5E1` + 圆角 **10px**（与 4.11 `_CollapsibleGroup` 那张卡同规格）；
+    - 行：一律以 `flat=True` 建（**无边框、无圆角、行间无缝**），加完行调 `finish()` 给首 / 末行
+      补上与卡片内圆角对齐的 9px 圆角（`_PermRow.set_round_bottom` 同一手法）；
+    - hover：行底色白 → 淡蓝渐变由 `_SettingRow._apply_bg` 负责，与别的卡片同一条。
+
+    用法：`card = _SettingGroupCard(); card.add_row(...); card.finish()`。
+    """
+
+    RADIUS = 10
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingGroup")
+        self.setStyleSheet(
+            "QFrame#settingGroup{background:#FFFFFF; border:1px solid #CBD5E1;"
+            " border-radius:%dpx;}" % self.RADIUS
+        )
+        self.body_lay = QVBoxLayout(self)
+        self.body_lay.setContentsMargins(0, 0, 0, 0)
+        self.body_lay.setSpacing(0)      # 行间无缝：相邻两行的 hover 色块正好拼满整张卡
+        self._rows = []
+
+    def add_row(self, row):
+        self._rows.append(row)
+        self.body_lay.addWidget(row)
+        return row
+
+    def finish(self):
+        """所有行加完后调用：给首 / 末行补上与卡片对齐的圆角。"""
+        if self._rows:
+            self._rows[0].set_round_top(True)
+            self._rows[-1].set_round_bottom(True)
+
+class _CheckRow(_HoverRow, QFrame):
+    """自检清单的**一行**：圆点 + 加粗标题 + 一句状态（+ 可选的「怎么办」）。
+
+    - 本行活在 `_SettingGroupCard` 里（flat 行：**无边框、行间无缝**，只有首 / 末行补上与卡片
+      内圆角对齐的 9px 圆角）；hover 走 `_HoverRow` 那条插值：白 `#FFFFFF` → 淡蓝 `#E6F1FB`、
+      200ms —— 与通用设置 / 权限 / API 那批行**同一条**（§4.13）。
+    - ★**「点亮」渐变**（2026-10-06 用户口径）：`set_reveal(t)` 把这一行四个色块从**灰**
+      `#94A3B8` 插到各自的定案色（圆点 / 标题 = 三档语义色、状态句 = `#334155`、「怎么办」=
+      `#378ADD`）。`t` 由 `SelfCheckDialog` 那台 16ms 的钟按「从上到下、每条 0.2s」推 ——
+      本类只管把 t 画出来，**不自己管时间**。
+    """
+
+    HOVER_MS = 200
+    FLAT_RADIUS = 9      # 贴卡片内侧的圆角（卡片 10px − 1px 边框），同 §4.13
+    GRAY = "#94A3B8"     # 「还没查到」的中性灰（与全项目禁用态同一档）
+    DONE_COLOR = "#334155"
+    FIX_COLOR = "#378ADD"
+
+    def __init__(self, check, on_go=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("checkRow")
+        self._hover = 0.0
+        self._reveal = 0.0
+        self._round_top = False
+        self._round_bottom = False
+        self._dot_color = _HL_COLORS.get(check.level, "#64748B")
+        self._name_color = _HL_COLORS.get(check.level, self.DONE_COLOR)
+
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(16, 8, 12, 8)      # 与 §4.13 的设置行同一套内边距
+        hl.setSpacing(10)
+        v = QVBoxLayout()
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        self._dot = QLabel()
+        self._dot.setFixedSize(8, 8)
+        head.addWidget(self._dot, 0, Qt.AlignVCenter)
+        self._name = QLabel(check.title)
+        head.addWidget(self._name, 1)
+        v.addLayout(head)
+
+        self._detail = _wrap_ignored(QLabel(check.detail))
+        v.addWidget(self._detail)
+        self._fix = None
+        if check.fix:
+            self._fix = _wrap_ignored(QLabel("怎么办：" + check.fix))
+            v.addWidget(self._fix)
+        hl.addLayout(v, 1)
+
+        # ★★失败项的「跳转」（2026-10-06 第十四批 `rev57` 用户口径「仅失败项会显示按钮」）：
+        #   **只有 `fail` + 有落点**才挂这颗按钮 —— 通过 / 提示项**根本不建它**（不是「建了再透明」：
+        #   那会在右侧留一块占位，把长文案挤窄）。样式直接吃 `_setting_outline_button`
+        #   （`#outlineBtn`：透明底 + 1px `#378ADD` + 圆角 8px + hover `#E6F1FB`）。
+        #   显隐 = **行 hover × 本行点亮进度**（`_apply_fade`），两个都满才看得见、才点得动。
+        self._go_btn = None
+        self._go_effect = None
+        _page, _expand = _CHECK_TARGETS.get(check.key, (None, None))
+        if check.level == health.LEVEL_FAIL and _page and on_go is not None:
+            btn = _setting_outline_button("跳转")
+            # 行内临时按钮不抢键盘焦点（同 `_PermRow`：它拿着焦点时 rebuild 会让滚动区乱滚）
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(lambda _=False, p=_page, e=_expand: on_go(p, e))
+            hl.addWidget(btn, 0, Qt.AlignVCenter)
+            self._go_btn = btn
+            self._go_effect = QGraphicsOpacityEffect(btn)
+            self._go_effect.setOpacity(0.0)
+            btn.setGraphicsEffect(self._go_effect)
+            btn.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+        self._hover_anim = self._make_hover_anim(self.HOVER_MS)
+        self._apply_bg(0.0)
+        self.set_reveal(0.0)
+
+    def set_reveal(self, t):
+        """把「点亮」进度 `t`（0 = 全灰，1 = 定案色）落到这一行的四个色块上。"""
+        self._reveal = 0.0 if t < 0 else (1.0 if t > 1 else float(t))
+        p = self._reveal
+        self._dot.setStyleSheet(
+            "background:%s; border-radius:4px;" % _blend_hex(self.GRAY, self._dot_color, p)
+        )
+        self._name.setStyleSheet(
+            "font-size:13px; font-weight:bold; color:%s; background:transparent;"
+            % _blend_hex(self.GRAY, self._name_color, p)
+        )
+        self._detail.setStyleSheet(
+            "color:%s; font-size:12px; background:transparent;"
+            % _blend_hex(self.GRAY, self.DONE_COLOR, p)
+        )
+        if self._fix is not None:
+            self._fix.setStyleSheet(
+                "color:%s; font-size:12px; background:transparent;"
+                % _blend_hex(self.GRAY, self.FIX_COLOR, p)
+            )
+        self._apply_fade()
+
+    def reveal(self) -> float:
+        """当前「点亮」进度（测试要看它）。"""
+        return self._reveal
+
+    def _apply_bg(self, t):
+        """行底色 hover 渐变：白 → 淡蓝（与 §4.13 同一条）；flat 行无边框，只有首 / 末行圆角。"""
+        self._hover = float(t)
+        r = int(255 + (230 - 255) * self._hover)
+        g = int(255 + (241 - 255) * self._hover)
+        b = 255
+        radius = ""
+        if self._round_top:
+            radius += ("border-top-left-radius:%dpx; border-top-right-radius:%dpx;"
+                       % (self.FLAT_RADIUS, self.FLAT_RADIUS))
+        if self._round_bottom:
+            radius += ("border-bottom-left-radius:%dpx; border-bottom-right-radius:%dpx;"
+                       % (self.FLAT_RADIUS, self.FLAT_RADIUS))
+        self.setStyleSheet(
+            "QFrame#checkRow{background:rgb(%d,%d,%d); border:none; %s}" % (r, g, b, radius)
+            + "QFrame#checkRow QLabel{background:transparent;}"
+        )
+        self._apply_fade()
+
+    def _apply_fade(self):
+        """「跳转」按钮的可视强度 = **行 hover × 本行的点亮进度**（两个都满才看得见、才点得动）。
+
+        ★用透明度而不是 `setVisible`：隐藏的控件在布局里尺寸归零，左侧文案会重新排版（抖动）；
+          ★`WA_TransparentForMouseEvents` 保证「淡出之后点不到它」（否则等于一颗隐形按钮）——
+          两条都是 `_PermRow._apply_action_opacity` 踩过的坑，照抄。
+        """
+        if self._go_btn is None or self._go_effect is None:
+            return
+        t = self._hover * self._reveal                 # 自检刚开跑（灰）时不许抢先亮出来
+        t = 0.0 if t < 0 else (1.0 if t > 1 else float(t))
+        self._go_effect.setOpacity(t)
+        blocked = t < 0.5
+        if self._go_btn.testAttribute(Qt.WA_TransparentForMouseEvents) != blocked:
+            self._go_btn.setAttribute(Qt.WA_TransparentForMouseEvents, blocked)
+
+    def go_button(self):
+        """失败项那颗「跳转」按钮；**通过 / 提示项 = None**（测试拿它做判据）。"""
+        return self._go_btn
+
+    def set_round_top(self, flag=True):
+        """首行：补上圆角，与分组卡内圆角对齐（`_SettingRow.set_round_top` 同款）。"""
+        self._round_top = bool(flag)
+        self._apply_bg(self._hover)
 
 class GeneralPanel(_MessagePanel, QWidget):
     """通用设置：启动（开机自启）、语音模型（下载 / 安装位置）、静音模式、关闭行为、桌宠。
@@ -5401,6 +6165,12 @@ class GeneralPanel(_MessagePanel, QWidget):
     def _apply_style(self):
         self.setStyleSheet("QWidget { background:#FFFFFF; color:#334155; font-size:13px; }")
 
+    def _add_group_card(self):
+        """新建一张分组卡并挂进滚动区（行加完后记得 `finish()` 补首 / 末行圆角）。"""
+        card = _SettingGroupCard()
+        self._body_lay.addWidget(card)
+        return card
+
     def refresh(self):
         """按注册表实际状态重建（配置里的 auto_start 只作缓存）。"""
         from .autostart import is_enabled
@@ -5410,109 +6180,128 @@ class GeneralPanel(_MessagePanel, QWidget):
 
         _clear_body(self._body_lay)
 
+        # 每个小标题下的行**合并进一张分组卡**（2026-10-06 用户口径）：卡内行间无缝，
+        # 鼠标悬停时该行底色白 → 淡蓝渐变（与 API / 权限 / 设定卡同一套变色）。
         # 所有 `hint=""` = 这一行**不要**说明小字（见 `_SettingRow` 文档）。
         _group_header(self._body_lay, "启动")
-        self._autostart_row = _SettingToggleRow(
+        card = self._add_group_card()
+        self._autostart_row = card.add_row(_SettingToggleRow(
             "开机自启",
             hint="",
             enabled=actual,
             on_toggle=self._toggle_autostart,
-        )
-        self._body_lay.addWidget(self._autostart_row)
+            flat=True,
+        ))
+        card.finish()
 
         # 「语音模型」分组（2026-09-22）：这一行**紧贴**它要锁死的「静音模式」（就在下一个分组），
-        # 用户才看得出因果。组内两行（下载 / 安装位置），与「启动」组只有一行是同一种形态。
+        # 用户才看得出因果。
         _group_header(self._body_lay, "语音模型")
-        self._model_row = _SettingDownloadRow(
+        card = self._add_group_card()
+        self._model_row = card.add_row(_SettingDownloadRow(
             "音色克隆模型下载",
             hint="",
             state_text="未下载",
             on_download=self._download_model,
             on_uninstall=self._uninstall_model,
-        )
-        self._body_lay.addWidget(self._model_row)
-        self._model_dir_row = _SettingPathRow(
+            flat=True,
+        ))
+        self._model_dir_row = card.add_row(_SettingPathRow(
             "安装位置",
             hint="",
             path_text=self._model_dir_display(),
             button_text="更改",
             on_click=self._change_model_dir,
-        )
-        self._body_lay.addWidget(self._model_dir_row)
+            flat=True,
+        ))
+        card.finish()
 
         _group_header(self._body_lay, "模式切换")
-        self._mute_row = _SettingToggleRow(
+        card = self._add_group_card()
+        self._mute_row = card.add_row(_SettingToggleRow(
             "静音模式",
             hint="",
             enabled=bool(self._general().get("mute_mode", False)),
             on_toggle=self._toggle_mute_mode,
-        )
-        self._body_lay.addWidget(self._mute_row)
+            flat=True,
+        ))
         # patpat 模式（2026-09-20）：左键点贴图摸一下她。与静音模式同一套写法（只同步这一行、
         # 不整页重建），但★**不是同一份记忆**：静音已在 2026-09-29 改成落盘，patpat 仍是纯运行时。
         # **不做素材门禁**：`pet/patpat/` 缺图时也允许打开（用户口径「可直接打开」）。
-        self._patpat_row = _SettingToggleRow(
+        self._patpat_row = card.add_row(_SettingToggleRow(
             "patpat模式",
             hint="",
             enabled=bool(self._general().get("patpat_mode", False)),
             on_toggle=self._toggle_patpat_mode,
-        )
-        self._body_lay.addWidget(self._patpat_row)
+            flat=True,
+        ))
+        card.finish()
 
         _group_header(self._body_lay, "关闭行为")
-        self._body_lay.addWidget(
-            _SettingChoiceRow(
-                "关闭主界面时",
-                hint="",
-                options=(("tray", "最小化到托盘"), ("quit", "关闭软件")),
-                current=self._general().get("close_action", "tray"),
-                on_pick=self._set_close_action,
-            )
-        )
+        card = self._add_group_card()
+        card.add_row(_SettingChoiceRow(
+            "关闭主界面时",
+            hint="",
+            options=(("tray", "最小化到托盘"), ("quit", "关闭软件")),
+            current=self._general().get("close_action", "tray"),
+            on_pick=self._set_close_action,
+            flat=True,
+        ))
+        card.finish()
 
         _group_header(self._body_lay, "桌宠调整")
         # 桌宠固定（2026-09-22）：开着 = 角色贴图**不能被拖动**（只锁「拖」，单击抚摸 / 思考气泡照旧）。
         # ★与静音 / patpat 那两行**不同**：这一项是**落盘的偏好**（用户口径「记住选择」），
         #   所以 `refresh()` 里按 cfg 初始化就行，不用像它们那样每次启动强制回「关」。
-        self._lock_row = _SettingToggleRow(
+        card = self._add_group_card()
+        self._lock_row = card.add_row(_SettingToggleRow(
             "桌宠固定",
             hint="",
             enabled=bool(self._general().get("lock_pet", True)),
             on_toggle=self._toggle_pet_lock,
-        )
-        self._body_lay.addWidget(self._lock_row)
+            flat=True,
+        ))
         # 「音量」排在「重置角色位置」之上：常驻设置在前、一次性动作在后。
-        self._volume_row = _SettingVolumeRow(
+        self._volume_row = card.add_row(_SettingVolumeRow(
             "音量",
             hint="",
             value=float(self.cfg.get("volume", 0.5)),
             on_change=self._set_volume,
-        )
-        self._body_lay.addWidget(self._volume_row)
-        self._reset_pos_row = _SettingActionRow(
+            flat=True,
+        ))
+        self._reset_pos_row = card.add_row(_SettingActionRow(
             "重置角色位置",
             hint="",
             button_text="重置位置",
             on_click=self._reset_pet_pos,
-        )
-        self._body_lay.addWidget(self._reset_pos_row)
+            flat=True,
+        ))
+        # 「角色默认位置」（2026-10-06 第十四批 `rev57`）：★排在**一次性动作之下** —— 先定「默认在
+        # 哪一边」，再给一颗「重置位置」立刻回去看效果。★与「桌宠固定」同类：**落盘的偏好**，
+        # `refresh()` 里按 cfg 初始化即可（不像静音 / patpat 那样每次启动强制回某个值）。
+        self._side_row = card.add_row(_SettingSideRow(
+            "角色默认位置",
+            hint="",
+            value=pet_default_side(self.cfg),
+            on_pick=self._set_pet_side,
+            flat=True,
+        ))
+        card.finish()
 
         # 「帮助」分组（P2，2026-10-02）：三件都是**点一下就走**的一次性动作，所以都用
         # `_SettingActionRow`（右侧一颗蓝色镂空按钮，无状态）。★三行各自弹的卡片都在
         # gui.py 里（首引 / 自检 / 更新），判据在 app/health.py 与 app/update.py。
         _group_header(self._body_lay, "帮助")
-        self._body_lay.addWidget(
-            _SettingActionRow("使用引导", hint="", button_text="打开引导",
-                              on_click=self._open_guide)
-        )
-        self._body_lay.addWidget(
-            _SettingActionRow("一键自检", hint="", button_text="开始自检",
-                              on_click=self._run_self_check)
-        )
-        self._body_lay.addWidget(
-            _SettingActionRow("检查更新", hint="", button_text="检查更新",
-                              on_click=self._check_update)
-        )
+        card = self._add_group_card()
+        card.add_row(_SettingActionRow("使用引导", hint="", button_text="打开引导",
+                                       on_click=self._open_guide, flat=True))
+        card.add_row(_SettingActionRow("一键自检", hint="", button_text="开始自检",
+                                       on_click=self._run_self_check, flat=True))
+        # ★2026-10-06（第十四批 `rev57`）用户口径：这一行**左侧**改叫「版本更新」，右侧动作按钮
+        #   仍是「检查更新」—— 左侧说的是**这一栏管什么**，右侧说的是**点一下做什么**。
+        card.add_row(_SettingActionRow("版本更新", hint="", button_text="检查更新",
+                                       on_click=self._check_update, flat=True))
+        card.finish()
 
         # 行全部建好之后，再按**模型是否就位**刷新「下载行」与「静音滑块」的锁死状态。
         # 必须放在这里而不是各行新建时：锁死要动 `_mute_row`，它得先存在。
@@ -5638,8 +6427,25 @@ class GeneralPanel(_MessagePanel, QWidget):
         """
         win = self._win
         ok = bool(win is not None and win.reset_pet_pos())
-        self._msg("桌宠已回到默认位置（屏幕右下角）。" if ok
+        place = "左下角" if pet_default_side(self.cfg) == "left" else "右下角"
+        self._msg("桌宠已回到默认位置（屏幕%s）。" % place if ok
                   else "角色还没就位，稍后再试。", error=not ok)
+
+    def _set_pet_side(self, value):
+        """「角色默认位置」改了 → 落 cfg + 通知主程序（桌宠**立刻**挪过去）。
+
+        ★与「音量」那条同一套：**只动这一行、不整页重建**（此刻这颗自绘件正在处理自己的
+          `mousePressEvent`，销毁它没必要且有风险）。真正「把桌宠挪过去」的动作在 main.py
+          （`on_pet_side_changed`）—— 桌宠不归设置面板管；这里顺手在底部消息行给一句反馈。
+        """
+        side = value if value in PET_SIDES else "right"
+        self._general()["pet_default_side"] = side
+        save_config(self.cfg)
+        if self._win is not None:
+            self._win.notify_pet_side(side)
+        self._msg("已把桌宠默认位置设为左侧：启动与「重置位置」都会落在屏幕左下角。"
+                  if side == "left" else
+                  "已把桌宠默认位置设为右侧：启动与「重置位置」都会落在屏幕右下角。")
 
     # ---- 帮助（P2：使用引导 / 一键自检 / 检查更新，2026-10-02）----
 
@@ -6308,6 +7114,14 @@ class ApiFormDialog(_CardDialog):
       ★只认「源文本能查到一家」的情形；**查不到（自定义地址）⇒ 目标原样不动**
         （用户手填的模型名不能被清掉）。规则见 `app/providers.py::models_for`。
 
+    prefix_attr: 哪个字段用**带只读前缀**的下拉（`PrefixComboBox`）—— 默认 `"base_url"`。
+      ★2026-10-03 用户口径：「要求接口地址的"·"以及这之前的内容不可编辑，仅"·"右侧网址
+        可编辑……并且要能自动识别右侧网址对应的模型名称」。⇒ 那一行的「服务商名 ·」是浮在
+        编辑框里的 `QLabel`（点不到、改不了），编辑框里**只有网址**；网址一变，前缀按
+        `providers.name_for` 自动反查刷新；网址清空 ⇒ 前缀也清空。传 `None` 可关掉。
+      ★★另外这两个下拉**一律不挂 `setToolTip`**（2026-10-03 用户报「悬停出现纯黑色弹窗，
+        需要移除」）—— 本机原生 tooltip 会被渲染成黑条，见 `_ToolTip` 类文档，别再加回来。
+
     判定用户是否点了「确认」用 `confirmed()`（`exec()` 返回 `Accepted`）。
 
     ⚠️ **不要退回 `QMessageBox`**（2026-09-17 用户报「不符合规范」）：它自带系统标题栏、
@@ -6318,7 +7132,8 @@ class ApiFormDialog(_CardDialog):
     # 与 ConfirmDialog / InputDialog 的按钮同尺寸
     BTN_SIZE = (88, 34)
 
-    def __init__(self, title, fields, parent=None, link=("base_url", "model")):
+    def __init__(self, title, fields, parent=None, link=("base_url", "model"),
+                 prefix_attr="base_url"):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -6360,12 +7175,18 @@ class ApiFormDialog(_CardDialog):
             else:
                 # 可编辑下拉（**不是"只能选"**，见类文档）。样式走 HoverComboBox 自带的
                 # 那一套：`#F6FAFF` 底 + `#7DD3FC` 描边 + 15px 胶囊，与 design.md §4.3 一致。
-                edit = HoverComboBox()
-                edit.setEditable(True)
-                # ★★必须 `NoInsert`：否则「回车 = 确认」的那一击会顺手把编辑框里的字
-                #   **插进候选项列表**（Qt 的默认 InsertAtBottom）—— 越用越脏，而且这个脏
-                #   存不下来、下次开又没了，是最难查的那种。
-                edit.setInsertPolicy(QComboBox.NoInsert)
+                if attr == prefix_attr:
+                    # ★「接口地址」那一行：左侧「服务商名 ·」是**只读前缀**，右侧网址可编辑。
+                    #   前缀随值自动反查（空值 ⇒ 前缀也空，见 `PrefixComboBox`）。
+                    edit = PrefixComboBox(prefix_fn=providers.name_for,
+                                          strip_fn=providers.base_url_of)
+                else:
+                    edit = HoverComboBox()
+                    edit.setEditable(True)
+                    # ★★必须 `NoInsert`：否则「回车 = 确认」的那一击会顺手把编辑框里的字
+                    #   **插进候选项列表**（Qt 的默认 InsertAtBottom）—— 越用越脏，而且这个脏
+                    #   存不下来、下次开又没了，是最难查的那种。
+                    edit.setInsertPolicy(QComboBox.NoInsert)
                 for c in choices:
                     if isinstance(c, (tuple, list)) and len(c) == 2:
                         edit.addItem(str(c[0]), c[1])      # (显示文本, userData)
@@ -6373,15 +7194,12 @@ class ApiFormDialog(_CardDialog):
                         edit.addItem(str(c))
                 if placeholder:
                     edit.lineEdit().setPlaceholderText(str(placeholder))
-                # ★**悬停显示完整文本**：卡片 360px 里这行编辑区只有 ~266px（要扣掉
-                #   24×2 内边距、左右边框、右侧 30px 的箭头钮），而「千问 Qwen ·
-                #   https://dashscope.aliyuncs.com/compatible-mode/v1」这种长地址必然被裁
-                #   ⇒ 完整值放 tooltip 兜底（不然用户没法确认自己选的是哪家 / 什么地址）。
-                edit.currentTextChanged.connect(
-                    lambda t, c=edit: c.setToolTip(str(t).strip()))
-                edit.setToolTip(edit.currentText().strip())
+                # ★★**这两个下拉一律不挂 tooltip**（2026-10-03 用户报「鼠标悬停在文本框里会
+                #   出现纯黑色弹窗提示，需要移除」）：卡片里用的是**原生** `setToolTip`，而本机
+                #   Qt 默认 tooltip 会被渲染成一条黑条（项目里早有自绘的 `_ToolTip` 兜这个，
+                #   见其类文档）。⇒ 这里一行都不留，长网址看不全的问题由「前缀独立成控件」缓解。
                 # ★**从下拉里"选"一项之后**把光标停回最前面 —— 光标停在末尾时编辑框会
-                #   滚动显示**尾部**，开头那截服务商名就被切掉了（看着像少了个字）。
+                #   滚动显示**尾部**，开头那截就被切掉了（看着像少了个字）。
                 #   ⚠️只连 `activated`（用户真的从列表里点了），**别连 `currentTextChanged`**
                 #   —— 那个在手输时也发，动光标会把用户打字位置打断。
                 edit.activated.connect(lambda _i, c=edit: _park_cursor(c))
@@ -6535,6 +7353,7 @@ class MainWindow(QWidget):
         self._on_patpat_mode = None       # 「通用设置 → patpat模式」切换后的通知（main.py 注入）
         self._on_pet_lock = None          # 「通用设置 → 桌宠固定」切换后的通知（main.py 注入）
         self._on_volume = None            # 「通用设置 → 音量」改动后的通知（main.py 注入）
+        self._on_pet_side = None          # 「通用设置 → 角色默认位置」切换后的通知（main.py 注入）
         self._page_change_cb = None        # 右栏换页后的通知（main.py 用它重判桌宠气泡）
         # ★提示区（2026-10-02 改口径）：`_health_facts_fn` 由 main.py 注入（只有它知道
         #   「麦克风 / 语音识别就绪没」）；未注入时退回 `health.collect_facts`（只探模型）。
@@ -6915,8 +7734,13 @@ class MainWindow(QWidget):
                                 asr_ok=f.get("asr_ok"))
 
     def self_check(self):
-        """跑一次「一键自检」并弹窗（设置页 / 托盘菜单都汇到这里）。"""
-        SelfCheckDialog.run_check(self, self._build_checks(), on_recheck=self._build_checks)
+        """跑一次「一键自检」并弹窗（设置页 / 托盘菜单都汇到这里）。
+
+        ★`on_target=self._go_health_target`：失败项那颗「跳转」与引导卡的「去设置」**共用同一个
+          落点函数**（2026-10-06 第十四批 `rev57`）—— 「先跳页、后展开分组」那句顺序只维护一处。
+        """
+        SelfCheckDialog.run_check(self, self._build_checks(), on_recheck=self._build_checks,
+                                  on_target=self._go_health_target)
 
     def check_update(self):
         """「检查更新」：弹窗 + 后台线程查 GitHub 最新 release。"""
@@ -6927,13 +7751,27 @@ class MainWindow(QWidget):
 
         ★**非阻塞**（见 `FirstRunDialog.show_guide`）：启动路径里不许 `exec()` 一个模态窗，
           否则 `main()` 回不去、探针全挂。
-        ★点「去设置」⇒ 直接送到「管理 API」页（那是首次必做的那一步）。
+        ★★2026-10-06（`rev55`）用户口径：卡片里**每一项各有一颗「去设置」**，点哪一项去哪一项的
+          落点 —— 由 `_go_health_target` 落地（不再是「一颗按钮只会送管理 API 页」）。
         """
         FirstRunDialog.show_guide(
             self,
             health.guide_items(self.cfg),
-            on_go=lambda: self.open_health_target(health.PAGE_API),
+            on_target=self._go_health_target,
         )
+
+    def _go_health_target(self, page, expand=None):
+        """引导卡某项的「去设置」：先按页跳过去，再（按需）展开那一个折叠分组。
+
+        ★白名单那条必须**展开**「可操作目录/文件夹」（`expand="dirs"`）：收起态下该卡标题行
+          右端的「添加目录」是淡出隐藏的 —— 用户落到权限页只会看到一行标题，不知道下一步点哪
+          （用户口径「这样添加按钮才会显示出来」）。
+        ★**先跳页、后展开**：`open_health_target` 会走一次 `_refresh_settings_panel`（内含
+          `_rebuild()`），分组控件是**新建**的 —— 对着旧对象展开等于没展开。
+        """
+        self.open_health_target(page)
+        if page == health.PAGE_PERMISSIONS and expand:
+            self._perm_panel.expand_group(expand)
 
     def show_model_setup(self):
         """弹「要不要现在装语音模型」（首启那一次；2026-10-02 用户点六）。
@@ -8047,6 +8885,30 @@ class MainWindow(QWidget):
         row = self._general_setting_row("_volume_row")
         if row is not None:
             row.set_value(float(value), notify=False)
+
+    def set_pet_side_cb(self, cb):
+        """设置「角色默认位置被切换」的通知（通用设置里那颗两段式切换件，2026-10-06 `rev57`）。
+
+        与 `set_volume_cb` 同一个写法：设置页自己已经落过 cfg、也在底部提示过了，这里注册的回调
+        只负责「把桌宠挪到新的默认位置」—— 别重复写盘 / 发消息。
+        """
+        self._on_pet_side = cb
+
+    def notify_pet_side(self, side) -> None:
+        """跑一次「桌宠默认位置被切换」的通知（main.py 还没接上时什么也不做）。"""
+        if self._on_pet_side is not None:
+            self._on_pet_side(str(side))
+
+    def sync_pet_side(self, side) -> None:
+        """从别处改了「角色默认位置」后，**只同步设置页那一行**（与 `sync_volume` 同一套写法）。
+
+        ★目前唯一的入口就是设置页那颗切换件（它自己已经切过视觉，这里等于幂等兜底）；这个接口是给
+          「以后右键菜单 / 语音也能改侧别」留的**同一个出口** —— 真接上第二条入口时，那一行必须
+          跟着动，别再各写一份同步。
+        """
+        row = self._general_setting_row("_side_row")
+        if row is not None:
+            row.set_value(str(side), animate=True)
 
     def close_action(self):
         """关闭主界面时的行为：tray=最小化到托盘，quit=关闭软件。"""

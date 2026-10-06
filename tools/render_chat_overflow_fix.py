@@ -30,9 +30,9 @@ from app import gui  # noqa: E402
 OUT = ROOT / "docs" / "screenshots" / "chat-system-message-overflow.png"
 CW, CH = 640, 360
 
-USER_TXT = "进入节能模式"
-SYS = ("已进入节能模式：桌宠压扁待机、不再动画，避免挡住其他软件。"
-       "说「退出节能模式」或右键桌宠选「节能模式」可恢复。")
+USER_TXT = "进入防遮挡模式"
+SYS = ("已进入防遮挡模式：桌宠压扁待机、不再动画，避免挡住其他软件。"
+       "说「退出防遮挡模式」或右键桌宠选「防遮挡模式」可恢复。")
 
 
 def old_add_system(self, text):

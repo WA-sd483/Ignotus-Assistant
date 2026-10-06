@@ -72,7 +72,7 @@ def check_api(cfg) -> Check:
         return Check(
             "api", "API 配置", LEVEL_FAIL,
             "还没有可用的 API Key —— 她说不出话，也不会回复。",
-            "点下面「去设置」，在「管理 API」里填入 API Key（默认 DeepSeek 端点）。",
+            "在「管理 API」里填入 API Key（默认 DeepSeek 端点）。",
         )
     return Check("api", "API 配置", LEVEL_OK,
                  "正在使用「%s / %s」。" % (cur.get("name"), cur.get("model")), "")
@@ -85,7 +85,7 @@ def check_whitelist(cfg) -> Check:
         return Check(
             "whitelist", "权限白名单", LEVEL_FAIL,
             "可操作目录是空的 —— 「打开文件 / 查看目录」会一律被拒绝。",
-            "点下面「去设置」，在「权限管理 → 可操作目录」里添加一个目录。",
+            "在「权限管理 → 可操作目录」里添加一个目录。",
         )
     return Check("whitelist", "权限白名单", LEVEL_OK, "已允许 %d 个目录。" % len(dirs), "")
 

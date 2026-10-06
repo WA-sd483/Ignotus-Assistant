@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""冒烟测试：桌宠的**节能形态**（压扁待机 + 0.6s 变形动画）。
+"""冒烟测试：桌宠的**防遮挡形态**（压扁待机 + 0.6s 变形动画）。
 
 用户要的行为：
-  - `pet/<角色>/idle/` 里放的 `角色名_节能.png` 是**节能形态专用图**，
+  - `pet/<角色>/idle/` 里放的 `角色名_防遮挡.png` 是**防遮挡形态专用图**，
     必须**不进普通帧循环**（否则会跟站姿交替闪烁）；
-  - 站姿显示 150×250；节能形态**宽度不变、高度按它自己的比例** → 150×100；
-  - 进入节能：高度 250→100 **且**不透明度 100%→30% 同时进行，到 30% 换图，
+  - 站姿显示 150×250；防遮挡形态**宽度不变、高度按它自己的比例** → 150×100；
+  - 进入防遮挡：高度 250→100 **且**不透明度 100%→30% 同时进行，到 30% 换图，
     再从 30% 升回 100%；整体 0.6s；**底边不动**（原地压扁，不是往上缩）；
-  - 退出节能是反向的（先淡到 30% 换回站姿，再一边拉高一边淡回）；
-  - 节能期间**保持静态**：切状态（聆听/思考/说话）都不换贴图、不播帧动画；
-  - 该角色没有节能图时进不去（保持原样）。
+  - 退出防遮挡是反向的（先淡到 30% 换回站姿，再一边拉高一边淡回）；
+  - 防遮挡期间**保持静态**：切状态（聆听/思考/说话）都不换贴图、不播帧动画；
+  - 该角色没有防遮挡图时进不去（保持原样）。
 
 跑法（在项目根目录）：
     .venv\\Scripts\\python.exe tests\\smoke_pet.py
@@ -67,7 +67,7 @@ BASE = Path(__file__).resolve().parent.parent
 ALICE = BASE / "pet" / "alice"
 ELLEN = BASE / "pet" / "ellen"
 
-# 原图像素尺寸（断言里用得上）：站姿 300×500、节能图 300×200
+# 原图像素尺寸（断言里用得上）：站姿 300×500、防遮挡图 300×200
 STANCE_PM_H = 500
 PS_PM_H = 200
 
@@ -80,11 +80,11 @@ def new_pet(pet_dir=ALICE, at=(600, 400)):
     return w
 
 
-print("== 1. 节能贴图不参与普通帧循环 ==")
+print("== 1. 防遮挡贴图不参与普通帧循环 ==")
 pet = new_pet()
 for st in petmod.STATES:
     files = pet._files_in(st)
-    check(f"{st} 的帧列表不含节能专用图",
+    check(f"{st} 的帧列表不含防遮挡专用图",
           all(petmod.POWER_SAVE_MARK not in f.stem for f in files),
           str([f.name for f in files]))
 check("idle 只剩站姿 1 帧（300×500）",
@@ -96,16 +96,16 @@ print("== 2. 两种形态的显示尺寸 ==")
 check("站姿基准 = 150×250（高度钉 DISPLAY_HEIGHT、宽度按比例）",
       (pet._normal_w, pet._normal_h) == (150, 250),
       f"{pet._normal_w}×{pet._normal_h}")
-check("节能基准 = 150×100（**宽度不变**、高度按节能图自身比例 300×200）",
+check("防遮挡基准 = 150×100（**宽度不变**、高度按防遮挡图自身比例 300×200）",
       pet._power_save_size() == (150, 100), str(pet._power_save_size()))
 check("启动时就是站姿尺寸",
       (pet.width(), pet.height()) == (150, 250), f"{pet.width()}×{pet.height()}")
 
-print("== 3. 进入节能：逐帧检查压扁 + 变淡 + 换图 ==")
+print("== 3. 进入防遮挡：逐帧检查压扁 + 变淡 + 换图 ==")
 ps_pm = pet._power_save_pixmap()
-check("能取到并加载节能贴图", ps_pm is not None and not ps_pm.isNull())
+check("能取到并加载防遮挡贴图", ps_pm is not None and not ps_pm.isNull())
 bottom0 = pet.y() + pet.height()
-check("进入节能：真的发生了切换", pet.set_power_save(True) is True)
+check("进入防遮挡：真的发生了切换", pet.set_power_save(True) is True)
 anim = pet._ps_anim
 check("动画已启动、时长 = POWER_SAVE_MS（0.6s）",
       anim is not None and anim.duration() == POWER_SAVE_MS,
@@ -132,7 +132,7 @@ drive(0.5)
 check("p=0.5：高度正好压到 100、不透明度正好 0.30（此刻还没换图）",
       snap[0.5][:3] == (100, POWER_SAVE_SWAP_OPACITY, STANCE_PM_H), str(snap[0.5]))
 drive(0.51)
-check("p>0.5：已换成节能图（300×200），不透明度仍从 0.30 起",
+check("p>0.5：已换成防遮挡图（300×200），不透明度仍从 0.30 起",
       snap[0.51][2] == PS_PM_H and snap[0.51][1] > POWER_SAVE_SWAP_OPACITY,
       str(snap[0.51]))
 drive(0.75)
@@ -140,28 +140,28 @@ check("p=0.75：高度保持 100、不透明度升到 0.65",
       snap[0.75][:2] == (100, 0.65), str(snap[0.75]))
 drive(1.0)
 pet._ps_finished()
-check("p=1：节能形态完全显形（高 100、不透明 1.0、图 300×200）",
+check("p=1：防遮挡形态完全显形（高 100、不透明 1.0、图 300×200）",
       snap[1.0][:3] == (100, 1.0, PS_PM_H), str(snap[1.0]))
 check("全程**底边不动**（原地压扁，不是往上缩）",
       all(v[3] == bottom0 for v in snap.values()),
       str({k: v[3] for k, v in snap.items()}))
-check("动画基准尺寸切到节能形态", (pet._base_w, pet._base_h) == (150, 100))
+check("动画基准尺寸切到防遮挡形态", (pet._base_w, pet._base_h) == (150, 100))
 check("进入后 is_power_save() 为真", pet.is_power_save())
 
-print("== 4. 节能期间保持静态（切状态也不换图、不动画）==")
-check("节能期间帧定时器已停", not pet._timer.isActive())
+print("== 4. 防遮挡期间保持静态（切状态也不换图、不动画）==")
+check("防遮挡期间帧定时器已停", not pet._timer.isActive())
 pet.set_state("speaking")
-check("切到 speaking：贴图仍是节能图（没被说话帧顶掉）",
+check("切到 speaking：贴图仍是防遮挡图（没被说话帧顶掉）",
       pet._label.pixmap().height() == PS_PM_H, str(pet._label.pixmap().height()))
 check("切到 speaking：不启动帧动画", not pet._timer.isActive())
 check("切到 speaking：状态与帧列表已记住（退出时能恢复）",
       pet._state == "speaking" and len(pet._play_frames) > 1,
       f"{pet._state} n={len(pet._play_frames)}")
-check("切到 speaking：窗口尺寸仍是节能形态", (pet.width(), pet.height()) == (150, 100))
+check("切到 speaking：窗口尺寸仍是防遮挡形态", (pet.width(), pet.height()) == (150, 100))
 
-print("== 5. 退出节能：反向动画（先淡、换回、再拉高）==")
+print("== 5. 退出防遮挡：反向动画（先淡、换回、再拉高）==")
 bottom1 = pet.y() + pet.height()
-check("退出节能：真的发生了切换", pet.set_power_save(False) is True)
+check("退出防遮挡：真的发生了切换", pet.set_power_save(False) is True)
 check("退出：动画已启动", pet._ps_anim is not None)
 pet._ps_anim.stop()
 out = []
@@ -174,7 +174,7 @@ def drive_out(p):
 
 
 drive_out(0.0)
-check("退出 p=0：仍是节能形态原样（高 100、不透明 1.0）",
+check("退出 p=0：仍是防遮挡形态原样（高 100、不透明 1.0）",
       out[0][:3] == (100, 1.0, PS_PM_H), str(out[0]))
 drive_out(0.5)
 check("退出 p=0.5：高度不变、不透明度正好 0.30（还没换图）",
@@ -206,11 +206,11 @@ check("退出（无动画）→ 回调一次 False，尺寸复位",
       and (pet._base_w, pet._base_h) == (150, 250),
       str(calls))
 
-print("== 7. 没有节能贴图的角色 ==")
+print("== 7. 没有防遮挡贴图的角色 ==")
 pet2 = new_pet(ELLEN, at=(900, 400))
-check("Ellen 没有节能贴图（`_power_save_pixmap()` 为 None）",
+check("Ellen 没有防遮挡贴图（`_power_save_pixmap()` 为 None）",
       pet2._power_save_pixmap() is None)
-check("Ellen 进不了节能：返回 False、状态不变",
+check("Ellen 进不了防遮挡：返回 False、状态不变",
       pet2.set_power_save(True) is False and not pet2.is_power_save())
 check("Ellen 的 idle 帧照常可用（2 帧）", len(pet2._frames_for("idle")) == 2)
 
@@ -218,14 +218,14 @@ print("== 8. 真动画确实会自己跑完（600ms，走真事件循环）==")
 pet3 = new_pet(ALICE, at=(300, 200))
 bottom_before = pet3.y() + pet3.height()
 t0 = time.time()
-check("进入节能（带动画）", pet3.set_power_save(True) is True)
+check("进入防遮挡（带动画）", pet3.set_power_save(True) is True)
 while pet3._ps_anim is not None and (time.time() - t0) < 3.0:
     qapp.processEvents()
     time.sleep(0.01)
 dt = time.time() - t0
 check("动画自行结束（不是一直挂着）", pet3._ps_anim is None, f"{dt:.2f}s")
 check("耗时落在合理区间（0.6s ± 余量）", 0.3 <= dt <= 2.0, f"{dt:.2f}s")
-check("结束后：节能态 + 尺寸 150×100 + 不透明度 1.0",
+check("结束后：防遮挡态 + 尺寸 150×100 + 不透明度 1.0",
       pet3.is_power_save() and (pet3.width(), pet3.height()) == (150, 100)
       and pet3._label_effect.opacity() == 1.0,
       f"{pet3.width()}×{pet3.height()} op={pet3._label_effect.opacity()}")
@@ -439,7 +439,7 @@ check("挪完之后尾巴尖仍钉在贴图左边 −5 / 5-7 高处",
 pet4.set_power_save(True, animate=False)
 qapp.processEvents()
 _r5 = pet4._sprite_rect()
-check("节能变形（贴图变矮）后锚点重算 —— 用的是 _label 当前 geometry，不是 _base_h",
+check("防遮挡变形（贴图变矮）后锚点重算 —— 用的是 _label 当前 geometry，不是 _base_h",
       _r5.height() == 100
       and b.y() + round(b.anchor_point.y()) == _r5.y() + 100 - round(100 * 5 / 7),
       f"label={_r5} bubble_anchor_y={b.y() + round(b.anchor_point.y())}")
@@ -679,12 +679,12 @@ check("_build_menu() 返回自绘弹窗 `_MenuPopup`（只构造、不 exec，�
       isinstance(pet7._build_menu(), petmod._MenuPopup))
 
 _acts = _menu_acts(pet7)
-check("菜单项顺序：**音量条** / 切换 / 节能模式 / patpat模式 / 桌宠固定 / 主界面 / 设置 / 退出"
+check("菜单项顺序：**音量条** / 切换 / 防遮挡模式 / patpat模式 / 桌宠固定 / 主界面 / 设置 / 退出"
       "（2026-09-19 音量条置顶；它是自绘弹窗里的 volume 行，row_text() 为空串；"
-      "2026-09-20 十七改在「节能模式」下面插了同样属于「模式」的「patpat模式」；"
+      "2026-09-20 十七改在「防遮挡模式」下面插了同样属于「模式」的「patpat模式」；"
       "2026-09-22 又在它下面插了「桌宠固定」—— 同属「模式 / 行为」类开关）",
       [t for (t, _c, _k, sep) in _acts if not sep]
-      == ["", "切换", "节能模式", "patpat模式", "桌宠固定", "主界面", "设置", "退出"],
+      == ["", "切换", "防遮挡模式", "patpat模式", "桌宠固定", "主界面", "设置", "退出"],
       str([t for (t, _c, _k, sep) in _acts if not sep]))
 check("两条分隔线：音量条之后一条、切换子菜单之后一条",
       [i for i, a in enumerate(_acts) if a[3]] == [1, 3], str(_acts))
@@ -1179,7 +1179,7 @@ _t9._on_hide_done()
 qapp.processEvents()
 check("事件结束后底下已经没有状态可露 → 整条收起", not pet9.is_toast_visible())
 
-# ---- 17e. 跟随贴图：挪位 / 节能变形都重算 ----
+# ---- 17e. 跟随贴图：挪位 / 防遮挡变形都重算 ----
 pet9.set_state_toast("待机中", dots=True)
 _t9._on_show_done()
 pet9.move(300, 400)
@@ -1192,7 +1192,7 @@ _y9b = _t9.y()
 pet9.set_power_save(True, animate=False)
 qapp.processEvents()
 _r9c = pet9._sprite_rect()
-check("节能形态压扁（贴图顶边往下走）后同样重算，不是停在旧高度",
+check("防遮挡形态压扁（贴图顶边往下走）后同样重算，不是停在旧高度",
       _t9.y() == _r9c.y() - petmod.TOAST_GAP - petmod.TOAST_H - petmod.TOAST_POP_DY and _t9.y() != _y9b,
       f"{_y9b} -> {_t9.y()}")
 pet9.set_power_save(False, animate=False)
@@ -1743,9 +1743,9 @@ check("逐行高：音量条 28 / 分隔线 9 / 菜单项 = 字体行高 + 16（
       [r.height() for r in _rects19]
       == [petmod.MENU_ITEM_H, _sep_h19, _item_h19, _sep_h19] + [_item_h19] * 6,
       str([r.height() for r in _rects19]))
-check("行序：音量条 / 分隔线 / 切换 / 分隔线 / 节能模式 / patpat模式 / 桌宠固定 / 主界面 / 设置 / 退出",
+check("行序：音量条 / 分隔线 / 切换 / 分隔线 / 防遮挡模式 / patpat模式 / 桌宠固定 / 主界面 / 设置 / 退出",
       [_m19.row_text(i) for i in range(len(_m19.rows()))]
-      == ["", "", "切换", "", "节能模式", "patpat模式", "桌宠固定", "主界面", "设置", "退出"],
+      == ["", "", "切换", "", "防遮挡模式", "patpat模式", "桌宠固定", "主界面", "设置", "退出"],
       str([_m19.row_text(i) for i in range(len(_m19.rows()))]))
 
 _avail19 = QRect(0, 0, 1920, 1080)
@@ -2700,7 +2700,7 @@ _real_cursor19 = petmod.QCursor
 petmod.QCursor = _Cursor19
 try:
     _row_h19 = 8                              # 「设置」那一行（行序见 `_build_menu`；2026-09-20
-    #                                           十七改在「节能模式」下面插了「patpat模式」→ 7 → 8）
+    #                                           十七改在「防遮挡模式」下面插了「patpat模式」→ 7 → 8）
     _Cursor19.p = _m19h.mapToGlobal(_m19h.row_rect(_row_h19).center())
     _m19h._hover = -1
     _m19h._hover_tick()
@@ -2765,7 +2765,7 @@ check("⚠️ 十七改：点在**二级**面板上的按下仍然放行（返�
       _m19h.eventFilter(_m19h, _press19(_sub19h._panel_global_rect().center())) is False
       and _m19h._swallow_release is False,
       f"swallow={_m19h._swallow_release}")
-_m19h._rows[4]["enabled"] = False              # 假装「节能模式」被禁用（艾莲那种情形）
+_m19h._rows[4]["enabled"] = False              # 假装「防遮挡模式」被禁用（艾莲那种情形）
 check("⚠️ 十七改：点**禁用的项** → 吃掉这一下、不触发、也不关（与二级没开时逐字一致）",
       _m19h.eventFilter(_m19h, _press19(
           _m19h.mapToGlobal(_m19h.row_rect(4).center()))) is True
@@ -2792,12 +2792,12 @@ pet19._menu_open = False
 pet19.close()
 qapp.processEvents()
 
-print("== 20. patpat 模式：左键抚摸（抬起 50 → 下压 150 → 抬起 100ms）+ 贴图形变（站姿 35/12、节能态 20/8）+ 连点截断重播 + **两套独立音效**（2026-09-20 十八 / 十九 / 二十 / 二十一 / 二十二改）==")
+print("== 20. patpat 模式：左键抚摸（抬起 50 → 下压 150 → 抬起 100ms）+ 贴图形变（站姿 35/12、防遮挡态 20/8）+ 连点截断重播 + **两套独立音效**（2026-09-20 十八 / 十九 / 二十 / 二十一 / 二十二改）==")
 from app import config as cfgmod20  # noqa: E402
 from app import patpat as ppmod  # noqa: E402
 
 # ---- 20a. 常量与纯几何（不依赖窗口，先把「口径」钉死）----
-check("常量：三帧 50 / 150 / 100（合 300ms）、帧序 (0,1,0)、点击-拖动分界 6px、节能态落点比例 3/8",
+check("常量：三帧 50 / 150 / 100（合 300ms）、帧序 (0,1,0)、点击-拖动分界 6px、防遮挡态落点比例 3/8",
       (ppmod.PATPAT_F1_MS, ppmod.PATPAT_F2_MS, ppmod.PATPAT_F3_MS, ppmod.PATPAT_TOTAL_MS,
        ppmod.PATPAT_SEQ, ppmod.PATPAT_CLICK_SLOP,
        ppmod.PATPAT_PS_BOTTOM_RATIO) == (50, 150, 100, 300, (0, 1, 0), 6, 0.375),
@@ -2825,8 +2825,8 @@ check("形变常量（站姿，二十改**加大**）：高 −35px、宽**每�
        ppmod.PATPAT_SQUASH_MS) == (35, 12, 24, 80),
       str((ppmod.PATPAT_SQUASH_H, ppmod.PATPAT_SQUASH_PER_SIDE, ppmod.PATPAT_SQUASH_W,
            ppmod.PATPAT_SQUASH_MS)))
-check("★形变常量（**节能态单独一套**，二十改）：高 −20px、宽**每侧** +8px（合计 16）——"
-      "节能态那张扁平贴图只有 100px 高，照站姿的 35px 压会矮掉 35%（站姿那套才 14%），所以单独定量",
+check("★形变常量（**防遮挡态单独一套**，二十改）：高 −20px、宽**每侧** +8px（合计 16）——"
+      "防遮挡态那张扁平贴图只有 100px 高，照站姿的 35px 压会矮掉 35%（站姿那套才 14%），所以单独定量",
       (ppmod.PATPAT_SQUASH_H_PS, ppmod.PATPAT_SQUASH_PER_SIDE_PS, ppmod.PATPAT_SQUASH_W_PS)
       == (20, 8, 16),
       str((ppmod.PATPAT_SQUASH_H_PS, ppmod.PATPAT_SQUASH_PER_SIDE_PS, ppmod.PATPAT_SQUASH_W_PS)))
@@ -2836,7 +2836,7 @@ check("形变纯几何（站姿）：0.0 = 原形（150×250）、1.0 = 压到�
       and ppmod.patpat_squash_size(150, 250, 1.0) == (174, 215)
       and ppmod.patpat_squash_size(150, 250, 0.5) == (162, 232),
       str([ppmod.patpat_squash_size(150, 250, p) for p in (0.0, 0.5, 1.0)]))
-check("★形变纯几何（节能态）：同一张扁平贴图 150×100 → 166×80（高 −20 宽 +16）——"
+check("★形变纯几何（防遮挡态）：同一张扁平贴图 150×100 → 166×80（高 −20 宽 +16）——"
       "**两套量由 `power_save` 参数选**，不是照着尺寸猜的（不传就该是站姿那套 174×65）",
       ppmod.patpat_squash_size(150, 100, 1.0, power_save=True) == (166, 80)
       and ppmod.patpat_squash_size(150, 100, 1.0, power_save=False) == (174, 65),
@@ -2846,7 +2846,7 @@ check("形变下沉量（站姿，= 那只手要跟着往下挪多少）：0 →
       (ppmod.patpat_squash_drop(0.0), ppmod.patpat_squash_drop(0.5),
        ppmod.patpat_squash_drop(1.0)) == (0, 18, 35),
       str([ppmod.patpat_squash_drop(p) for p in (0.0, 0.5, 1.0)]))
-check("★形变下沉量（节能态）：压到底 → 20px、半程 → 10px（与它那套 20px 高度形变自洽）",
+check("★形变下沉量（防遮挡态）：压到底 → 20px、半程 → 10px（与它那套 20px 高度形变自洽）",
       ppmod.patpat_squash_drop(1.0, power_save=True) == 20
       and ppmod.patpat_squash_drop(0.5, power_save=True) == 10
       and ppmod.patpat_squash_drop(1.0, power_save=False) == 35,
@@ -2884,10 +2884,10 @@ check("普通态：叠加图**左上角**与贴图左上角重合（画布口径
       ppmod.patpat_pos(QRect(100, 200, 150, 250), 150, 113, power_save=False) == (100, 200),
       str(ppmod.patpat_pos(QRect(100, 200, 150, 250), 150, 113, power_save=False)))
 _pspos20 = ppmod.patpat_pos(QRect(100, 200, 150, 100), 150, 113, power_save=True)
-check("节能态：叠加图**左下角**落在贴图「自下往上 3/8」处"
+check("防遮挡态：叠加图**左下角**落在贴图「自下往上 3/8」处"
       "（200+100−round(100×3/8)=262 → 顶边 262−113=149）",
       _pspos20 == (100, 149), str(_pspos20))
-check("节能态那只手会**高出贴图窗口顶边**（顶边 149 < 贴图顶边 200）——"
+check("防遮挡态那只手会**高出贴图窗口顶边**（顶边 149 < 贴图顶边 200）——"
       "所以它必须是独立顶层窗，做子控件会被父窗直接裁掉",
       _pspos20[1] < 200, str(_pspos20))
 
@@ -2914,7 +2914,7 @@ check("toggle 反转（右键菜单那一行点的是它），回调收到 False
       pet20.toggle_patpat() is True and pet20.is_patpat() is False
       and _calls20 == [True, False], str(_calls20))
 
-# 素材门禁：**不做** —— 缺图也允许打开（用户口径「可直接打开」，与节能模式那一行刻意不同）
+# 素材门禁：**不做** —— 缺图也允许打开（用户口径「可直接打开」，与防遮挡模式那一行刻意不同）
 # ★二十一改：缺图**不再等于「点下去没反应」** —— 贴图照常形变，只是不叠手、不出声。
 pet20._patpat_scanned = True
 pet20._patpat_frames = ()
@@ -2984,7 +2984,7 @@ check("模式开着时点一下 → 立刻显示「抬起」（第 0 帧）、�
       f"shown={pet20.is_patpat_playing()} idx={pet20.patpat_overlay_index()} "
       f"step={pet20.patpat_step()}")
 _ov20 = pet20._patpat_ov
-check("那只手是**独立顶层窗** + 鼠标穿透 + 置顶（三个缺一不可：节能态会高出贴图顶边 → 子控件被裁；"
+check("那只手是**独立顶层窗** + 鼠标穿透 + 置顶（三个缺一不可：防遮挡态会高出贴图顶边 → 子控件被裁；"
       "整块盖在贴图上 → 不穿透就把「摸她」这一下吃了）",
       _ov20.isWindow()
       and bool(_ov20.windowFlags() & Qt.WindowTransparentForInput)
@@ -3225,32 +3225,32 @@ check("静音模式下点贴图照样摸得动，音效也照播（**原声**，
       pet20.is_patpat_playing() is True and pet20.patpat_overlay_index() == 0)
 _pump_until(lambda: not pet20.is_patpat_playing())
 
-pet20.set_power_save(True, animate=False)      # 节能态（贴图被压扁）
+pet20.set_power_save(True, animate=False)      # 防遮挡态（贴图被压扁）
 qapp.processEvents()
-check("节能态下 patpat 照样能开（两个模式共用同一只贴图）",
+check("防遮挡态下 patpat 照样能开（两个模式共用同一只贴图）",
       pet20._power_save is True and pet20.is_patpat() is True)
 _r20 = pet20._sprite_rect()
 QTest.mouseClick(pet20, Qt.LeftButton)
 qapp.processEvents()
 _exp20 = ppmod.patpat_pos(_r20, 150, 113, power_save=True)
-check("节能态落点：叠加图**左下角** = 贴图「自下往上 3/8」处（横向仍与贴图左边对齐）",
+check("防遮挡态落点：叠加图**左下角** = 贴图「自下往上 3/8」处（横向仍与贴图左边对齐）",
       pet20._patpat_ov.pos() == QPoint(_exp20[0], _exp20[1]),
       f"{pet20._patpat_ov.pos()} vs {_exp20}")
-check("节能态那只手确实**高出贴图顶边**（y 比贴图顶边更小）—— 顶层窗的意义就在这儿",
+check("防遮挡态那只手确实**高出贴图顶边**（y 比贴图顶边更小）—— 顶层窗的意义就在这儿",
       pet20._patpat_ov.y() < _r20.y(),
       f"ov_y={pet20._patpat_ov.y()} sprite_y={_r20.y()}")
-check("节能态那只手的显示尺寸**不跟着压扁**（仍按站姿系数 150×113）——"
-      "用户给节能态单独指定了落点，说明手的大小是不变的",
+check("防遮挡态那只手的显示尺寸**不跟着压扁**（仍按站姿系数 150×113）——"
+      "用户给防遮挡态单独指定了落点，说明手的大小是不变的",
       (pet20._patpat_ov.width(), pet20._patpat_ov.height()) == (150, 113),
       f"{pet20._patpat_ov.width()}×{pet20._patpat_ov.height()}")
 _pump_until(lambda: pet20.patpat_squash_progress() >= 1.0)
-check("★节能态下**贴图自己照样形变**，但走的是**节能态那一套量**（150×100 → 166×80：高 −20、每侧 +8）"
+check("★防遮挡态下**贴图自己照样形变**，但走的是**防遮挡态那一套量**（150×100 → 166×80：高 −20、每侧 +8）"
       "—— 不是站姿那套 35/12（那会算成 174×65，矮掉 35%）",
       (pet20._sprite_rect().width(), pet20._sprite_rect().height()) == (166, 80)
       and (pet20._patpat_ov.width(), pet20._patpat_ov.height()) == (150, 113),
       f"{pet20._sprite_rect()} ov={pet20._patpat_ov.width()}×{pet20._patpat_ov.height()}")
-check("★节能态形变中那只手**横向仍不动**、纵向 = 3/8 落点再下沉 **20px**（节能态那套的下沉量，不是 35）"
-      "（用「无形变矩形」算落点这条口径在节能态同样成立）",
+check("★防遮挡态形变中那只手**横向仍不动**、纵向 = 3/8 落点再下沉 **20px**（防遮挡态那套的下沉量，不是 35）"
+      "（用「无形变矩形」算落点这条口径在防遮挡态同样成立）",
       pet20._patpat_ov.x() == _r20.x() and pet20._patpat_ov.y() == _exp20[1] + 20,
       f"ov={pet20._patpat_ov.pos()} x={_r20.x()} y={_exp20[1]}+20")
 _pump_until(lambda: not pet20.is_patpat_playing())
@@ -3262,7 +3262,7 @@ check("收尾：三个模式各自关掉；patpat 关掉后那只手也收干净
       pet20._power_save is False and pet20._muted is False and pet20.is_patpat() is False
       and pet20.is_patpat_playing() is False)
 
-# ---- 20f-2. 形变与节能变形**互斥**（两者都改窗口几何，同时跑会互相覆盖）----
+# ---- 20f-2. 形变与防遮挡变形**互斥**（两者都改窗口几何，同时跑会互相覆盖）----
 pet20.set_patpat(True)
 _pet20_base = pet20._sprite_rect()
 QTest.mouseClick(pet20, Qt.LeftButton)
@@ -3273,16 +3273,16 @@ check("前提：此刻贴图确实被压着（174×215）",
       f"sq={pet20.patpat_squash_progress()} {pet20._sprite_rect()}")
 _pw20 = pet20.set_power_save(True, animate=False)
 qapp.processEvents()
-check("★切节能态会**先把 patpat 收干净**（手收了、形变逐像素还原、基准也清了）——"
+check("★切防遮挡态会**先把 patpat 收干净**（手收了、形变逐像素还原、基准也清了）——"
       "不这么做两套几何会打架，留下一张永久被压扁或尺寸对不上的贴图",
       _pw20 is True and pet20.is_patpat_playing() is False
       and pet20.patpat_squash_progress() == 0.0 and pet20._patpat_sq_base is None,
       f"pw={_pw20} shown={pet20.is_patpat_playing()} sq={pet20.patpat_squash_progress()}")
-check("收干净之后才切形态：节能态尺寸是按**未形变**的基准算的（150×100，不是 174×215 的残留）",
+check("收干净之后才切形态：防遮挡态尺寸是按**未形变**的基准算的（150×100，不是 174×215 的残留）",
       pet20._power_save is True
       and (pet20._sprite_rect().width(), pet20._sprite_rect().height()) == (150, 100),
       f"{pet20._sprite_rect()}")
-check("退出节能态后回到站姿 150×250、**底边不动**（形变那笔账一分没多记）",
+check("退出防遮挡态后回到站姿 150×250、**底边不动**（形变那笔账一分没多记）",
       pet20.set_power_save(False, animate=False) is True
       and (pet20._sprite_rect().width(), pet20._sprite_rect().height()) == (150, 250)
       and pet20._sprite_rect().y() + 250 == _pet20_base.y() + _pet20_base.height(),
@@ -3293,14 +3293,14 @@ qapp.processEvents()
 # ---- 20g. 右键菜单多一行「patpat模式」（勾选态反映当前状态）----
 _acts20 = _menu_acts(pet20)
 _names20 = [t for (t, _c, _k, sep) in _acts20 if not sep]
-check("菜单里多了「patpat模式」，紧跟在「节能模式」后面（两个都属于「模式」，排在一起）",
+check("菜单里多了「patpat模式」，紧跟在「防遮挡模式」后面（两个都属于「模式」，排在一起）",
       "patpat模式" in _names20
-      and _names20.index("patpat模式") == _names20.index("节能模式") + 1,
+      and _names20.index("patpat模式") == _names20.index("防遮挡模式") + 1,
       str(_names20))
 _row20 = [a for a in _acts20 if a[0] == "patpat模式"][0]
 check("「patpat模式」是可勾选项、未勾选时 checked 为假（与 is_patpat() 一致）",
       _row20[1] is True and _row20[2] is False and pet20.is_patpat() is False, str(_row20))
-check("它**没有**素材门禁（不像节能模式那样带 enabled=False）—— 用户口径「可直接打开」",
+check("它**没有**素材门禁（不像防遮挡模式那样带 enabled=False）—— 用户口径「可直接打开」",
       _menu_row(pet20, "patpat模式")["enabled"] is True,
       str(_menu_row(pet20, "patpat模式").get("enabled")))
 pet20.set_patpat(True)
@@ -3418,20 +3418,20 @@ check("还原探针：音效对象（**两套**）/ 叠加窗上不再挂着测�
       and pet20._normal_pet_audio.play == _orig21_np_play
       and pet20._patpat_ov.show_at == _orig21_show)
 
-# 不开模式 + **节能态**：形变必须走节能态那一套量（20 / 每侧 8）
+# 不开模式 + **防遮挡态**：形变必须走防遮挡态那一套量（20 / 每侧 8）
 pet20.set_power_save(True, animate=False)
 qapp.processEvents()
 _pb21 = pet20._sprite_rect()
 QTest.mouseClick(pet20, Qt.LeftButton)
 qapp.processEvents()
 _pump_until(lambda: pet20.patpat_squash_progress() >= 1.0)
-check("★不开模式 + 节能态：走的是节能态那一套量（150×100 → 166×80），不是站姿的 174×65；"
+check("★不开模式 + 防遮挡态：走的是防遮挡态那一套量（150×100 → 166×80），不是站姿的 174×65；"
       "那只手照样不出现",
       (pet20._sprite_rect().width(), pet20._sprite_rect().height()) == (166, 80)
       and pet20.is_patpat_playing() is False,
       str(pet20._sprite_rect()))
 _pump_until(lambda: pet20.patpat_step() == 0)
-check("…并且照样逐像素还原（节能态缺手也不能留残迹）",
+check("…并且照样逐像素还原（防遮挡态缺手也不能留残迹）",
       pet20._sprite_rect() == _pb21 and pet20.patpat_squash_progress() == 0.0
       and pet20.is_patpat_playing() is False,
       f"{pet20._sprite_rect()} vs {_pb21}")
@@ -3826,7 +3826,7 @@ check("结构层：形变尺寸必须走纯几何 `patpat_squash_size()`（不�
       and _uses_name(_SRC20, "PetWindow", "_patpat_follow", "patpat_squash_drop"))
 check("★结构层（二十改）：两套形变量**按形态选** —— `_patpat_apply_squash` 与 `_patpat_follow` "
       "都必须把 `self._power_save` 传下去。不传就会一直用站姿那套 35/12，"
-      "节能态那张扁平贴图会被压掉 35%（只剩 65px）—— 而行为断言只在**两条路都跑到**时才抓得到，"
+      "防遮挡态那张扁平贴图会被压掉 35%（只剩 65px）—— 而行为断言只在**两条路都跑到**时才抓得到，"
       "这条结构层是它的保险",
       _uses_name(_SRC20, "PetWindow", "_patpat_apply_squash", "_power_save")
       and _uses_name(_SRC20, "PetWindow", "_patpat_follow", "_power_save"),
@@ -3841,7 +3841,7 @@ check("结构层：`set_power_save()` 在切形态**之前**先 `_patpat_stop()`
       _calls_name(_SRC20, "PetWindow", "set_power_save", "_patpat_stop"))
 check("结构层（反向）：形变期间给手定位**必须**用存下来的「无形变矩形」`_patpat_sq_base`"
       " —— `_patpat_follow` 里不许直接拿 `self._sprite_rect()` 的 x 去算（那样手会跟着左边界横移"
-      " 12px（节能态 8px），违背用户口径「横向不要有其他改变」）",
+      " 12px（防遮挡态 8px），违背用户口径「横向不要有其他改变」）",
       "_patpat_sq_base" in inspect.getsource(petmod.PetWindow._patpat_follow))
 check("★结构层（二十改）：`_patpat_stop()`（连点 / 关模式 / 换角色 / 关窗四条路共用）里必须**动到音效对象**"
       " —— 「连点截断上一轮音频」靠的就是它；只收手不掐音频，上一段会继续响到放完",
@@ -4455,7 +4455,7 @@ check("★行为：收掉之后整体不透明度回到 1.0（下一轮从干净
       _pet22.thinking_opacity() == 1.0)
 
 # ---- 23 改：`_patpat_stop()` **不再**收气泡（它每次单击都会走，收了就打断连点）----
-# 真正要收的四个出口（关模式 / 换角色 / 切节能 / 关窗）各自显式调 `_thinking_dismiss()`。
+# 真正要收的四个出口（关模式 / 换角色 / 切防遮挡 / 关窗）各自显式调 `_thinking_dismiss()`。
 _pet22._thinking_play()
 _pump_until(lambda: _pet22.thinking_frame_opacities() == [1.0, 1.0, 1.0], 1.0)
 _pet22._patpat_stop()
@@ -5061,7 +5061,7 @@ check("★行为：已经抽到了一句内容（`content()` 的标签与数值�
       _ov23.content() is not None and _ov23.content() in _pet23._thinking_content(),
       str(_ov23.content()))
 
-# ★比例本身：由 PetWindow 从**真实素材**算（站姿/节能态同值 0.5；换角色则各按自己的图）
+# ★比例本身：由 PetWindow 从**真实素材**算（站姿/防遮挡态同值 0.5；换角色则各按自己的图）
 check("★★行为（二轮）：`_thinking_ratio()` = 显示宽 ÷ 原图宽 = 150/300 = **0.5**"
       "（走的是 `_normal_size()` 的**标称**显示宽，不是拍贴图时会乱跳的实时几何）",
       _pet23._sprite_natural_w() == 300 and _pet23._sprite_display_w() == 150
@@ -5069,7 +5069,7 @@ check("★★行为（二轮）：`_thinking_ratio()` = 显示宽 ÷ 原图宽 =
       "%s / %s" % (_pet23._sprite_natural_w(), _pet23._sprite_display_w()))
 _keep_ps23 = _pet23._power_save
 _pet23._power_save = True
-check("★★行为（二轮）：**节能态也是 0.5**（节能图原图 300×200、在屏宽仍是 150）⇒ 两种形态下"
+check("★★行为（二轮）：**防遮挡态也是 0.5**（防遮挡图原图 300×200、在屏宽仍是 150）⇒ 两种形态下"
       "气泡尺寸**相同**",
       _pet23._sprite_natural_w() == 300 and _pet23._sprite_display_w() == 150
       and abs(_pet23._thinking_ratio() - 0.5) < 1e-9,
@@ -5532,6 +5532,77 @@ check("★累计：默认路径（项目根 `stats.json`）读得到、不抛 �
 petmod.stats.prefetch_balance = _keep_pf23
 _pet23.close()
 qapp.processEvents()
+
+# ============================================================================
+# §新增（本批）：桌宠窗的**进程身份** —— 别让系统 / 管家类软件把我们当匿名弹窗
+#   用户口径（2026-10-06 原话）：「现在桌宠会被电脑系统识别为弹窗，需要避免这种情况发生」
+#   真凶 = 本机的**华为电脑管家**「弹窗拦截」（`components\PCOptimization\PopUpBlockingMgr.dll`；
+#   用户看到的浮条就是它的 `BlockingPopup.xml` —— 两个按钮 = 忽略 / 拦截）。
+#
+#   ★离屏**量不到** HWND（`GetWindowTextW` / `GetWindowLongPtrW` 没有对象可量）⇒
+#     这里只锁**源头**；真机那几条量测走 `tools/pet_popup_probe.py`（项目惯例：平台差异走真机探针）。
+#   锁三件：
+#     ① `app/winapp.py` 的两条身份值钉死绝对字面量；
+#     ② `main()` 里注册 AUMID 的调用**排在 `QApplication(...)` 之前**（比 lineno，不看文字）；
+#     ③ `setApplicationName` 的**实参走 AST 取身份**（必须是 `winapp.APP_TITLE`）。
+# ============================================================================
+print("== §新增：进程身份（AppUserModelID + 应用名） ==")
+import ctypes as _ctypes_pid  # noqa: E402
+from app import winapp as _winapp_pid  # noqa: E402
+
+check("`winapp.APP_ID` 钉死绝对字面量（改名 / 改大小写都要红）",
+      _winapp_pid.APP_ID == "IgnotusAssistant", _winapp_pid.APP_ID)
+check("`winapp.APP_TITLE` 钉死绝对字面量（标题兜底就靠它）",
+      _winapp_pid.APP_TITLE == "Ignotus Assistant", _winapp_pid.APP_TITLE)
+if _winapp_pid._HAS_WIN32:
+    _ctypes_pid.windll.shell32.GetCurrentProcessExplicitAppUserModelID.argtypes = [
+        _ctypes_pid.POINTER(_ctypes_pid.c_wchar_p)]
+    _pid_ok = _winapp_pid.ensure_app_id()
+    _pid_p = _ctypes_pid.c_wchar_p()
+    _pid_hr = _ctypes_pid.windll.shell32.GetCurrentProcessExplicitAppUserModelID(
+        _ctypes_pid.byref(_pid_p))
+    check("★行为：`ensure_app_id()` 在 Windows 上**真的把身份写进进程**"
+          "（`GetCurrentProcessExplicitAppUserModelID` 读回来相等）",
+          bool(_pid_ok) and (_pid_p.value or "") == _winapp_pid.APP_ID,
+          f"ret={_pid_ok} hr={hex(_pid_hr & 0xFFFFFFFF)} value={_pid_p.value!r}")
+else:
+    check("★行为：非 Windows 下 `ensure_app_id()` 空转返回 False（不抛）",
+          _winapp_pid.ensure_app_id() is False)
+
+_main_tree_pid = ast.parse((BASE / "app" / "main.py").read_text(encoding="utf-8"))
+
+
+def _call_line_pid(tree, pred):
+    """第一个满足 pred(call) 的调用所在行号；没有则 -1（★比 lineno 判「顺序」，不靠文字）。"""
+    for _n2 in ast.walk(tree):
+        if isinstance(_n2, ast.Call) and pred(_n2):
+            return _n2.lineno
+    return -1
+
+
+_pid_line = _call_line_pid(_main_tree_pid, lambda n: (
+    isinstance(n.func, ast.Attribute) and n.func.attr == "ensure_app_id"))
+_qapp_line = _call_line_pid(_main_tree_pid, lambda n: (
+    isinstance(n.func, ast.Name) and n.func.id == "QApplication"))
+check("★★结构：`main()` 里 `winapp.ensure_app_id()` **排在 `QApplication(...)` 之前**"
+      "（AUMID 是进程级的，窗口创建那一刻就记身份，晚了不生效）",
+      0 < _pid_line < _qapp_line, f"ensure_app_id@L{_pid_line} QApplication@L{_qapp_line}")
+
+_pid_args = []
+for _n3 in ast.walk(_main_tree_pid):
+    if (isinstance(_n3, ast.Call) and isinstance(_n3.func, ast.Attribute)
+            and _n3.func.attr == "setApplicationName"):
+        _pid_args = _n3.args
+        break
+check("★★结构：`main()` 真的 `app.setApplicationName(winapp.APP_TITLE)`"
+      "（★AST 取实参身份 —— 注释里写过这句骗不到绿；标题兜底全靠它）",
+      len(_pid_args) == 1
+      and isinstance(_pid_args[0], ast.Attribute)
+      and _pid_args[0].attr == "APP_TITLE"
+      and isinstance(_pid_args[0].value, ast.Name)
+      and _pid_args[0].value.id == "winapp",
+      ast.dump(_pid_args[0]) if _pid_args else "（没有这个调用）")
+
 
 print()
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .autostart import is_autostart_launch, refresh_command
 from .config import (SWITCHABLE_ROLES, current_api_name, get_current_api, is_first_launch,
-                     is_role_switchable, load_config, resolve_persona_text,
+                     is_role_switchable, load_config, pet_default_side, resolve_persona_text,
                      save_config)   # ★可切换性真值（docs/02 §24）
 # ★current_api_name：API 自 2026-10-02 起是**每个角色一份独立列表**，问「当前用的是哪个」
 #   必须带上角色（`current_api_name(cfg, key)`）—— 直接读 `cfg["current_api"]` 拿到的是个 dict，
@@ -20,6 +20,7 @@ from .state import State
 from . import stats
 from . import health          # ★P2（2026-10-02）：诊断内核（提示区 / 自检 共用同一份判据）
 from . import logging_setup
+from . import winapp          # ★进程身份（AppUserModelID / 应用名）：系统 / 管家类软件认应用的前提
 from .logging_setup import get_logger
 # ai（openai）与 asr（sherpa_onnx）加载较慢，均改为延迟导入：
 # ai 在 _ask_ai 内导入，asr 在后台线程 init_asr 内导入。
@@ -33,6 +34,9 @@ ICON_PATH = BASE_DIR / "assets" / "icon" / "app_icon.png"
 
 # 桌宠默认位置：右下角，右侧留出菜单空间、底部稍上移（可调）
 MARGIN_RIGHT = 180
+# ★2026-10-06（第十四批 `rev57`）：「角色默认位置」可切到**屏幕左下角** —— 左 180 是**镜像**，
+#   给的是同一块地方：右键菜单宽 155px，`menu_rect()` 贴左边时从贴图**左边**翻开。
+MARGIN_LEFT = 180
 MARGIN_BOTTOM = 40
 
 # 唤醒后等待指令的超时时间（毫秒）：1 分钟内没收到指令则回到待机
@@ -91,17 +95,17 @@ MUTE_OFF_WORDS = (
     "把静音模式关掉", "把静音关掉", "关闭静音", "退出静音", "取消静音",
 )
 
-# 节能形态（桌宠压扁成扁平待机形态，免得挡住别的软件）的语音开关。
-# 同样**必须早于 `detect_action`**：否则「进入节能模式」会被当成「打开某样东西」去搜索兜底。
+# 防遮挡形态（桌宠压扁成扁平待机形态，免得挡住别的软件）的语音开关。
+# 同样**必须早于 `detect_action`**：否则「进入防遮挡模式」会被当成「打开某样东西」去搜索兜底。
 # 与静音模式不同的一点：这两个判断**只在状态真的需要切换时**才认（见 `on_command`）——
-# 「退出」那组里有「恢复正常」这种很泛的说法，只在她确实处于节能态时才允许命中，免得闲聊误切。
+# 「退出」那组里有「恢复正常」这种很泛的说法，只在她确实处于防遮挡态时才允许命中，免得闲聊误切。
 POWER_SAVE_ON_WORDS = (
-    "进入节能模式", "开启节能模式", "打开节能模式", "启动节能模式", "节能模式打开",
-    "节能模式开启", "把节能模式打开", "进入节能", "开启节能", "打开节能",
+    "进入防遮挡模式", "开启防遮挡模式", "打开防遮挡模式", "启动防遮挡模式", "防遮挡模式打开",
+    "防遮挡模式开启", "把防遮挡模式打开", "进入防遮挡", "开启防遮挡", "打开防遮挡",
 )
 POWER_SAVE_OFF_WORDS = (
-    "退出节能模式", "关闭节能模式", "关掉节能模式", "取消节能模式", "节能模式关闭",
-    "节能模式关掉", "把节能模式关掉", "退出节能", "关闭节能", "退出节能形态",
+    "退出防遮挡模式", "关闭防遮挡模式", "关掉防遮挡模式", "取消防遮挡模式", "防遮挡模式关闭",
+    "防遮挡模式关掉", "把防遮挡模式关掉", "退出防遮挡", "关闭防遮挡", "退出防遮挡形态",
     "恢复正常模式", "恢复正常形态", "恢复正常", "恢复原样",
 )
 
@@ -249,10 +253,13 @@ BUBBLE_PREVIEW_TEXT = (
 )
 
 
-def pet_default_pos(pet) -> tuple:
-    """桌宠的默认位置：**主屏**可用区右下角。
+def pet_default_pos(pet, side="right") -> tuple:
+    """桌宠的默认位置：**主屏**可用区的右下角（`side="right"`，默认）或左下角（`"left"`）。
 
-    右侧留 `MARGIN_RIGHT`（右键菜单展开要的空间）、底部留 `MARGIN_BOTTOM`。
+    - `"right"`：右侧留 `MARGIN_RIGHT`（右键菜单展开要的空间）、底部留 `MARGIN_BOTTOM`。
+    - `"left"`：左侧留**对称的** `MARGIN_LEFT`（镜像；菜单这时从贴图左边翻开）。
+    ★`side` 的**真值** = `cfg["general"]["pet_default_side"]`，读它的唯一入口是
+      `config.pet_default_side(cfg)`（自带脏值兜底）—— 调用方别自己翻 cfg（docs/02 §35.2）。
     启动落位与「设置 → 通用设置 → 重置角色位置」**共用这一处计算**：两边各写一份迟早会漂移，
     而用户点「重置」时期待的就是「回到刚启动时那个位置」。
     """
@@ -260,8 +267,9 @@ def pet_default_pos(pet) -> tuple:
     if screen is None:
         return (pet.x(), pet.y())
     geo = screen.availableGeometry()
-    return (geo.x() + geo.width() - pet.width() - MARGIN_RIGHT,
-            geo.y() + geo.height() - pet.height() - MARGIN_BOTTOM)
+    x = (geo.x() + MARGIN_LEFT if side == "left"
+         else geo.x() + geo.width() - pet.width() - MARGIN_RIGHT)
+    return (x, geo.y() + geo.height() - pet.height() - MARGIN_BOTTOM)
 
 
 def main() -> int:
@@ -271,8 +279,17 @@ def main() -> int:
     #   `entry.py`，它**不经过 run.py** ⇒ 只挂 run.py 会让打包形态完全没有日志。
     logging_setup.setup()
 
+    # ★★进程身份必须排在 `QApplication(...)` **之前**（2026-10-06）：AUMID 是进程级的，
+    #   但**窗口在创建那一刻**把当时的身份记进窗口属性（QApplication 自己也会建隐藏窗）。
+    #   少了这一步 ⇒ 桌宠窗顶着解释器名（真机量到 literally `python`）、进程匿名
+    #   ⇒ 被华为电脑管家的「弹窗拦截」当成广告弹窗。见 `app/winapp.py` 与 docs/02 §34。
+    winapp.ensure_app_id()
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    # ★应用名 = **所有没显式设标题的顶层窗**的标题兜底（桌宠 / 聊天气泡 / 状态提示 /
+    #   思考气泡 / 手图原本都顶着解释器名 `python`，真机实测）。同上。
+    app.setApplicationName(winapp.APP_TITLE)
     app.setFont(QFont("Microsoft YaHei UI", 10))  # 统一字体，消除 QFont 点大小告警
     # 全局 tooltip 样式：黑色文字 + 白底 + 灰边框（避免默认黑背景闪烁）
     app.setStyleSheet(
@@ -443,12 +460,12 @@ def main() -> int:
 
     pet.set_on_mute(on_mute_changed)
 
-    # 节能形态：**语音入口与右键菜单共用这一条回调** —— 弹一条状态提示 + 落一条系统消息。
+    # 防遮挡形态：**语音入口与右键菜单共用这一条回调** —— 弹一条状态提示 + 落一条系统消息。
     # 回调只在「真的发生切换」时触发一次，所以语音和菜单两条路都不会漏提示、也不会重复。
-    # 2026-09-18 用户口径：提示**只要「已进入 / 已退出节能模式」这一句** —— 原来那两句解释
+    # 2026-09-18 用户口径：提示**只要「已进入 / 已退出防遮挡模式」这一句** —— 原来那两句解释
     # 压扁 / 恢复细节的长文案已删（和静音模式那条提示同一副长相、同一个落点）。
     def on_power_save_changed(on: bool):
-        text = "已进入节能模式" if on else "已退出节能模式"
+        text = "已进入防遮挡模式" if on else "已退出防遮挡模式"
         pet.flash_toast(text)
         win.add_system_message(text)
 
@@ -486,7 +503,8 @@ def main() -> int:
     # 气泡不用在这里管：`PetWindow.moveEvent → _sync_bubble` 会把它带到新位置，
     # 并按新空间重算朝向（空间不够就自己翻过去）。
     def reset_pet_pos():
-        pet.move(*pet_default_pos(pet))
+        # ★侧别每次现读（用户可能刚在「角色默认位置」里切过）—— 走 config 的唯一入口
+        pet.move(*pet_default_pos(pet, pet_default_side(cfg)))
 
     win.set_reset_pet_pos(reset_pet_pos)
 
@@ -550,6 +568,17 @@ def main() -> int:
     # 「设置 → 通用设置 → 桌宠调整 → 桌宠固定」这条路：设置页自己已经落过 cfg、也提示过用户了，
     # 这里只把桌宠侧的状态切过去（提示由上面那条回调统一弹，不会重叠）。
     win.set_pet_lock_cb(pet.set_locked)
+
+    # ---- 角色默认位置（2026-10-06 第十四批 `rev57`）：左侧 / 右侧 ----
+    # 与「音量」同一条路：设置页自己已经落过 cfg、也在底部提示过用户了，这里**只做一件事** ——
+    # 把桌宠挪到新的默认位置（用户口径「切完立刻过去」，不用再点一次「重置位置」）。
+    # ★不弹桌宠提示气泡：贴图自己动了就是最直接的反馈（与音量那条同一个取舍：看得见的事不补话）。
+    # ⚠️这个回调**不许**再写 cfg / `save_config`（那是设置页的活），也别做成动画 —— 落位是
+    #   「一步到位」的瞬间动作，和「重置角色位置」共用 `pet_default_pos` 这一处计算。
+    def on_pet_side_changed(side: str):
+        pet.move(*pet_default_pos(pet, side))
+
+    win.set_pet_side_cb(on_pet_side_changed)
 
     # 「设置 → 通用设置」里选「关闭软件」时走完全退出（含托盘、麦克风清理）
     win.set_quit_app(quit_app)
@@ -621,7 +650,7 @@ def main() -> int:
         listening["active"] = False
         wake_timer.stop()
         pet.hide_bubble()          # 睡下之后不许在桌上留一个气泡
-        # 常驻提示换成「休眠中」：关掉主界面后光看贴图（尤其节能形态那张不换帧的
+        # 常驻提示换成「休眠中」：关掉主界面后光看贴图（尤其防遮挡形态那张不换帧的
         # 扁平图）也能一眼看出她是睡着了，而不是还在等指令。
         pet.set_state_toast("休眠中")
         pet.set_state(State.IDLE.value)
@@ -1202,9 +1231,9 @@ def main() -> int:
             set_mute_mode(False)
             wake_timer.start(WAKE_TIMEOUT_MS)
             return
-        # 节能形态的语音开关：同样本地识别、直接切换（不经 AI）。与静音模式的区别是
+        # 防遮挡形态的语音开关：同样本地识别、直接切换（不经 AI）。与静音模式的区别是
         # **只在状态真的需要变时才认** —— 「退出」那组含「恢复正常」这类很泛的词，
-        # 只有她确实处于节能态时才允许命中，免得闲聊里一句「恢复正常了吗」把模式切了。
+        # 只有她确实处于防遮挡态时才允许命中，免得闲聊里一句「恢复正常了吗」把模式切了。
         ps_on = pet.is_power_save()
         if not ps_on and any(w in clean_cmd for w in POWER_SAVE_ON_WORDS):
             win.add_user_message(text)
@@ -1307,7 +1336,7 @@ def main() -> int:
                         #   这里把"马上要做什么"如实交给模型（见 `_pending_action_hint`）。
                         #   ★执行时机**没有变**（仍是语音开场时同步执行），也不是放宽权限。
                         action_result = _pending_action_hint(action)
-                        # 「打开软件」→ 桌宠进入节能形态待机，免得压住刚打开的窗口
+                        # 「打开软件」→ 桌宠进入防遮挡形态待机，免得压住刚打开的窗口
                         # （用户要求）。权限已在上一步校验通过，这里只是提前把桌宠让开。
                         if action.get("type") == "open_app":
                             pet.set_power_save(True)
@@ -1420,7 +1449,8 @@ def main() -> int:
             QTimer.singleShot(200, lambda: win.add_system_message(
                 "当前未提供API，请在「管理API」界面中添加新的API KEY"))
 
-    pet.move(*pet_default_pos(pet))
+    # ★侧别取 cfg（`general.pet_default_side`）：与「重置角色位置」共用同一个函数、同一个真值
+    pet.move(*pet_default_pos(pet, pet_default_side(cfg)))
 
     pet.show()
     # ★ 开机自启这条路：登录早期桌面 / 外壳还没稳定，Qt 可能只把 `WS_EX_TOPMOST`「位」挂上、
