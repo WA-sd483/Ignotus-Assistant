@@ -7370,6 +7370,10 @@ class MainWindow(QWidget):
         #   子控件的 `isVisible()` 就恒为 False（Qt 语义是"实际可见"）⇒ 永远算成 0 行、
         #   提示区再也露不出来，而且**不报错**（本项目最怕的那一类）。
         self._notice_on = {}
+        # ★提示区**上一次占过**的那条（主窗口坐标系）：重画时得「旧 ∪ 新」一起标脏，
+        #   否则关掉一条提示后那块腾出来的像素没人重画（2026-10-07 用户点二）——
+        #   见 `_mark_notice_band_dirty`。
+        self._notice_rect = None
         self._quitting = False          # 正在退出：closeEvent 一律放行（见 closeEvent 注释）
         self._left_mode = self.LEFT_MODE_ROLE   # 左栏形态：role / manage / settings
         self._settings_page = self.SETTINGS_BASE   # 上次停留的设置页（右栏页索引）
@@ -7382,7 +7386,23 @@ class MainWindow(QWidget):
         self.setWindowTitle("Ignotus Assistant")
         # 无系统标题栏（自定义）
         self.setWindowFlags(Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        # ★★**主窗口不许用透明底**（`WA_TranslucentBackground`）—— 2026-10-07 用户报
+        #   「点 ✕ / 倒计时结束后，提示那一行不消失」，终端同时吐
+        #   `UpdateLayeredWindowIndirect failed for ptDst=…, size=…, dirty=(1278x180 -24, 30)（参数错误。）`：
+        #   设了它，Windows 上这个窗口就是**分层窗口**（真机量到 `WS_EX_LAYERED`），Qt 每帧走
+        #   `UpdateLayeredWindowIndirect`；而**提示区是整窗宽的浮层、还挂着
+        #   `QGraphicsDropShadowEffect`**，阴影画在控件几何**之外**（左右各外扩 `blur=16` 逻辑 px，
+        #   真机 150% 缩放下正好是报错里那个 24）⇒ 脏区域必然伸出窗口左右边界 ⇒ `prcDirty` 落在
+        #   源位图之外 ⇒ ULW 直接失败（`ERROR_INVALID_PARAMETER`）⇒ **这一帧一个像素都不重画**
+        #   （界面上什么都不说，只在终端留一句 Qt 警告）⇒ 屏幕上留着上一帧：正是「关不掉 / 剩半条」。
+        #   ★去掉它**外观零变化**：圆角一直由 `_apply_rounded_corners()` 的 `setMask()`
+        #     （`SetWindowRgn`）在管（真机四角是**硬裁**的锯齿边，不是分层窗口的平滑 AA），
+        #     窗口内容本来也不透明（`_apply_style` 的白底 + 各面板自己铺满）。
+        #   ⚠️**别再加回来**：只要它回来，任何"脏区域越出窗口"的时刻（提示区一动就是）都会
+        #     **整帧不更新**。★弹窗 / 桌宠那几类**要**透明底（卡片圆角靠 alpha，且它们的卡片是
+        #     **内缩**的、阴影不越界，见 design.md §4.5）—— 主窗口是全项目**唯一**
+        #     「整窗宽浮层 + 阴影」的窗口。
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
         self.resize(820, 540)
         self._build()
         self._apply_style()
@@ -7437,6 +7457,10 @@ class MainWindow(QWidget):
     NOTICE_SHADOW_BLUR = 16
     NOTICE_SHADOW_DY = 4
     NOTICE_SHADOW_RGBA = (15, 42, 80, 45)   # 深蓝黑、α≈18%：与主色调同族，不用纯黑的灰
+    # ★重画「提示区那条」时向外多带的量（★2026-10-07 用户点二）：阴影是画在控件**几何之外**
+    #   的（blur + dy），不带它，提示区收起来之后底下会留着半截影子。
+    #   取 blur + dy + 8 = 28 —— 多带几像素只是多画几条线，不会画错。
+    NOTICE_REPAINT_PAD = 28
 
     def _build_notice_area(self):
         """标题栏正下方的**提示区**（**浮层**）：最多两行，由 `health` 决定摆哪几行。
@@ -7516,7 +7540,12 @@ class MainWindow(QWidget):
         pol = label.sizePolicy()
         pol.setHorizontalPolicy(QSizePolicy.Ignored)
         label.setSizePolicy(pol)
-        label.setToolTip("")            # 省略号后的完整文案靠 tooltip 兜住
+        # ★★**不挂 `setToolTip`**（2026-10-07 用户点一：鼠标悬停在提示上会冒出一条**黑底**提示，
+        #   要去掉）：本机原生 tooltip 会被渲染成黑条 —— 项目里早有自绘的 `_ToolTip` 兜这个，
+        #   另见 `_ApiDialog` 抬头「这两个下拉一律不挂 setToolTip」那一句。
+        #   ⇒ 省略用的**完整文案**不再借 tooltip 存，改放 `_full_text` 属性
+        #     （与 `_SettingRow._title_text` 同一条路子，见 `_apply_notice_elide`）。
+        label._full_text = ""
         h.addWidget(label, 1)
 
         count = QLabel("")
@@ -7527,7 +7556,8 @@ class MainWindow(QWidget):
         close = QPushButton("✕")
         close.setCursor(Qt.PointingHandCursor)
         close.setFixedSize(self.NOTICE_MIN_W, self.NOTICE_MIN_W)
-        close.setToolTip("关掉这条提示")
+        # ★★同样**不挂 tooltip**（2026-10-07 用户点一：悬停在 ✕ 上是一条**纯黑**条）——
+        #   「关掉这条提示」这层意思由 ✕ 本身 + `PointingHandCursor` 已经说清。
         # ★灰色字 + 悬停浅灰底：与两行的浅蓝底同族，不抢主蓝（"颜色注意适配"）。
         close.setStyleSheet(
             "QPushButton{background:transparent; color:#94A3B8; border:none;"
@@ -7544,12 +7574,37 @@ class MainWindow(QWidget):
         dot.setStyleSheet("background:%s; border-radius:4px;" % color)
         label.setText(notice.text)
         label.setStyleSheet("color:%s; font-size:12px; background:transparent;" % color)
-        label.setToolTip(notice.text)
+        # ★完整文案存**属性**（不再是 tooltip —— 悬停会冒黑条，见 `_make_notice_row`）：
+        #   省略 / 还原全靠它（`_apply_notice_elide`），宽度变回去时不会「越省略越短」。
+        label._full_text = notice.text
         row.setVisible(True)
         # ★★状态必须**自己记**，不能靠 `row.isVisible()`：整块提示区一旦隐藏，
         #   子控件的 `isVisible()` 就恒为 False（Qt 的语义是"实际可见"）⇒
         #   用它算"该显示几行"会永远算成 0 行，提示区**再也露不出来**（而且不报错）。
         self._notice_on[notice.key] = True
+
+    def _mark_notice_band_dirty(self, rect):
+        """把「提示区上一次占过的那条 ∪ 这一次要占的那条」在**父窗口**上标脏（★2026-10-07 用户点二）。
+
+        **为什么非要自己标**：浮层**不进布局**、位置全由 `_position_notice_area()` 自己给。
+        布局里的控件一动，Qt 会连它的**旧位置**一起重画；浮层没有那条路 ⇒ 只改几何 / 显隐时，
+        那块**腾出来的像素**没人补，屏幕上就留着上一帧的残影 —— 用户报的正是
+        「关掉一条提示后，该条所在行仍有部分没消失」（倒计时走完那条也一样）。
+
+        ★外扩 `NOTICE_REPAINT_PAD`：阴影画在控件**几何之外**（blur + dy），不带它，
+          提示区收起来之后底下会留着半截影子。
+        ★在**父窗口**上标脏（不是 `area.update()`）：得连它下面的正文一起重画 ——
+          只重画浮层自己，抹不掉它**曾经占过**的位置。
+        """
+        prev = getattr(self, "_notice_rect", None)
+        band = rect if prev is None else rect.united(prev)
+        pad = self.NOTICE_REPAINT_PAD
+        band = band.adjusted(-pad, -pad, pad, pad + self.NOTICE_SHADOW_DY)
+        self._notice_rect = rect            # ★先记下"这一次占的"，下次才算得出「旧 ∪ 新」
+        band = band.intersected(self.rect())
+        if band.isEmpty():
+            return
+        self.update(band)
 
     def _position_notice_area(self, rows=None):
         """把浮层摆到「标题栏正下方、整窗宽」——★**它不在布局里，位置只能自己算**。
@@ -7566,7 +7621,9 @@ class MainWindow(QWidget):
             rows = sum(1 for k in ("whitelist", "voice") if self._notice_on.get(k))
         bar = getattr(self, "_titlebar", None)
         top = bar.height() if (bar is not None and bar.height() > 0) else self.NOTICE_TOP_FALLBACK
-        area.setGeometry(0, top, self.width(), self.NOTICE_ROW_H * rows)
+        rect = QRect(0, top, self.width(), self.NOTICE_ROW_H * rows)
+        area.setGeometry(rect)
+        self._mark_notice_band_dirty(rect)     # ★旧 ∪ 新一起标脏（理由见该函数抬头）
         # ★立刻把内部布局跑一遍：不然紧接着的 `_apply_notice_elide()` 读到的还是
         #   **上一次**的行宽（省略号会按旧宽度算 ⇒ 单次 resize 后文案被截错，
         #   要等下一次 resize 才自己修好 —— 这类"慢一拍"最难查）。
@@ -7593,7 +7650,8 @@ class MainWindow(QWidget):
     def _apply_notice_elide(self):
         """提示区文案按当前宽度做右侧省略（窄窗口下不许把 ✕ 挤出去）。
 
-        ★**一律拿 `toolTip` 里的原文去省略**（`_set_notice` 会把完整文案同时写进 tooltip）：
+        ★**一律拿 `_full_text` 里的原文去省略**（`_set_notice` 会把完整文案同时写进这个属性；
+          ★2026-10-07 起**不再用 tooltip 存原文** —— 悬停会冒黑条，见 `_make_notice_row`）：
           宽度变回去时能自动还原，不会「越省略越短」——与 `PresetPanel` 那处同一条教训。
         ★可见性判据同样用 `_notice_on`（理由见 `_set_notice`）。
         """
@@ -7602,7 +7660,7 @@ class MainWindow(QWidget):
             if not tup or not self._notice_on.get(key):
                 continue
             lbl = tup[2]
-            full = lbl.toolTip()
+            full = getattr(lbl, "_full_text", "")
             avail = lbl.width()
             if avail <= 0 or not full:
                 continue
