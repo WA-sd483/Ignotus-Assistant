@@ -1,4 +1,4 @@
-"""生成「桌宠节能形态」变形预览图（对照 pet.py 的真实算式，非另写一套）。
+"""生成「桌宠防遮挡形态」变形预览图（对照 pet.py 的真实算式，非另写一套）。
 
 用途：把 0.6s 变形按进度采样成一排静态帧，方便人眼核对「压扁 / 淡到 30% 换图 / 升回」
 三个动作是否就是需求描述的样子。产出一张 PNG，供文档引用。
@@ -18,7 +18,7 @@ DISPLAY_HEIGHT = 250          # 与 pet.py 一致：站姿高钉死
 SWAP = 0.30                   # 与 pet.POWER_SAVE_SWAP_OPACITY 一致
 IDLE = ROOT / "pet" / "alice" / "idle"
 STAND = IDLE / "爱丽丝_休息.png"
-ECO = IDLE / "爱丽丝_节能.png"
+ECO = IDLE / "爱丽丝_防遮挡.png"
 OUT = ROOT / "docs" / "screenshots" / "pet-power-save-morph.png"
 OUT_GIF = ROOT / "docs" / "screenshots" / "pet-power-save-morph.gif"
 
@@ -39,7 +39,7 @@ def _font(size):
 
 
 def sizes():
-    """照抄 pet.py：站姿=高钉 250；节能=宽与站姿同、高按图自身比例。"""
+    """照抄 pet.py：站姿=高钉 250；防遮挡=宽与站姿同、高按图自身比例。"""
     st = Image.open(STAND)
     ec = Image.open(ECO)
     nw = max(1, round(st.width * DISPLAY_HEIGHT / st.height))
@@ -90,7 +90,7 @@ def main():
     stand = Image.open(STAND).convert("RGBA")
     eco = Image.open(ECO).convert("RGBA")
 
-    fn = apply_fn(nh, eh, eh)                   # 进入节能：站姿高 → 节能高 → 节能高
+    fn = apply_fn(nh, eh, eh)                   # 进入防遮挡：站姿高 → 防遮挡高 → 防遮挡高
     samples = [(0.0, "p=0.00"), (0.25, "p=0.25"), (0.5, "p=0.50"),
                (0.5 + 1e-6, "p=0.50+ 刚换图"), (0.75, "p=0.75"), (1.0, "p=1.00")]
 
@@ -111,9 +111,9 @@ def main():
     f_cap = _font(15)
     f_small = _font(13)
 
-    d.text((GAP, 20), "桌宠节能形态：原地压扁 + 淡出换图（总时长 0.6s）", font=f_title, fill=INK)
+    d.text((GAP, 20), "桌宠防遮挡形态：原地压扁 + 淡出换图（总时长 0.6s）", font=f_title, fill=INK)
     d.text((GAP, 54),
-           f"站姿 {nw}×{nh}  →  节能 {ew}×{eh}（宽不变、高度只剩约 40%；底边全程不动）",
+           f"站姿 {nw}×{nh}  →  防遮挡 {ew}×{eh}（宽不变、高度只剩约 40%；底边全程不动）",
            font=f_sub, fill=BLUE)
     d.text((GAP, 76),
            "不透明度降到 30% 的那一刻才换图 —— 此刻仍是 30%，之后再升回 100%",
@@ -133,7 +133,7 @@ def main():
         d.line([x0 + 12, foot, x0 + panel_w - 12, foot], fill=LINE, width=1)
 
         d.text((x0 + 14, y0 + 12), label, font=f_cap, fill=INK)
-        tag = "节能图" if swapped else "站姿图"
+        tag = "防遮挡图" if swapped else "站姿图"
         d.text((x0 + 14, y0 + 32), f"{tag} · 高{h} · 透明{round(op*100)}%",
                font=f_small, fill=BLUE if swapped else (100, 116, 139))
 

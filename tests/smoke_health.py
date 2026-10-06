@@ -259,7 +259,7 @@ check("REPO 与 git remote 一致", update.REPO == "WA-sd483/Ignotus-Assistant")
 print()
 print("== 3. 五张卡片 + 启动提示区（offscreen）==")
 from PySide6.QtGui import QDesktopServices  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
 
@@ -269,6 +269,7 @@ _tmpdir = Path(tempfile.mkdtemp(prefix="ignotus_health_"))
 cfgmod.CONFIG_PATH = _tmpdir / "config.json"      # ★不碰项目里的 config.json
 _cfg_real = cfgmod.load_config()
 
+from app import gui  # noqa: E402
 from app.gui import (ApiHelpDialog, FirstRunDialog, MainWindow,  # noqa: E402
                      ModelSetupDialog, SelfCheckDialog, UpdateDialog,
                      _SettingActionRow)
@@ -449,16 +450,123 @@ check("★★点「去添加」真的跳到权限管理页",
 win.open_nav_page(0)
 _app.processEvents()
 
-# ---- 首次引导卡 ----
+# ---- 首次引导卡（★第十二批 rev55：正文三段 + 每项右侧镂空「去设置」+ 右下只留「稍后再说」）----
+def _guide_texts(dlg):
+    """卡里所有 QLabel 的文字（断言文案用）。"""
+    return [l.text() for l in dlg.findChildren(QLabel)]
+
+
+def _guide_go_btn(dlg, title):
+    """按**那一项的标题**定位它右侧那颗「去设置」（不依赖控件顺序）。
+
+    ★不能直接取 `dlg.findChildren(QWidget)` 的第一个命中：**卡片那一层**也「包含」这项标题，
+      而它同时包含**两颗**按钮 ⇒ 取到的是先建的那一颗（实测踩过：白名单那项拿到了 API 的按钮）。
+      所以从**按钮**出发往上找，第一个「子孙里含这项标题」的容器才是它自己那一行。
+    """
+    for btn in dlg.findChildren(QPushButton):
+        if btn.text() != "去设置":
+            continue
+        w = btn.parentWidget()
+        while w is not None and w is not dlg:
+            # ★再往上就是**卡片那一层**了（两颗按钮都在它里面）⇒ 到这儿必须停，
+            #   否则「先建的那一颗」会被当成这一项的按钮（实测踩过）。
+            if sum(1 for b in w.findChildren(QPushButton)
+                   if b.text() == "去设置") > 1:
+                break
+            if any(title in l.text() for l in w.findChildren(QLabel)):
+                return btn
+            w = w.parentWidget()
+    return None
+
+
 _items = health.guide_items(_cfg_real)
-_d1 = FirstRunDialog(win, _items)
+_calls = []
+_d1 = FirstRunDialog(win, _items, on_target=lambda p, e=None: _calls.append((p, e)))
 check("首引卡：宽 360（design.md 4.5 常规档）", _d1.width() == 360)
 check("首引卡：两条（API / 白名单）", len(_items) == 2)
+check("★首引卡**标题不变**（用户口径「标题不变」）",
+      "欢迎使用 Ignotus Assistant" in _guide_texts(_d1), str(_guide_texts(_d1)))
+check("★正文前言逐字：「软件本体已安装，需进行配置才能正常使用：」",
+      "软件本体已安装，需进行配置才能正常使用：" in _guide_texts(_d1), str(_guide_texts(_d1)))
+check("★★结束语「显示✓则为配置完成。」—— 那个 ✓ 与两项前缀**同一个**（同字形 + #1E8E3E 加粗）",
+      any("则为配置完成。" in t and "✓" in t and "#1E8E3E" in t for t in _guide_texts(_d1)),
+      str(_guide_texts(_d1)))
+_go_btns = [b for b in _d1.findChildren(QPushButton) if b.text() == "去设置"]
+check("★★每项右侧一颗「去设置」，共两颗；且是**镂空**（objectName=outlineBtn + 透明底 + 蓝边）",
+      len(_go_btns) == 2 and all(b.objectName() == "outlineBtn" for b in _go_btns)
+      and all("background:transparent" in b.styleSheet() and "#378ADD" in b.styleSheet()
+              for b in _go_btns),
+      str([(b.text(), b.objectName()) for b in _d1.findChildren(QPushButton)]))
+_bottom = [b for b in _d1.findChildren(QPushButton) if b.objectName() != "outlineBtn"]
+check("★★卡片右下**只剩**「稍后再说」一颗（原来那颗 primary「去设置」已删）",
+      [b.text() for b in _bottom] == ["稍后再说"]
+      and all(b.objectName() == "cancelBtn" for b in _bottom),
+      str([(b.text(), b.objectName()) for b in _bottom]))
 _d1.close()
-_d1b = FirstRunDialog.show_guide(win, _items)
+
+_d1b = FirstRunDialog.show_guide(win, _items, on_target=lambda p, e=None: None)
 check("★★show_guide 是**非阻塞**的（open() 而不是 exec()）—— exec 会在 main() 里嵌模态循环，"
       "「真跑一次 main()」的探针会当场挂死", _d1b is not None and _d1b.isVisible())
 _d1b.close()
+
+# 点「API 配置」那项 ⇒ 回调 (PAGE_API, None)，并把卡片关掉
+_calls.clear()
+_d2 = FirstRunDialog(win, health.guide_items(_cfg_real),
+                     on_target=lambda p, e=None: _calls.append((p, e)))
+_d2.open()
+_app.processEvents()
+_b_api = _guide_go_btn(_d2, "API 配置")
+check("★「API 配置」那一行右侧有「去设置」（按标题定位得到，不依赖控件顺序）",
+      _b_api is not None)
+if _b_api is not None:
+    _b_api.click()
+    _app.processEvents()
+check("★★点 API 那项 ⇒ 回调 `(health.PAGE_API, None)`，且卡片当场关掉",
+      _calls == [(health.PAGE_API, None)] and not _d2.isVisible(), str(_calls))
+_d2.close()
+
+# 点「权限白名单」那项 ⇒ (PAGE_PERMISSIONS, "dirs")
+_d3 = FirstRunDialog(win, health.guide_items(_cfg_real),
+                     on_target=lambda p, e=None: _calls.append((p, e)))
+_b_wl = _guide_go_btn(_d3, "权限白名单")
+check("★「权限白名单」那一行右侧也有「去设置」", _b_wl is not None)
+if _b_wl is not None:
+    _b_wl.click()
+    _app.processEvents()
+check("★★点白名单那项 ⇒ 回调 `(health.PAGE_PERMISSIONS, 'dirs')`（到了权限页还要展开分组）",
+      _calls == [(health.PAGE_API, None), (health.PAGE_PERMISSIONS, "dirs")], str(_calls))
+_d3.close()
+
+# 没给回调 ⇒ 一颗「去设置」都不挂（留一条纯展示的路）
+_d4 = FirstRunDialog(win, _items)
+check("★没给 `on_target` ⇒ 不挂任何「去设置」（这张卡只剩「稍后再说」）",
+      [b.text() for b in _d4.findChildren(QPushButton)] == ["稍后再说"],
+      str([b.text() for b in _d4.findChildren(QPushButton)]))
+_d4.close()
+
+# ---- 引导的落点：权限管理页 + **展开**「可操作目录/文件夹」（第十二批 rev55）----
+win.open_nav_page(0)
+_app.processEvents()
+check("（前置）「可操作目录/文件夹」默认收起、标题行的「添加目录」也不显示",
+      win._perm_panel._groups["dirs"].is_collapsed()
+      and not win._perm_panel._groups["dirs"]._add_btn.isVisibleTo(win),
+      str(win._perm_panel._groups["dirs"].is_collapsed()))
+win._go_health_target(health.PAGE_PERMISSIONS, "dirs")
+_app.processEvents()
+_g_dirs = win._perm_panel._groups["dirs"]
+check("★★引导那一路真的跳到**权限管理页**",
+      win._right_stack.currentIndex() == win._settings_index["permissions"],
+      str(win._right_stack.currentIndex()))
+check("★★并把「可操作目录/文件夹」**展开** —— 不展开的话「添加目录」按钮是淡出的，"
+      "用户根本看不到下一步该点哪（用户口径「这样添加按钮才会显示出来」）",
+      not _g_dirs.is_collapsed() and _g_dirs._content.isVisible()
+      and _g_dirs._add_btn is not None and _g_dirs._add_btn.isVisibleTo(win)
+      and _g_dirs._add_btn_eff.opacity() > 0.99,
+      "collapsed=%r content=%r addbtn=%r" % (
+          _g_dirs.is_collapsed(), _g_dirs._content.isVisible(),
+          _g_dirs._add_btn is not None and _g_dirs._add_btn.isVisibleTo(win)))
+win.open_nav_page(0)
+_app.processEvents()
 
 # ---- API 说明卡（用户点一：标题旁的 ? ；2026-10-02 用户再点：**去掉标题**）----
 _dh = ApiHelpDialog(win)
@@ -521,7 +629,7 @@ _app.processEvents()
 check("★点「立即安装」⇒ 回调被调用（main.py 接的是「开始下载 + 跳通用设置」）",
       _fired == [1], str(_fired))
 
-# ---- 一键自检卡 ----
+# ---- 一键自检卡（★第十三批 rev56：六条并进一张卡 + 逐条点亮 + 忙碌时禁用并转圈）----
 _d2 = SelfCheckDialog(win, win._build_checks(), on_recheck=win._build_checks)
 check("自检卡：汇总行写「通过 N · 提示 N · 失败 N」",
       "通过" in _d2._summary.text() and "失败" in _d2._summary.text(), _d2._summary.text())
@@ -530,7 +638,161 @@ check("自检卡：宽 440（六条要放标题 + 状态 + 修复指引）",
 _d2.set_checks(health.check_all(_cfg(_ALICE_API, dirs=["C:/a"]), tts_installed=True, asr_ok=True))
 check("★全通过 ⇒ 汇总染成成功绿 #1E8E3E（design.md §1 语义色）",
       "#1E8E3E" in _d2._summary.styleSheet(), _d2._summary.styleSheet())
+
+# ★★六条并进**一张**分组卡（用户口径「仅用一个文本框」）
+_cards = _d2.findChildren(gui._SettingGroupCard)
+_boxes = _d2.findChildren(gui.QFrame, "presetFieldBox")
+check("★★六条并进**一张** `_SettingGroupCard`（不再是六个 #presetFieldBox 小框）",
+      len(_cards) == 1 and len(_cards[0]._rows) == 6 and not _boxes,
+      "cards=%d rows=%d boxes=%d" % (len(_cards), len(_cards[0]._rows) if _cards else -1,
+                                    len(_boxes)))
+check("★★每行都是 `_HoverRow`（hover 白 → #E6F1FB、200ms，与通用设置那批行**同一条**）",
+      all(isinstance(r, gui._HoverRow) for r in _d2._rows)
+      and gui._CheckRow.HOVER_MS == 200
+      and _d2._rows[0]._hover_anim.duration() == 200)
+check("★首 / 末行补了卡片内 9px 圆角（hover 色块不顶出圆角）",
+      _d2._rows[0]._round_top and _d2._rows[-1]._round_bottom)
+_d2._rows[0]._apply_bg(1.0)
+check("★行 hover 终态 = 淡蓝 #E6F1FB（与全项目同一条插值）",
+      "230,241,255" in _d2._rows[0].styleSheet(), _d2._rows[0].styleSheet())
+_d2._rows[0]._apply_bg(0.0)
+check("★行常态 = 白 #FFFFFF", "255,255,255" in _d2._rows[0].styleSheet(),
+      _d2._rows[0].styleSheet())
 _d2.close()
+
+# ★★「灰 → 定案色」逐条点亮 + 忙碌态（用户口径：得看得出在自检）
+_d3 = SelfCheckDialog(win, health.check_all(_cfg(_ALICE_API, dirs=["C:/a"]),
+                                            tts_installed=True, asr_ok=True),
+                      on_recheck=win._build_checks)
+check("★★开卡（= 开跑自检）：六条**全灰** #94A3B8",
+      all(r.reveal() == 0.0 and gui._CheckRow.GRAY in r._name.styleSheet()
+          for r in _d3._rows),
+      str([r.reveal() for r in _d3._rows]))
+check("★★自检期间「重新检查」**禁用**且**正在转圈**（文字前让出了位置）",
+      not _d3._recheck_btn.isEnabled() and _d3._recheck_btn.is_spinning()
+      and "padding-left" in _d3._recheck_btn.styleSheet(),
+      _d3._recheck_btn.styleSheet())
+try:
+    _spin_pm = _d3._recheck_btn.grab()   # ★真的画一遍：paintEvent 里的属性名 / 圆弧参数写错，这里就现形
+    _spin_err = ""
+except Exception as _exc:  # noqa: BLE001
+    _spin_pm, _spin_err = None, repr(_exc)
+check("★★忙碌时按钮**真的画得出那个转圈**（`grab()` 跑一遍 paintEvent 不炸）",
+      _spin_pm is not None and not _spin_pm.isNull() and not _spin_err, _spin_err)
+_d3._reveal_tick()          # +16ms
+check("★点亮**从上到下**：只跑了第 1 条，后面的还没轮到",
+      _d3._rows[0].reveal() > 0.0 and _d3._rows[1].reveal() == 0.0,
+      str([round(r.reveal(), 3) for r in _d3._rows]))
+_d3._finish_reveal()        # 直接落到终态（免等 1.2s）
+check("★★收尾：每条都到定案色、停圈、**按钮放回可用**（忘了放回去这张卡就点不动了）",
+      all(r.reveal() == 1.0 for r in _d3._rows)
+      and not _d3._recheck_btn.is_spinning() and _d3._recheck_btn.isEnabled()
+      and not _d3._recheck_btn.styleSheet()
+      and gui._HL_COLORS["ok"] in _d3._rows[0]._name.styleSheet(),
+      "spin=%r en=%r ss=%r" % (_d3._recheck_btn.is_spinning(),
+                               _d3._recheck_btn.isEnabled(),
+                               _d3._recheck_btn.styleSheet()))
+check("★★每条 0.2s、钟步长 16ms（用户口径「每条变色时长为 0.2s」）",
+      (SelfCheckDialog.ROW_MS, SelfCheckDialog.TICK_MS) == (200, 16),
+      str((SelfCheckDialog.ROW_MS, SelfCheckDialog.TICK_MS)))
+_d3._recheck()
+check("★★点「重新检查」⇒ 重新现算并**重放**那段点亮（又回到全灰 + 忙态）",
+      all(r.reveal() == 0.0 for r in _d3._rows)
+      and not _d3._recheck_btn.isEnabled() and _d3._recheck_btn.is_spinning(),
+      str([r.reveal() for r in _d3._rows]))
+_d3._finish_reveal()
+_d3.close()
+
+# ---- ★★第十四批 rev57：失败项悬停出「跳转」（**仅失败项**挂按钮）----
+print("== 3b. 自检卡：失败项的「跳转」 ==")
+from PySide6.QtCore import Qt  # noqa: E402
+
+_go_calls = []
+_d4 = SelfCheckDialog(win, health.check_all(_cfg(), tts_installed=False, asr_ok=True),
+                      on_recheck=win._build_checks,
+                      on_target=lambda p, e: _go_calls.append((p, e)))
+_d4._finish_reveal()          # 免等那 1.2s 的点亮（按钮「点得动」与这一行的 reveal 有关）
+_rows4 = {c.key: r for c, r in zip(_d4._checks, _d4._rows)}
+
+check("★★只有**失败项**挂「跳转」：api / whitelist / tts 各一颗",
+      all(_rows4[k].go_button() is not None for k in ("api", "whitelist", "tts")),
+      str({k: _rows4[k].go_button() is not None for k in _rows4}))
+check("★★通过 / 提示项**一颗都不挂**（不是「挂着但透明」—— 那会在右侧留一块占位）",
+      all(_rows4[k].go_button() is None for k in ("asr", "mute", "autostart")),
+      str({k: _rows4[k].go_button() is not None for k in _rows4}))
+check("★「跳转」吃设置页那颗镂空按钮的同一份样式（#outlineBtn / 文案「跳转」/ 高 28）",
+      _rows4["api"].go_button().objectName() == "outlineBtn"
+      and _rows4["api"].go_button().text() == "跳转"
+      and _rows4["api"].go_button().height() == 28,
+      "%s/%s/%s" % (_rows4["api"].go_button().objectName(),
+                    _rows4["api"].go_button().text(), _rows4["api"].go_button().height()))
+check("★行内临时按钮不抢键盘焦点（同 _PermRow：抢焦点会让 rebuild 时滚动区乱滚）",
+      _rows4["api"].go_button().focusPolicy() == Qt.NoFocus)
+
+_T = gui._CHECK_TARGETS
+check("★落点表 _CHECK_TARGETS：api ⇒ 管理 API；whitelist ⇒ 权限页 + 展开 dirs；tts ⇒ 通用设置",
+      _T.get("api") == (health.PAGE_API, None)
+      and _T.get("whitelist") == (health.PAGE_PERMISSIONS, "dirs")
+      and _T.get("tts") == (health.PAGE_GENERAL, None), str(_T))
+check("★表里没有的 key（asr = 麦克风初始化失败）**不做**落点 —— 宁可不给按钮，也不把人送到没有开关的页面",
+      _T.get("asr") is None and _T.get("mute") is None and _T.get("autostart") is None, str(_T))
+check("★页索引仍**不进**诊断内核：health.Check 的字段里没有 page（界面约定留在 gui 侧）",
+      "page" not in health.Check._fields, str(health.Check._fields))
+
+_btngo = _rows4["api"].go_button()
+check("★hover **之前**：完全透明 + 不可点（免得成了一颗「隐形按钮」）",
+      _rows4["api"]._go_effect.opacity() == 0.0
+      and _btngo.testAttribute(Qt.WA_TransparentForMouseEvents))
+_rows4["api"]._apply_bg(1.0)
+check("★hover **之后**（且该行已点亮）：透明度 1 + 点得动",
+      _rows4["api"]._go_effect.opacity() == 1.0
+      and not _btngo.testAttribute(Qt.WA_TransparentForMouseEvents))
+_rows4["api"].set_reveal(0.0)
+_rows4["api"]._apply_bg(1.0)
+check("★★自检刚开跑、该行还是灰的时候：hover 也**不**亮（alpha = hover × reveal = 0）",
+      _rows4["api"]._go_effect.opacity() == 0.0
+      and _btngo.testAttribute(Qt.WA_TransparentForMouseEvents))
+_rows4["api"].set_reveal(1.0)
+check("★行底色仍是那条 200ms 的 hover 曲线（与通用设置那批行**同一条**）",
+      _rows4["api"]._hover_anim.duration() == 200)
+
+_btngo.click()                # ★离屏 + 卡片没 show()：直接发 clicked（QTest 的合成点击要真窗口）
+check("★★点「跳转」⇒ **先 accept() 关掉卡片**、再回调 (page, expand)",
+      _d4.result() == gui.QDialog.Accepted and _go_calls == [(health.PAGE_API, None)],
+      "%r / %r" % (_d4.result(), _go_calls))
+_go_calls.clear()
+_rows4["whitelist"].go_button().click()
+check("★whitelist 那颗 ⇒ (权限管理页, \"dirs\")（与引导卡「去设置」**同一个落点**）",
+      _go_calls == [(health.PAGE_PERMISSIONS, "dirs")], str(_go_calls))
+_d4.close()
+
+_d5 = SelfCheckDialog(win, health.check_all(_cfg(), tts_installed=False, asr_ok=True))
+_d5._finish_reveal()
+check("★没传 on_target ⇒ 一颗「跳转」都不挂（留一条纯展示的路）",
+      all(r.go_button() is None for r in _d5._rows))
+_d5.close()
+
+
+def _on_target_arg(tree, cls_name, func_name):
+    """取某个方法里 `on_target=` 这个实参的**源码形式**（AST 取 —— 注释 / 文档串骗不过它）。"""
+    for _node in ast.walk(tree):
+        if isinstance(_node, ast.ClassDef) and _node.name == cls_name:
+            for _sub in _node.body:
+                if isinstance(_sub, ast.FunctionDef) and _sub.name == func_name:
+                    for _call in ast.walk(_sub):
+                        if isinstance(_call, ast.Call):
+                            for _kw in _call.keywords:
+                                if _kw.arg == "on_target":
+                                    return ast.unparse(_kw.value)
+    return None
+
+
+_sc_tree = ast.parse((ROOT / "app" / "gui.py").read_text(encoding="utf-8"))
+check("★★自检卡与引导卡**共用同一个落点函数**（两处 on_target 的实参都是 self._go_health_target）",
+      _on_target_arg(_sc_tree, "MainWindow", "self_check") == "self._go_health_target"
+      and _on_target_arg(_sc_tree, "MainWindow", "show_first_run") == "self._go_health_target",
+      "%r / %r" % (_on_target_arg(_sc_tree, "MainWindow", "self_check"),
+                   _on_target_arg(_sc_tree, "MainWindow", "show_first_run")))
 
 # ---- 检查更新卡（checker 注入，线程里跑的是假实现）----
 def _mk_dialog(state, detail="v9.9.9", url="https://example.com/x"):
@@ -1020,8 +1282,9 @@ _act_labels = [n.args[0].value for n in ast.walk(_gp_ref)
                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                and n.func.id == "_SettingActionRow" and n.args
                and isinstance(n.args[0], ast.Constant)]
-check("通用设置页的动作行里有 P2 三行（设置页入口）",
-      {"使用引导", "一键自检", "检查更新"} <= set(_act_labels), str(_act_labels))
+check("通用设置页的动作行里有 P2 三行（设置页入口）"
+      "—— ★第三行**左侧**是「版本更新」（2026-10-06 用户口径；右侧按钮仍叫「检查更新」）",
+      {"使用引导", "一键自检", "版本更新"} <= set(_act_labels), str(_act_labels))
 
 # ---- 「立即安装」= 开始下载 + 跳通用设置 ----
 _smd = _class_func(_gui_tree, "MainWindow", "start_model_download")

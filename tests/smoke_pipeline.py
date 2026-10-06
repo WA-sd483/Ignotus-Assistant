@@ -438,16 +438,16 @@ for _ in range(3):
     qapp.processEvents()
 
 # ---- 系统消息不能把内容区「顶宽」（否则靠右的用户气泡右端被裁掉）----
-# 真实现象：进入节能模式后落了一条较长的系统消息，用户自己的气泡「向右偏移、只剩左半截」，
-# 退出节能也不恢复。根因是 `add_system()` 的 QLabel **没换行** → `minimumSizeHint` = 整段
+# 真实现象：进入防遮挡模式后落了一条较长的系统消息，用户自己的气泡「向右偏移、只剩左半截」，
+# 退出防遮挡也不恢复。根因是 `add_system()` 的 QLabel **没换行** → `minimumSizeHint` = 整段
 # 单行宽 → 滚动区 `_container` 最小宽被顶到视口之外；水平滚动条关闭 ⇒ 直接裁右边。
 # 靠右的 user 气泡首当其冲（assistant 靠左，所以只有「我的消息」看着坏了）。
 from PySide6.QtCore import QPoint  # noqa: E402
 
-LONG_SYS = ("已进入节能模式：桌宠压扁待机、不再动画，避免挡住其他软件。"
-            "说「退出节能模式」或右键桌宠选「节能模式」可恢复。")
+LONG_SYS = ("已进入防遮挡模式：桌宠压扁待机、不再动画，避免挡住其他软件。"
+            "说「退出防遮挡模式」或右键桌宠选「防遮挡模式」可恢复。")
 cv.add_system(LONG_SYS)
-b_sys_user = cv.add_bubble("user", "你", "进入节能模式")
+b_sys_user = cv.add_bubble("user", "你", "进入防遮挡模式")
 for _ in range(5):
     qapp.processEvents()
 

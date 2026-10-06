@@ -14,6 +14,11 @@ CONFIG_PATH = BASE_DIR / "config.json"
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
 
+# 桌宠「角色默认位置」的两个合法取值（2026-10-06，第十四批 `rev57`）：`"left"` / `"right"`。
+# ★做成常量是为了**只有一处字面量**：`load_config` 的归一化、`pet_default_side()` 的兜底、
+#   界面那一行的两段式切换件、以及冒烟测试的断言都引用它 —— 别在各处再写一遍字符串。
+PET_SIDES = ("left", "right")
+
 DEFAULT_CONFIG = {
     # ★★2026-10-02（用户口径「每个角色用独立的列表，可以用同个 key，但命名是分开显示的」）：
     #   **每个角色一份完全独立的 API 列表** —— 结构 {角色key: [条目, …]}，
@@ -56,6 +61,11 @@ DEFAULT_CONFIG = {
         # 开关在「通用设置 → 桌宠调整」与「右键角色贴图的菜单」两处。
         # ★与静音 / patpat 那两项**不同**：这一项是用户的**偏好**，**落盘持久化**（默认「开」= 固定）。
         "lock_pet": True,
+        # 桌宠的**默认位置**（2026-10-06，第十四批 `rev57`）：`"left"` / `"right"`。
+        # 通用设置 → 桌宠调整 → 「角色默认位置」那一行的两段式切换件写它；**启动落位**与
+        # 「重置角色位置」共用这一个值（`main.py::pet_default_pos(pet, side)`）。
+        # ★落盘持久化（与 lock_pet / mute_mode 同类）；**默认 "right" = 改动前的行为**（屏幕右下角）。
+        "pet_default_side": "right",
         # 音色克隆模型的**安装位置**（2026-09-22，通用设置 → 语音模型 → 安装位置）。
         # ★落盘持久化（与 lock_pet 同类）。**空串 = 按探测顺序自动找**（见 app/voice_model.py）：
         #   用户指定的目录 → 项目内 runtime/GPT-SoVITS → D:\GPT-SoVITS（历史路径）。
@@ -356,6 +366,18 @@ def has_any_api(cfg) -> bool:
     return any(apis_for(cfg, rk) for rk in role_keys(cfg))
 
 
+def pet_default_side(cfg) -> str:
+    """桌宠的**默认位置**（`"left"` / `"right"`）。★**取侧别的唯一入口**。
+
+    `load_config` 已把磁盘上的脏值归一成 `PET_SIDES` 之一，这里再兜一次底 —— 直接喂进来的
+    手造 cfg（测试 / 探针）也可能缺键或带脏值。**启动落位 / 重置角色位置 / 界面那一行**三处
+    都走它，谁都不许自己 `cfg["general"].get("pet_default_side", ...)`。
+    """
+    general = cfg.get("general")
+    side = general.get("pet_default_side") if isinstance(general, dict) else None
+    return side if side in PET_SIDES else "right"
+
+
 def load_config() -> dict:
     # ★★必须 **deepcopy**，不能只 `_deep_merge(DEFAULT_CONFIG, {})`。
     #   `_deep_merge` 是**浅拷贝**：`out = dict(base)`，遇到 dict 递归、遇到 **list 直接沿用同一个
@@ -442,6 +464,11 @@ def load_config() -> dict:
     # 桌宠固定：**与上面两项不同，它是落盘的偏好**（不是运行时状态）⇒ 只做类型归一，
     # 缺键即取默认「开」＝ 固定（用户口径「默认打开固定」）。
     general["lock_pet"] = bool(general.get("lock_pet", True))
+    # 桌宠**默认位置**（2026-10-06，第十四批 `rev57`）：只认 "left" / "right"，**其余一律回退
+    # "right"** —— 脏值不许把桌宠甩到屏幕外（与上面 close_action 是同一条思路）。
+    # 缺键 = "right"：老 `config.json` 没这一项，行为与改动前完全一致。
+    _side_disk = str(general.get("pet_default_side", "right")).strip().lower()
+    general["pet_default_side"] = _side_disk if _side_disk in PET_SIDES else "right"
     # 音色克隆模型的**安装位置**（2026-09-22）：落盘的偏好。空串 = 按探测顺序自动找
     # （见 app/voice_model.py：自定义目录 → 项目内 runtime/GPT-SoVITS → D:\GPT-SoVITS）。
     general["model_dir"] = str(general.get("model_dir") or "").strip()

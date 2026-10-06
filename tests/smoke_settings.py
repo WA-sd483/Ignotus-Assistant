@@ -62,6 +62,34 @@ tmp_cfg.write_text(json.dumps({"general": {"auto_start": 1}}), encoding="utf-8")
 cfg = cfgmod.load_config()
 check("auto_start 强制 bool", cfg["general"]["auto_start"] is True)
 
+# ---- 角色默认位置（pet_default_side，2026-10-06 第十四批 rev57）----
+check("默认 pet_default_side == \"right\"（不配也落在右下角，行为不变）",
+      cfg["general"]["pet_default_side"] == "right", str(cfg["general"]))
+check("PET_SIDES 只有 left / right 两个真值（全项目唯一字面量）",
+      tuple(cfgmod.PET_SIDES) == ("left", "right"), str(cfgmod.PET_SIDES))
+check("pet_default_side(cfg) 是读它的唯一入口：缺键 / 脏值 / general 非 dict 都兜底 right",
+      cfgmod.pet_default_side({}) == "right"
+      and cfgmod.pet_default_side({"general": {"pet_default_side": 7}}) == "right"
+      and cfgmod.pet_default_side({"general": "boom"}) == "right"
+      and cfgmod.pet_default_side({"general": {"pet_default_side": "left"}}) == "left")
+tmp_cfg.write_text(json.dumps({"general": {"pet_default_side": "  LEFT  "}}), encoding="utf-8")
+check("pet_default_side 归一化（去空格 + 小写）",
+      cfgmod.load_config()["general"]["pet_default_side"] == "left",
+      str(cfgmod.load_config()["general"]))
+tmp_cfg.write_text(json.dumps({"general": {"pet_default_side": "boom"}}), encoding="utf-8")
+check("非法 pet_default_side 回退 right",
+      cfgmod.load_config()["general"]["pet_default_side"] == "right")
+check("★pet_default_side **要落盘**：不在 _RUNTIME_ONLY_GENERAL 里（否则切了侧别重启就丢）",
+      "pet_default_side" not in cfgmod._RUNTIME_ONLY_GENERAL,
+      str(cfgmod._RUNTIME_ONLY_GENERAL))
+cfgmod.save_config({"general": {"close_action": "tray", "pet_default_side": "left"},
+                    "volume": 0.5})
+check("★save_config 把 pet_default_side 写进 config.json",
+      json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("pet_default_side") == "left",
+      str(json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"]))
+check("★闭环：写盘后再 load_config 仍是 left（= 真机「关掉软件再打开」）",
+      cfgmod.load_config()["general"]["pet_default_side"] == "left")
+
 # ---- 静音模式：**落盘的偏好**（2026-09-29 用户口径「完全退出后重开要保留开关状态」）----
 # ★改口径前它是「纯运行时、每次启动从关开始」（当时的理由是「上次静音着退出 ⇒ 这次一声
 #   不吭，用户会以为软件坏了」）；现在与 lock_pet 同类 —— 用户已知情并明确要求持久化。
@@ -2436,8 +2464,8 @@ check("通用设置面板类型", isinstance(gen, gui.GeneralPanel))
 kinds = []
 for i in range(gen._body_lay.count()):
     w = gen._body_lay.itemAt(i).widget()
-    if w is not None:
-        kinds.append(type(w).__name__)
+    if isinstance(w, gui._SettingGroupCard):     # 2026-10-06：行合并进分组卡
+        kinds += [type(r).__name__ for r in w._rows]
 check("含「开机自启」开关行", "_SettingToggleRow" in kinds, str(kinds))
 check("含「关闭行为」选项行", "_SettingChoiceRow" in kinds, str(kinds))
 
@@ -2740,10 +2768,11 @@ check("桌宠固定滑块尺寸 = 44x24", (sw_lk.width(), sw_lk.height()) == (44
 check("★桌宠固定滑块初始状态 == 配置值（默认**开** ＝ 固定，用户口径「默认打开固定」）",
       row_lk.is_enabled() is True and cfg["general"]["lock_pet"] is True,
       f"{row_lk.is_enabled()}/{cfg['general']['lock_pet']}")
-check("「桌宠调整」组里现在是三行（桌宠固定 / 音量 / 重置角色位置）",
+check("「桌宠调整」组里现在是四行（桌宠固定 / 音量 / 重置角色位置 / 角色默认位置）",
       isinstance(gen._lock_row, gui._SettingToggleRow)
       and isinstance(gen._volume_row, gui._SettingVolumeRow)
-      and isinstance(gen._reset_pos_row, gui._SettingActionRow))
+      and isinstance(gen._reset_pos_row, gui._SettingActionRow)
+      and isinstance(gen._side_row, gui._SettingSideRow))
 
 _lk_calls = []
 win.set_pet_lock_cb(lambda on: _lk_calls.append(bool(on)))
@@ -2851,12 +2880,53 @@ def _body_group_names(lay):
     return names
 
 
+def _row_order(panel, row):
+    """行在滚动区里的先后序号：`(分组卡下标 × 100 + 卡内行序号)`。
+
+    2026-10-06 起每个小标题下的行合并进一张 `_SettingGroupCard`，行不再直接挂在
+    `_body_lay` 上 —— `indexOf(row)` 拿不到，先后关系得连卡片一起算。
+    """
+    inner = 0
+    w = row
+    while w is not None and w.parentWidget() is not panel._body:
+        parent = w.parentWidget()
+        if parent is not None and hasattr(parent, "body_lay"):
+            for i in range(parent.body_lay.count()):
+                if parent.body_lay.itemAt(i).widget() is w:
+                    inner = i
+                    break
+        w = parent
+    gi = panel._body_lay.indexOf(w) if w is not None else -1
+    return gi * 100 + inner
+
+
 check("分组依次是 启动 / 语音模型 / 模式切换 / 关闭行为 / 桌宠调整 / **帮助**（前两轮改名；2026-09-22 增「语音模型」；2026-10-02 P2 增「帮助」）",
       _body_group_names(gen._body_lay) == ["启动", "语音模型", "模式切换", "关闭行为", "桌宠调整", "帮助"],
       str(_body_group_names(gen._body_lay)))
+
+# ---- ★2026-10-06：每个小标题下的行合并进**一张** `_SettingGroupCard`，行 hover 变色 ----
+_cards = [gen._body_lay.itemAt(i).widget() for i in range(gen._body_lay.count())]
+_cards = [w for w in _cards if isinstance(w, gui._SettingGroupCard)]
+check("6 个分组各一张 `_SettingGroupCard`（启动 / 语音模型 / 模式切换 / 关闭行为 / 桌宠调整 / 帮助）",
+      len(_cards) == 6, str(len(_cards)))
+check("卡内行都是 flat（无边框）+ 行间无缝（spacing=0）+ 首 / 末行补圆角",
+      all(r._flat for c in _cards for r in c._rows)
+      and all(c.body_lay.spacing() == 0 for c in _cards)
+      and all(c._rows[0]._round_top and c._rows[-1]._round_bottom for c in _cards)
+      and all("border:none" in r.styleSheet() for c in _cards for r in c._rows),
+      str([(c._rows[0]._round_top, c._rows[-1]._round_bottom) for c in _cards]))
+_hover_row = _cards[0]._rows[0]
+_hover_row._apply_bg(1.0)
+check("行 hover 终态 = 淡蓝 rgb(230,241,255)（与 API / 权限 / 设定卡同一条插值）",
+      "rgb(230,241,255)" in _hover_row.styleSheet(), _hover_row.styleSheet()[:90])
+_hover_row._apply_bg(0.0)
+check("未 hover 时回到白 rgb(255,255,255)",
+      "rgb(255,255,255)" in _hover_row.styleSheet(), _hover_row.styleSheet()[:90])
+check("行 hover 动画 200ms（`_HoverRow` 同一档）",
+      _hover_row._hover_anim.duration() == 200, str(_hover_row._hover_anim.duration()))
 row_reset = getattr(gen, "_reset_pos_row", None)
 check("通用设置里有「重置角色位置」动作行", isinstance(row_reset, gui._SettingActionRow))
-check("动作行继承设置行基类（58px 高 / 圆角 10 / 边框）",
+check("动作行继承设置行基类（58px 高；已并入分组卡内）",
       isinstance(row_reset, gui._SettingRow) and row_reset.height() == 58,
       str(row_reset.height() if row_reset is not None else None))
 check("行标题在、说明已删（只剩标题时垂直居中）",
@@ -2894,6 +2964,85 @@ win._reset_pet_pos_cb = _old_cb
 QTest.mouseClick(_btn_reset, Qt.LeftButton)
 check("接回来后继续可用", _calls_reset == [1, 1, 1], str(_calls_reset))
 
+# ---- 5c1. 通用设置·桌宠调整·「角色默认位置」（2026-10-06 第十四批 rev57）----
+print("== 5c1. 通用设置·角色默认位置 ==")
+from PySide6.QtCore import QEasingCurve as _QEC, QPoint as _QPoint  # noqa: E402
+
+row_side = getattr(gen, "_side_row", None)
+check("通用设置 → 桌宠调整 第四行 =「角色默认位置」侧别行",
+      isinstance(row_side, gui._SettingSideRow))
+check("它继承设置行基类（58px 高、与同组其余三行同一副长相）",
+      isinstance(row_side, gui._SettingRow) and row_side.height() == 58,
+      str(row_side.height() if row_side is not None else None))
+check("行标题是「角色默认位置」、没有说明小字",
+      row_side._title_text == "角色默认位置" and row_side._hint_text == ""
+      and not row_side._hint.isVisible(),
+      f"{row_side._title_text} / {row_side._hint_text!r}")
+_side_card = row_side.parent()
+_side_rows = list(getattr(_side_card, "_rows", []))
+check("★它排在「重置角色位置」**下一行**（先定默认在哪边，再给一次性动作回位）",
+      _side_card is gen._reset_pos_row.parent() and len(_side_rows) == 4
+      and _side_rows.index(row_side) == _side_rows.index(gen._reset_pos_row) + 1,
+      str([type(r).__name__ for r in _side_rows]))
+
+sw_side = getattr(row_side, "_switch", None)
+check("右侧是**两段式切换件** _SideSwitch（★不是圆钮 _ToggleSwitch、不是 QPushButton）",
+      isinstance(sw_side, gui._SideSwitch)
+      and row_side.findChildren(gui._ToggleSwitch) == []
+      and row_side.findChildren(QPushButton) == [],
+      type(sw_side).__name__ if sw_side is not None else "None")
+check("切换件尺寸 = 108x28（每段 52 + 左右各 2 内缩）—— 与行内其他右侧控件同档",
+      (sw_side.width(), sw_side.height()) == (108, 28),
+      f"{sw_side.width()}x{sw_side.height()}")
+check("★带圆角的矩形（RADIUS=8，与 #outlineBtn 同档）", sw_side.RADIUS == 8, str(sw_side.RADIUS))
+check("切换动画 = 140ms OutCubic",
+      sw_side.DURATION == 140 and sw_side._anim.duration() == 140
+      and sw_side._anim.easingCurve().type() == _QEC.OutCubic,
+      f"{sw_side._anim.duration()}/{sw_side._anim.easingCurve().type()}")
+check("★配色逐字：选中段**蓝底 + 浅字**，未选中段**界面底色 + 深字**",
+      sw_side.ON_BG == "#378ADD" and sw_side.ON_INK == "#FFFFFF"
+      and sw_side.TRACK == "#FFFFFF" and sw_side.OFF_INK == "#334155",
+      f"{sw_side.ON_BG}/{sw_side.ON_INK}/{sw_side.TRACK}/{sw_side.OFF_INK}")
+check("初始值 = 配置值（默认右侧）",
+      row_side.value() == "right" and cfg["general"]["pet_default_side"] == "right",
+      f"{row_side.value()}/{cfg['general']['pet_default_side']}")
+
+_side_calls = []
+win.set_pet_side_cb(lambda s: _side_calls.append(s))
+check("刚注册时回调一次都没跑（注册 ≠ 触发）", _side_calls == [], str(_side_calls))
+QTest.mouseClick(sw_side, Qt.LeftButton, pos=_QPoint(20, 14))
+check("点左半区 → 内存 cfg 立刻 left、主程序收到一次 left、视觉拨到左侧",
+      cfg["general"]["pet_default_side"] == "left" and _side_calls == ["left"]
+      and sw_side.value() == "left",
+      f"{cfg['general']['pet_default_side']} / {_side_calls} / {sw_side.value()}")
+check("★这一项也**落盘**（config.json 的 general 里出现 pet_default_side=left）",
+      json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("pet_default_side") == "left",
+      str(json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"]))
+QTest.mouseClick(sw_side, Qt.LeftButton, pos=_QPoint(20, 14))
+check("★再点**已选中的那一半不回调**（避免重复落位 / 复发通知）",
+      _side_calls == ["left"], str(_side_calls))
+QTest.mouseClick(sw_side, Qt.LeftButton, pos=_QPoint(88, 14))
+check("点右半区 → 回到 right（两段都能拨回来）",
+      cfg["general"]["pet_default_side"] == "right" and _side_calls == ["left", "right"]
+      and sw_side.value() == "right",
+      f"{cfg['general']['pet_default_side']} / {_side_calls}")
+check("面板底部给了反馈（与其他设置行一致）",
+      "默认位置" in gen._msg_label.text(), gen._msg_label.text())
+
+win.sync_pet_side("left")
+check("sync_pet_side 只同步这一行（同一实例）、**不回调**（否则回环）",
+      sw_side.value() == "left" and gen._side_row is row_side
+      and _side_calls == ["left", "right"], str(_side_calls))
+_old_cb_side = win._on_pet_side
+win.set_pet_side_cb(None)
+check("main.py 还没接上时：notify_pet_side 什么也不做、不报错",
+      win.notify_pet_side("right") is None)
+win.set_pet_side_cb(_old_cb_side)
+check("主窗口提供 set_pet_side_cb / notify_pet_side / sync_pet_side 三个注入点",
+      all(hasattr(win, _n) for _n in ("set_pet_side_cb", "notify_pet_side", "sync_pet_side")))
+win.sync_pet_side("right")
+check("收尾：视觉回到 cfg 真值 right（后面几节从这里起步）", sw_side.value() == "right")
+
 # ---- 默认位置：主屏可用区右下角；启动落位与「重置」共用这一处计算 ----
 print("== 5c. 桌宠默认位置 ==")
 _probe_pos = QWidget()
@@ -2905,17 +3054,28 @@ check("pet_default_pos() = 主屏可用区右下角（右留 MARGIN_RIGHT、下�
       str(_main.pet_default_pos(_probe_pos)))
 _probe_ps = QWidget()
 _probe_ps.resize(150, 100)
-check("按**当前**贴图尺寸算（节能形态更矮 → 默认位置随之降低）",
+check("按**当前**贴图尺寸算（防遮挡形态更矮 → 默认位置随之降低）",
       _main.pet_default_pos(_probe_ps)[1] == _geo.y() + _geo.height() - 100 - _main.MARGIN_BOTTOM,
       str(_main.pet_default_pos(_probe_ps)))
+check("★左侧镜像是**对称的**：左边留 MARGIN_LEFT（值 = MARGIN_RIGHT = 180）",
+      _main.MARGIN_LEFT == _main.MARGIN_RIGHT == 180,
+      f"{_main.MARGIN_LEFT}/{_main.MARGIN_RIGHT}")
+check("pet_default_pos(pet, \"left\") = 主屏可用区**左下角**（左留 MARGIN_LEFT、下留 MARGIN_BOTTOM）",
+      _main.pet_default_pos(_probe_pos, "left") == (
+          _geo.x() + _main.MARGIN_LEFT,
+          _geo.y() + _geo.height() - 250 - _main.MARGIN_BOTTOM),
+      str(_main.pet_default_pos(_probe_pos, "left")))
+check("side 参数默认 \"right\"（老调用点不传 side 时行为不变）",
+      _main.pet_default_pos(_probe_pos) == _main.pet_default_pos(_probe_pos, "right"))
 _src_reset = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
-check("启动落位与「重置角色位置」共用同一个 pet_default_pos（不各写一份）",
-      _src_reset.count("pet.move(*pet_default_pos(pet))") == 2,
-      str(_src_reset.count("pet.move(*pet_default_pos(pet))")))
+check("启动落位与「重置角色位置」共用同一个 pet_default_pos、且都读 cfg 里那个真值",
+      _src_reset.count("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))") == 2,
+      str(_src_reset.count("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))")))
 _boot = _src_reset[_src_reset.index("# 先显示窗口和桌宠"):
                  _src_reset.index("pet.show()")]
 check("main.py 启动落位改调 pet_default_pos，不再自己算右下角",
-      "pet.move(*pet_default_pos(pet))" in _boot and "availableGeometry" not in _boot,
+      "pet.move(*pet_default_pos(pet, pet_default_side(cfg)))" in _boot
+      and "availableGeometry" not in _boot,
       _boot)
 check("main.py 把重置动作注入主窗口",
       "win.set_reset_pet_pos(reset_pet_pos)" in _src_reset)
@@ -2925,6 +3085,26 @@ check("重置走的是**直接落位**（reset_pet_pos 里没有任何动画）"
                                         _src_reset.index("win.set_reset_pet_pos")],
       _src_reset[_src_reset.index("def reset_pet_pos():"):
                  _src_reset.index("win.set_reset_pet_pos")][:120])
+
+
+# ---- 角色默认位置的**主程序侧**：set_pet_side_cb 注入「立刻挪过去」 ----
+check("main.py 用 set_pet_side_cb 注入「切换侧别 → 立刻挪桌宠」的回调",
+      "win.set_pet_side_cb(on_pet_side_changed)" in _src_reset)
+_side_cb = _src_reset[_src_reset.index("def on_pet_side_changed"):
+                      _src_reset.index("win.set_pet_side_cb")]
+check("★它直接把新 side 喂给 pet_default_pos（不自己翻 cfg）",
+      "pet.move(*pet_default_pos(pet, side))" in _side_cb
+      and "pet_default_side" not in _side_cb,
+      _side_cb)
+_fn_side = next(n for n in _ast.walk(_ast.parse(_src_reset))
+                if isinstance(n, _ast.FunctionDef) and n.name == "on_pet_side_changed")
+check("★★这个回调里**只有 pet.move / pet_default_pos 两个真实调用**"
+      "（不写盘 / 不弹气泡 / 不做动画 —— AST 数出来的，注释里写什么都不算数）",
+      sorted(n.func.attr if isinstance(n.func, _ast.Attribute)
+             else (n.func.id if isinstance(n.func, _ast.Name) else "?")
+             for n in _ast.walk(_fn_side) if isinstance(n, _ast.Call))
+      == ["move", "pet_default_pos"],
+      str([n.lineno for n in _ast.walk(_fn_side) if isinstance(n, _ast.Call)]))
 
 
 # ========== 5d. 通用设置·桌宠调整·音量（2026-09-19）==========
@@ -2945,8 +3125,8 @@ check("左侧文字**只有「音量」二字**、没有说明小字",
 _groups_vol = _body_group_names(gen._body_lay)
 check("分组名没被这一轮改动（启动 / 语音模型 / 模式切换 / 关闭行为 / 桌宠调整 / 帮助）",
       _groups_vol == ["启动", "语音模型", "模式切换", "关闭行为", "桌宠调整", "帮助"], str(_groups_vol))
-_idx_vol = gen._body_lay.indexOf(row_vol)
-_idx_reset = gen._body_lay.indexOf(gen._reset_pos_row)
+_idx_vol = _row_order(gen, row_vol)
+_idx_reset = _row_order(gen, gen._reset_pos_row)
 check("音量排在「重置角色位置」**之上**（常驻设置在前、一次性动作在后）",
       0 <= _idx_vol < _idx_reset, f"{_idx_vol} vs {_idx_reset}")
 
@@ -3128,9 +3308,9 @@ for _i in range(gen._body_lay.count()):
 check("新增「语音模型」分组，排在「启动」之后、「模式切换」之前",
       _group_at.get("启动", 99) < _group_at.get("语音模型", -1) < _group_at.get("模式切换", -1),
       str(_group_at))
-_i_start = gen._body_lay.indexOf(gen._autostart_row)
-_i_model = gen._body_lay.indexOf(row_m)
-_i_mute = gen._body_lay.indexOf(gen._mute_row)
+_i_start = _row_order(gen, gen._autostart_row)
+_i_model = _row_order(gen, row_m)
+_i_mute = _row_order(gen, gen._mute_row)
 check("★下载行紧贴静音模式之上（中间只隔一个分组标题）—— 没模型就锁死静音，因果要看得见",
       _i_start < _i_model < _i_mute, f"{_i_start} < {_i_model} < {_i_mute}")
 
@@ -3543,9 +3723,23 @@ check("模型目标 = 5 个大权重 + 4 个配套小文件 = 9 个", len(_tg) =
 _lid = [t for t in _tg if t["rel"].endswith("lid.176.bin")]
 check("★lid.176.bin 走 dl.fbaipublicfiles.com（hf-mirror 上实测 404，曾经写错过）",
       bool(_lid) and _lid[0]["url"].startswith("https://dl.fbaipublicfiles.com/"), str(_lid))
-check("★除 lid.176.bin 外其余 8 个全走 hf-mirror（配套小文件与权重在同一个仓库，逐文件可达）",
-      len([t for t in _tg if t["url"].startswith(_vd.HF_MODEL_BASE)]) == 8,
-      str(len([t for t in _tg if t["url"].startswith(_vd.HF_MODEL_BASE)])))
+_MODELSCOPE_PREFIX = "https://www.modelscope.cn/api/v1/models/"
+check("★另一支 8 个文件**主源全走 ModelScope**（2026-10-06 实测 12.2 / 13.0 MB/s；hf-mirror "
+      "同一方法只有 0.49 / 0.59 MB/s —— 1.23 GB 从约 20 分钟压到约 1.5 分钟）",
+      len([t for t in _tg if t["url"].startswith(_MODELSCOPE_PREFIX)]) == 8,
+      str([t["url"][:70] for t in _tg][:3]))
+check("★这 8 个的**备源** = hf-mirror（主源挂了要能降级，别把 1.23 GB 卡死在一个源上）",
+      all(t.get("backup") and t["backup"].startswith(_vd.HF_MODEL_BASE)
+          for t in _tg if not t["rel"].endswith("lid.176.bin")),
+      str([t.get("backup") for t in _tg][:2]))
+check("★lid.176.bin **没有**备源（它不在 ModelScope 那个仓库的清单里 —— 实测 MISS；写个假地址"
+      "上去等于失败时白等一轮超时）",
+      _lid[0].get("backup") is None, str(_lid[0].get("backup")))
+check("★ModelScope 的 FilePath 必须**整段 URL 编码**（相对路径里有 `/` 与 `=`，不编码会 404）",
+      _vd.modelscope_file_url("gsv-v2final-pretrained/s2G2333k.pth")
+      == (_MODELSCOPE_PREFIX + "AI-ModelScope/GPT-SoVITS/repo"
+          "?Revision=master&FilePath=gsv-v2final-pretrained%2Fs2G2333k.pth"),
+      _vd.modelscope_file_url("chinese-hubert-base/config.json"))
 check("★模型清单与 voice_model.required_model_files() **同源**（rel 集合与总字节都要一致，不许抄两份）",
       {t["rel"] for t in _tg} == set(_vm.required_model_files())
       and sum(t["bytes"] for t in _tg) == _vm.MODEL_TOTAL_BYTES)
@@ -3566,6 +3760,13 @@ _dd = _method_of(_tree_vd, "_Job", "_do_deps")
 _dd_names = {n.id for n in ast.walk(_dd) if isinstance(n, ast.Name)}
 check("★依赖段真的实现了「主源失败 → 换备用源重试」（两个 BACKUP 常量都要被用到）",
       {"PIP_INDEX_BACKUP", "TORCH_INDEX_BACKUP"} <= _dd_names, str(sorted(_dd_names)))
+_dm = _method_of(_tree_vd, "_Job", "_do_model")
+_dm_names = {n.id for n in ast.walk(_dm) if isinstance(n, ast.Name)}
+_dm_consts = {k.value for k in ast.walk(_dm) if isinstance(k, ast.Constant)}
+check("★模型段也真的实现了「主源失败 → 换备用源重试」（用到 `backup`，且换源前 `_unlink` 掉"
+      "上一源的 `.part` —— 只写常量不接线 = 假绿）",
+      "backup" in _dm_consts and {"PART_SUFFIX", "_unlink"} <= _dm_names,
+      "%s / %s" % (sorted(map(repr, _dm_consts)), sorted(_dm_names)))
 check("★代码包那段的提示带**已下多少 MB**（codeload 只有 33 KB/s、这段要 ~7 分钟，"
       "只给总百分比会一直停在 0% 像卡死）",
       "已下 %.1f MB" in _src_vd)
@@ -4403,7 +4604,7 @@ check("收起点至少 5 个（go_idle / back_to_listening / 重判 / show_pet_b
       _src_b.count("pet.hide_bubble()") >= 5, str(_src_b.count("pet.hide_bubble()")))
 
 # ========== 7b. 桌宠状态提示气泡的触发点（main.py / gui.py 源码断言）==========
-# 关掉主界面只剩贴图（节能形态更是一张不换帧的扁平图）时，分不清「等指令 / 睡着 / 静音」
+# 关掉主界面只剩贴图（防遮挡形态更是一张不换帧的扁平图）时，分不清「等指令 / 睡着 / 静音」
 # —— 所以把这些状态顶到她脑袋上方（design.md 4.17，docs/02 §15.4）。触发点同样散落在多个
 # 函数里，继续用源码断言守住。真跑 main() 要起麦克风与 AI，冒烟不跑它。
 print("== 7b. 桌宠状态提示气泡的触发点 ==")
@@ -4418,7 +4619,7 @@ check("只喊了唤醒词 → 转思考：收掉常驻提示（她开始答话�
       "pet.clear_state_toast()" in _ot_all, _ot_all[:200])
 _oc = _src_b[_src_b.index("def on_command"):_src_b.index("def on_text")]
 check("普通指令 → 思考：收掉常驻提示", "pet.clear_state_toast()" in _oc, _oc[:200])
-check("本地指令（静音 / 节能开关）**不**收提示：它们 return 在收提示之前，仍留在聆听态",
+check("本地指令（静音 / 防遮挡开关）**不**收提示：它们 return 在收提示之前，仍留在聆听态",
       _oc.index("pet.clear_state_toast()") > _oc.index("POWER_SAVE_OFF_WORDS"))
 check("休眠（go_idle）：常驻提示换成「休眠中」",
       'pet.set_state_toast("休眠中")' in _gi, _gi[:200])
@@ -4427,18 +4628,18 @@ check("回到聆听（back_to_listening）：常驻提示挂回「待机中」+ 
 check("静音切换（语音那条路）：弹「已进入 / 已退出静音模式」",
       'pet.flash_toast("已进入静音模式" if on else "已退出静音模式")' in _smm, _smm[:200])
 _ps = _src_b[_src_b.index("def on_power_save_changed"):_src_b.index("pet.set_on_power_save")]
-check("节能切换：桌宠弹「已进入 / 已退出节能模式」",
-      'text = "已进入节能模式" if on else "已退出节能模式"' in _ps
+check("防遮挡切换：桌宠弹「已进入 / 已退出防遮挡模式」",
+      'text = "已进入防遮挡模式" if on else "已退出防遮挡模式"' in _ps
       and "pet.flash_toast(text)" in _ps, _ps[:420])
-check("节能提示**只有这一句**：不再解释「压扁待机 / 恢复站姿 / 右键桌宠」",
+check("防遮挡提示**只有这一句**：不再解释「压扁待机 / 恢复站姿 / 右键桌宠」",
       "压扁" not in _ps and "站姿" not in _ps and "右键桌宠" not in _ps, _ps[:420])
-check("节能切换：聊天区落的也是同一句（win.add_system_message(text)）",
+check("防遮挡切换：聊天区落的也是同一句（win.add_system_message(text)）",
       "win.add_system_message(text)" in _ps, _ps[:420])
 check("静音切换（设置页那条路）：主程序注册了 win.set_mute_mode_cb",
       "win.set_mute_mode_cb(" in _src_b, "没注册回调 → 设置页切静音时桌宠不弹提示")
 check("冷启动 / 开机自启**不**挂「休眠中」（那是「用户让她睡下」才有的那一刻）",
-      "pet.set_state(State.IDLE.value)" in _src_b[_src_b.rindex("pet.move(*pet_default_pos(pet))"):][:2000]
-      and "set_state_toast" not in _src_b[_src_b.rindex("pet.move(*pet_default_pos(pet))"):][:2000],
+      "pet.set_state(State.IDLE.value)" in _src_b[_src_b.rindex("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))"):][:2000]
+      and "set_state_toast" not in _src_b[_src_b.rindex("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))"):][:2000],
       "开机就顶一个提示反而吵")
 check("挂常驻提示只有两处（唤醒 / 回到聆听），收常驻提示只有两处（两个「转思考」入口）",
       _src_b.count('pet.set_state_toast("待机中", dots=True)') == 2

@@ -896,6 +896,14 @@ check("★★自定义地址查不到一家 ⇒ 返回**空**（调用方据此�
       providers.models_for("http://10.0.0.5:8000/v1") == []
       and providers.models_for("https://api.deepseek.com/") == ["deepseek-flash", "deepseek-v4-pro"],
       str(providers.models_for("http://10.0.0.5:8000/v1")))
+check("★`name_for`（rev51 前缀用）：表里 ⇒ 服务商名；表外 / 空 ⇒ **空串**"
+      "（空串 ⇒ 前缀整段消失，**不能**退回成地址本身，那看着像输入框坏了）",
+      providers.name_for("https://api.deepseek.com/") == "DeepSeek"
+      and providers.name_for("https://api.moonshot.cn/v1") == "Kimi"
+      and providers.name_for("http://10.0.0.5:8000/v1") == ""
+      and providers.name_for("") == "",
+      f"{providers.name_for('https://api.deepseek.com/')!r} / "
+      f"{providers.name_for('http://10.0.0.5:8000/v1')!r} / {providers.name_for('')!r}")
 
 _dlg5 = gui.ApiFormDialog("添加 API", [
     ("name", "AI 名称：", "例如：爱丽丝", "", False),
@@ -909,17 +917,85 @@ _b5, _m5 = _dlg5.edits["base_url"], _dlg5.edits["model"]
 check("接口地址 / 模型名 都成了**可编辑下拉**（能选，也能手输 —— 用户明确要保留手输）",
       isinstance(_b5, gui.QComboBox) and _b5.isEditable()
       and isinstance(_m5, gui.QComboBox) and _m5.isEditable())
-check("★地址下拉 6 家、显示成「服务商名 · 地址」、默认落到 DeepSeek",
-      _b5.count() == 6 and _b5.currentText() == "DeepSeek · https://api.deepseek.com",
-      f"{_b5.count()} 项 / {_b5.currentText()!r}")
+check("★地址下拉 6 家、**候选项**显示成「服务商名 · 地址」（那是给人挑的）、默认落到 DeepSeek",
+      _b5.count() == 6
+      and _b5.itemText(0) == "DeepSeek · https://api.deepseek.com"
+      and _b5.currentText() == "https://api.deepseek.com",
+      f"{_b5.count()} 项 / item0={_b5.itemText(0)!r} / cur={_b5.currentText()!r}")
 check("★★可编辑下拉的**编辑区够宽** —— `QComboBox::drop-down` 自己就占 30px，"
       "`padding-right` 若再留 30px 就是**叠加占两份**（实测只剩 236px），长地址被裁得更狠",
       _b5.lineEdit().width() >= _b5.width() - 60,
       f"lineEdit={_b5.lineEdit().width()} / combo={_b5.width()}")
 check("★初值把光标停在**最前面**（光标停末尾时编辑框会滚去显示尾部，服务商名整段被切）",
       _b5.lineEdit().cursorPosition() == 0, str(_b5.lineEdit().cursorPosition()))
-check("★悬停能看到**完整**文本（编辑区放不下长地址，tooltip 是兜底）",
-      _b5.toolTip() == _b5.currentText(), repr(_b5.toolTip()))
+check("★★**两个下拉都不许挂 tooltip**（2026-10-03 用户报「鼠标悬停在文本框内会出现纯黑色弹窗，"
+      "需要移除」—— 本机原生 tooltip 会被渲染成一条黑条，见 `_ToolTip` 类文档）",
+      _b5.toolTip() == "" and _m5.toolTip() == "",
+      f"base_url={_b5.toolTip()!r} / model={_m5.toolTip()!r}")
+
+# ---- rev51：接口地址那一行的「只读前缀」（2026-10-03 用户口径）----
+check("★★接口地址那一行是 `PrefixComboBox`（不是普通下拉）—— 用户口径是「·」及其之前的内容不可编辑",
+      isinstance(_b5, gui.PrefixComboBox) and not isinstance(_m5, gui.PrefixComboBox),
+      f"{type(_b5).__name__} / {type(_m5).__name__}")
+check("★★前缀 label 挂在**编辑框内**（`parent` 就是 `lineEdit`）⇒ 鼠标落不到那段文字上，"
+      "「不可编辑」是**结构上**成立的，不靠事件过滤器去挡键盘 / 退格 / 全选 / 粘贴 / 拖选",
+      _b5._prefix_lbl is not None and _b5._prefix_lbl.parent() is _b5.lineEdit(),
+      str(type(_b5._prefix_lbl.parent()).__name__ if _b5._prefix_lbl is not None else None))
+check("★前缀内容 = 「服务商名 ·」（含那个中点），**不是**塞在编辑框文本里的",
+      _b5.prefix_text() == "DeepSeek · " and "·" not in _b5.currentText(),
+      f"{_b5.prefix_text()!r} / {_b5.currentText()!r}")
+check("★前缀**真的看得见** —— `parent` **已显示**时新建的子控件默认是**隐藏**的，不显式"
+      "`show()` 就永远看不见（不报错、只能查 `isVisible()`；★构造那条路径下 label 建得早、"
+      "父控件显出来时会把它一并带出来，所以它单独证不了 `show()` —— 真正非它不可的是下面"
+      "「运行期切 editable」那条路径）",
+      _b5._prefix_lbl.isVisible() and _b5._prefix_lbl.width() > 0,
+      f"{_b5._prefix_lbl.isVisible()} / {_b5._prefix_lbl.size()}")
+check("★★编辑框要按前缀宽度**让位**（`textMargins().left` ≥ label 宽）—— 少了它网址会压在字上",
+      _b5.lineEdit().textMargins().left() >= _b5._prefix_lbl.width() > 0,
+      f"margins={_b5.lineEdit().textMargins().left()} / lbl={_b5._prefix_lbl.width()}")
+check("★前缀 label 默认就**吃鼠标事件**（别设成穿透 —— 那样点击会落回编辑框、光标跑进前缀区）",
+      not _b5._prefix_lbl.testAttribute(gui.Qt.WA_TransparentForMouseEvents))
+_b5.resize(_b5.width() + 1, _b5.height())       # ★强制走一次 resizeEvent（当初把前缀叠三次的那条路）
+qapp.processEvents()
+check("★★前缀**只在值变时刷一次** —— resize / show 重排只能刷新几何，"
+      "若把 `prefix_text()` 的结果喂回 `_apply_prefix` 就会越叠越长（实测「DeepSeek ·  ·  · 」）",
+      _b5.prefix_text() == "DeepSeek · " and _b5.prefix_text().count("·") == 1,
+      repr(_b5.prefix_text()))
+# ★★样式表断言会**假绿**（被祖先样式压平的规则"还写着、只是不生效"）⇒ 这类改动必须抓像素。
+#   本坑（编辑框文字色）正是"QSS 写着 color、实际吃系统调色板"⇒ 深色主题下浅底白字。
+#   ★★★**必须抓「整张弹窗」`_dlg5.grab()`，不能抓编辑框自己** —— 编辑框是
+#   `background:transparent`，单独 `grab()` 时背景在 offscreen 下渲染成**深色**，底色噪声
+#   盖过文字（实测真样子 `#334155`→1856、显式白字 `#FFFFFF`→**1586**，阈值 20 ⇒ **两个都过**
+#   = 假绿）；抓弹窗才会把文字合成到真实的浅色卡片底上（实测 **270 / 0** ⇒ 分得开）。
+_le5 = _b5.lineEdit()
+_tl5 = _le5.mapTo(_dlg5, gui.QPoint(0, 0))
+_x05 = _tl5.x() + _le5.textMargins().left()
+_img = _dlg5.grab().toImage()
+_dark = sum(1 for _x in range(_x05, min(_x05 + 160, _tl5.x() + _le5.width()))
+            for _y in range(_tl5.y(), _tl5.y() + _le5.height())
+            if (_c := _img.pixelColor(_x, _y)).red() < 170
+            and _c.green() < 180 and _c.blue() < 190)
+check("★★文字**真的画出来了**（抓像素：弹窗里这段网址的深色笔画数 > 0）—— 只查 `color` 断言"
+      "挡不住「浅底白字」，这条才挡得住（2026-10-03 实测：构造期设的色会被弹窗样式表吃掉）",
+      _dark > 20, f"深色像素 = {_dark}")
+
+# ★★`lineEdit()` 是 Qt 随 editable 开关**新建 / 销毁**的 ⇒ 运行期关掉再打开时：
+#   ① 前缀 label 挂在**旧**编辑框下、会跟着消失 ⇒ 不补一次 `_apply_prefix` 前缀就一直空着；
+#   ② Qt 重建 `lineEdit()` 时会把**候选项整行**（「名 · 地址」）塞进去，而且**不发
+#      `currentTextChanged`** ⇒ 不主动剥壳，界面上就留着带前缀的脏文本（用户在地址行手改过
+#      再确认时，"名 · 地址"整行差点原样存进配置）。
+#   ★这条路径同时是 `_ensure_label()` 里那句 `show()` **非有不可**的唯一入口 —— 此刻父控件
+#     **已经显示**，新建的子控件默认隐藏，不 `show()` 就永远看不见（探针实测）。
+_b5.setEditable(False)
+_b5.setEditable(True)
+qapp.processEvents()
+check("★★运行期切一次 editable（关掉再打开）⇒ 编辑框里仍是**纯网址**、前缀当场重建且可见",
+      _b5.currentText() == cfgmod.DEFAULT_BASE_URL
+      and _dlg5.get("base_url") == cfgmod.DEFAULT_BASE_URL
+      and _b5.prefix_text() == "DeepSeek · "
+      and _b5._prefix_lbl is not None and _b5._prefix_lbl.isVisible(),
+      f"cur={_b5.currentText()!r} / {_b5.prefix_text()!r} / "
+      f"{None if _b5._prefix_lbl is None else _b5._prefix_lbl.isVisible()}")
 check("★★`get('base_url')` 必须吐**纯地址** —— 显示文本带「名 · 」前缀，"
       "存进 config 后 `ai.py` 直接拿它拼 `/chat/completions` ⇒ 请求全挂（且不报错）",
       _dlg5.get("base_url") == cfgmod.DEFAULT_BASE_URL, repr(_dlg5.get("base_url")))
@@ -955,6 +1031,25 @@ check("★★手输地址后 `get('base_url')` 必须是**手输的那串** —�
       "所以取值只能按文本反查候选项；信 `currentData()` 就会把旧地址存进去（静默）",
       _dlg5.get("base_url") == "http://10.0.0.5:8000/v1", repr(_dlg5.get("base_url")))
 check("★模型名也跟着是手输的那个", _dlg5.get("model") == "my-own-model", repr(_dlg5.get("model")))
+check("★手输一个**表外**地址 ⇒ 前缀**空**（既不显示「·」，也不退回成地址本身）",
+      _b5.prefix_text() == "" and _b5.lineEdit().textMargins().left() == 0,
+      f"{_b5.prefix_text()!r} / margins={_b5.lineEdit().textMargins().left()}")
+
+_b5.lineEdit().setText("https://dashscope.aliyuncs.com/compatible-mode/v1")   # 手输一家**表里**的
+qapp.processEvents()
+check("★★手输（或粘贴）一家表里的地址 ⇒ 前缀**自动认出来**（用户口径「要能自动识别右侧网址"
+      "对应的模型名称」⇒ 前缀与模型清单都跟着走）",
+      _b5.prefix_text() == "千问 Qwen · "
+      and _dlg5.get("base_url") == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      and _m5.currentText() == "qwen3.8-max",
+      f"{_b5.prefix_text()!r} / {_dlg5.get('base_url')!r} / {_m5.currentText()!r}")
+
+_b5.lineEdit().setText("")                                                   # 清空
+qapp.processEvents()
+check("★★网址清空 ⇒ 「·」左边那段**也自动清空**（用户口径），且不留白（textMargins 归零）",
+      _b5.prefix_text() == "" and _b5.lineEdit().textMargins().left() == 0
+      and _dlg5.get("base_url") == "",
+      f"{_b5.prefix_text()!r} / margins={_b5.lineEdit().textMargins().left()}")
 _dlg5.close()
 _dlg5.deleteLater()
 
@@ -966,10 +1061,11 @@ _dlg6 = gui.ApiFormDialog("编辑 API", [
 ])
 _dlg6.show()
 qapp.processEvents()
-check("★编辑一条方舟条目：地址回显成「豆包 Doubao · …」（纯地址能反查回显示文本）",
-      _dlg6.edits["base_url"].currentText()
-      == "豆包 Doubao · https://ark.cn-beijing.volces.com/api/v3",
-      repr(_dlg6.edits["base_url"].currentText()))
+_d6b = _dlg6.edits["base_url"]
+check("★编辑一条方舟条目：前缀回显「豆包 Doubao ·」、编辑框里是**纯地址**（不再是带前缀的整行）",
+      _d6b.prefix_text() == "豆包 Doubao · "
+      and _d6b.currentText() == "https://ark.cn-beijing.volces.com/api/v3",
+      f"{_d6b.prefix_text()!r} / {_d6b.currentText()!r}")
 check("★**自定义的接入点 ID 模型名被原样留住**（说明「不在清单里」也不许换掉它）"
       "，且 get() 两值都干净",
       _dlg6.get("model") == "ep-20261002-abcdef"
