@@ -435,6 +435,117 @@ _wn.resize(860, 640)
 _app.processEvents()
 _wn.deleteLater()
 
+# ---- ★★2026-10-07 用户报的两处 bug：悬停冒黑条 tooltip + 关掉一条后留残影 ----
+from PySide6.QtCore import QEvent, QRect, Qt  # noqa: E402
+from PySide6.QtCore import QObject  # noqa: E402
+
+
+class _PaintSpy(QObject):
+    """记下主窗口收到的**重画区域**（窗口坐标系）。
+
+    ★要守的是「关掉一条提示后，旧那条也得跟着重画」—— 只看状态（`_notice_on` / 几何）是
+      看不出来的：状态早就对了，屏幕上留的是**上一帧的像素**（真机残影就是这么来的）。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.rects = []
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Paint:
+            self.rects.append(ev.region().boundingRect())
+        return False
+
+
+def _two_row_win():
+    """造一个「两行提示都在」的主窗口（新开一个，别扰前面那些用例的状态）。"""
+    w = MainWindow(cfgmod.load_config())
+    w.set_health_facts_provider(lambda: {"tts_installed": False, "asr_ok": True})
+    w.show()
+    w.refresh_health()
+    w.show_startup_notices()
+    _app.processEvents()
+    return w
+
+
+_wc = _two_row_win()
+check("★★提示区里**一个控件都不许挂原生 tooltip**（2026-10-07 用户点一：悬停在提示上是一条"
+      "黑底提示、悬停在 ✕ 上是纯黑条，要求不再显示）—— 本机原生 tooltip 会被渲染成黑条",
+      _wc._notice_area.toolTip() == ""
+      and not [w for w in _wc._notice_area.findChildren(QWidget) if w.toolTip()],
+      str([(w.__class__.__name__, w.toolTip())
+           for w in _wc._notice_area.findChildren(QWidget) if w.toolTip()]))
+check("★省略用的**完整原文**存 label 的 `_full_text` 属性上（不再借 tooltip 存）",
+      _wc._perm_row[2]._full_text == _WL_TEXT
+      and _wc._voice_row[2]._full_text == "当前未安装音色克隆模型，默认开启静音模式",
+      "%r / %r" % (_wc._perm_row[2]._full_text, _wc._voice_row[2]._full_text))
+
+_full = _wc._perm_row[2]._full_text
+_wc.resize(320, 640)
+_app.processEvents()
+_elided = _wc._perm_row[2].text()
+_wc.resize(860, 640)
+_app.processEvents()
+check("★★窗口变窄 ⇒ 文案右侧省略（不许把 ✕ 挤出去）；变宽 ⇒ **原文一字不差地还原**"
+      "（原文现在存在属性上，不再靠 tooltip）",
+      _elided != _full and _elided.endswith("…") and _wc._perm_row[2].text() == _full,
+      "%r → %r → %r" % (_full, _elided, _wc._perm_row[2].text()))
+
+# 关掉**上面**那条：下面那条要挪到第一行，且旧那半条也得重画（用户点二）
+_spy = _PaintSpy()
+_wc.installEventFilter(_spy)
+_top = _wc._titlebar.height()
+_spy.rects.clear()
+_wc._perm_row[4].click()
+_app.processEvents()
+check("★★关掉上面那条 ⇒ 下面那条**挪到第一行**（y=0）、整块只剩 30px",
+      _wc._voice_row[0].y() == 0 and _wc._notice_area.height() == 30
+      and _wc._notice_area.y() == _top,
+      "voice_y=%d area=%s" % (_wc._voice_row[0].y(), _wc._notice_area.geometry().getRect()))
+check("★★关掉上面那条 ⇒ 重画区域**必须盖住整条旧位置**（下半条腾出来的像素也得重画 —— 少了它，"
+      "屏幕上就留着上一帧的残影，正是用户报的「该条提示所在行仍有部分没消失」）",
+      any(r.contains(QRect(0, _top + 30, _wc.width(), 30)) for r in _spy.rects),
+      str([r.getRect() for r in _spy.rects])[:240])
+_wc.deleteLater()
+_app.processEvents()
+
+# 倒计时走完那条（**不点 ✕**）走的是同一条路：残影一样不许留
+_wd = _two_row_win()
+_spy2 = _PaintSpy()
+_wd.installEventFilter(_spy2)
+_top2 = _wd._titlebar.height()
+_spy2.rects.clear()
+for _ in range(5):
+    _wd._tick_voice_notice()
+_app.processEvents()
+check("★★倒计时走完那条（不点 ✕）⇒ 同样把旧那条整条重画（用户报「倒计时结束也不关闭」）",
+      any(r.contains(QRect(0, _top2 + 30, _wd.width(), 30)) for r in _spy2.rects),
+      str([r.getRect() for r in _spy2.rects])[:240])
+check("★倒计时走完 ⇒ 只剩白名单那条、回到第一行（30px）",
+      _wd._notice_on == {"whitelist": True} and _wd._notice_area.height() == 30
+      and _wd._perm_row[0].y() == 0, str(_wd._notice_on))
+_wd.deleteLater()
+_app.processEvents()
+
+# ---- ★★2026-10-07 追加：主窗口**不许是分层窗口**（ULW 越界 ⇒ 整帧不重画）----
+_wl = _two_row_win()
+check("★★主窗口**不许**是分层窗口（`WA_TranslucentBackground`）—— 设了它 Windows 给这个窗口"
+      "`WS_EX_LAYERED`，Qt 每帧走 `UpdateLayeredWindowIndirect`；而提示区是**整窗宽**浮层 + 阴影"
+      "（画在几何之外、左右各外扩 16 逻辑 px）⇒ 脏区域伸出窗口 ⇒ `prcDirty` 越界 ⇒ ULW 报"
+      "「参数错误」⇒ **整帧一个像素都不重画**（用户 2026-10-07 报的残影 + 终端那句报错）",
+      not _wl.testAttribute(Qt.WA_TranslucentBackground))
+check("★去掉透明底不许把圆角变方：四角仍由 `setMask()`（`SetWindowRgn`）裁着 —— 窗口内容本来就"
+      "不透明，所以这一改**外观零变化**",
+      not _wl.mask().isEmpty() and _wl.mask().boundingRect() == _wl.rect(),
+      "mask=%s win=%s" % (_wl.mask().boundingRect().getRect(), _wl.rect().getRect()))
+check("★把「为什么会越界」钉死：提示区阴影的 `boundingRectFor()` 往左右各外扩 `NOTICE_SHADOW_BLUR`，"
+      "而提示区是**整窗宽** ⇒ 左边界必然是负数（= 真机那条越界的 dirty 矩形）",
+      _wl.NOTICE_SHADOW_BLUR > 0
+      and _wl._notice_area.graphicsEffect().boundingRectFor(_wl._notice_area.rect()).left() < 0,
+      "left=%s" % _wl._notice_area.graphicsEffect().boundingRectFor(_wl._notice_area.rect()).left())
+_wl.deleteLater()
+_app.processEvents()
+
 # ---- 权限被拒的「出路」（用户点三）----
 win.open_nav_page(0)                      # 先回聊天页
 _app.processEvents()
@@ -1122,6 +1233,35 @@ _re_ev = _class_func(_gui_tree, "MainWindow", "resizeEvent")
 check("★★`resizeEvent` 里重摆浮层（不调 ⇒ 改窗口大小后提示区停在旧宽度上）",
       _re_ev is not None and "_position_notice_area" in _called(_re_ev),
       str(sorted(_called(_re_ev))) if _re_ev is not None else "None")
+
+_mnr = _class_func(_gui_tree, "MainWindow", "_make_notice_row")
+_setn = _class_func(_gui_tree, "MainWindow", "_set_notice")
+check("★★提示区两行**一句 `setToolTip` 都不许有**（2026-10-07 用户点一：悬停在提示上冒出一条"
+      "黑底提示、悬停在 ✕ 上一条纯黑条，要求不再显示）",
+      _mnr is not None and _setn is not None
+      and "setToolTip" not in _called(_mnr) and "setToolTip" not in _called(_setn),
+      "make=%r set=%r" % (sorted(_called(_mnr)) if _mnr is not None else None,
+                          sorted(_called(_setn)) if _setn is not None else None))
+_el = _class_func(_gui_tree, "MainWindow", "_apply_notice_elide")
+check("★提示区省略读的是 `_full_text` 属性（不再借 tooltip 存原文）",
+      _el is not None and "_full_text" in ast.dump(_el))
+check("★★`_position_notice_area` 里对「旧 ∪ 新」那条标脏（`_mark_notice_band_dirty`）—— 少了它，"
+      "关掉一条提示后那块腾出来的像素没人重画，屏幕上就留残影（2026-10-07 用户点二）",
+      "_mark_notice_band_dirty"
+      in _called(_class_func(_gui_tree, "MainWindow", "_position_notice_area")))
+
+_mw_init = _class_func(_gui_tree, "MainWindow", "__init__")
+_tl_calls = [] if _mw_init is None else [
+    n for n in ast.walk(_mw_init)
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    and n.func.attr == "setAttribute"
+    and any(isinstance(a, ast.Attribute) and a.attr == "WA_TranslucentBackground" for a in n.args)]
+check("★★源码级守卫：`MainWindow.__init__` 里那句 `setAttribute(WA_TranslucentBackground, False)`"
+      "必须**留着、且不是 True** —— 写成 True（或哪天「顺手加回透明底」）主窗口就变回**分层窗口**，"
+      "提示区一动就整帧不重画（why 见 `design.md §4.20`）",
+      len(_tl_calls) == 1
+      and any(isinstance(a, ast.Constant) and a.value is False for a in _tl_calls[0].args),
+      "calls=%d" % len(_tl_calls))
 
 _rh = _class_func(_gui_tree, "MainWindow", "refresh_health")
 _rh_args = {a.arg for a in (_rh.args.args + _rh.args.kwonlyargs)} if _rh is not None else set()
