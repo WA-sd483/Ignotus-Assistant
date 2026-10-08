@@ -882,6 +882,35 @@ check("停留时长与 pipeline.silent_hold_seconds 同源（0.22 s/字、下限
       "_SILENT_PER_CHAR = 0.22" in _src_pipeline and "_SILENT_MIN = 1.2" in _src_pipeline
       and petmod.BUBBLE_PAGE_PER_CHAR_MS == 220 and petmod.BUBBLE_PAGE_MIN_MS == 1200)
 
+# ---- 分次输出（2026-10-08 第十七批 `rev61`）：气泡**不分次**，但按 `segments` 分页 ----
+# 方案 §10.2 #11：口癖那一段要**单独占一页** —— 桌宠气泡里也看得到「单独显示」。
+_BANG_PG = "邦邦卡邦——！"
+_REST_PG = "已获取新任务：拿水！"
+pet9 = new_pet(ALICE, at=(620, 320))
+b9 = pet9._bubble
+check("★正对照：**不传** `segments` 时按整段量高分页（这句很短 ⇒ 1 页，与改动前一致）",
+      pet9.show_bubble(_BANG_PG + _REST_PG) is True and b9.page_count == 1,
+      str(b9.page_count))
+check("★传 `segments` ⇒ 分页边界**先由它定**：口癖单独占一页",
+      pet9.show_bubble(_BANG_PG + _REST_PG, segments=[_BANG_PG, _REST_PG]) is True
+      and b9.page_count == 2 and b9.page_text == _BANG_PG,
+      f"{b9.page_count} 页 / {b9.page_text!r}")
+check("★拼起来 = 原文（`segments` 只换分页边界，一个字都不吞）",
+      "".join(b9._pages) == _BANG_PG + _REST_PG, str(b9._pages))
+b9._on_text_out_done()
+check("★翻到第二页 ⇒ 正文换成内容那一句（口癖页在前，且全书仍是原文）",
+      b9.page_index == 1 and b9.page_text == _REST_PG
+      and b9.text == _BANG_PG + _REST_PG,
+      f"{b9.page_index} / {b9.page_text!r}")
+check("★`segments` 不推翻 96px 上限：段本身过高的仍按高度再切",
+      pet9.show_bubble(CN_LONG, segments=[CN_LONG]) is True
+      and b9.page_count == len(petmod.bubble_pages(CN_LONG)) > 1,
+      str(b9.page_count))
+check("空 `segments`（`[]` / 全空白）⇒ 退回按高度分页（与不传等价）",
+      pet9.show_bubble(CN_LONG, segments=[]) is True
+      and b9.page_count == len(petmod.bubble_pages(CN_LONG)),
+      str(b9.page_count))
+
 _src_main8 = (BASE / "app" / "main.py").read_text(encoding="utf-8")
 _ast_main = ast.parse(_src_main8)
 _prev = [n for n in _ast_main.body if isinstance(n, ast.Assign)
@@ -4791,7 +4820,7 @@ check("★★内容池：第一类是**拆成 2 句**的（余额 / 峰谷各 1 
       str([p[0] for p in _pool_ds]))
 check("★★内容池：**标签集合里没有「今日 Token 用量」**，且其余三项**一个都不能少**"
       "（★用集合相等，不是「不含」—— 防止哪天把余额或峰谷连带删了还判绿）",
-      {p[1] for p in _pool_ds} == {"剩余余额", "当前为高峰时段", "光啊——！！", "邦邦卡邦"},
+      {p[1] for p in _pool_ds} == {"剩余余额", "当前为高峰时段", "光啊——！！", "邦邦卡邦——！"},
       str(sorted({p[1] for p in _pool_ds})))
 check("★★内容池：**整项删除契约** —— `thinking_pool()` 签名里没有 `tokens`，且 "
       "`token_line` / `THINKING_KIND_TOKENS` / `_fmt_tokens` **都不存在**"
@@ -4820,7 +4849,7 @@ check("★★内容池：取不到数时**占位但仍进池子** —— 池子�
       str(thinkmod.balance_line(None)))
 check("★内容池：爱丽丝台词 == 用户给的两句；**艾莲留空**（用户拍板「暂不显示，之后再做补充」）"
       "⇒ 池子只有第一类 2 句",
-      thinkmod.thinking_role_lines("alice") == ("光啊——！！", "邦邦卡邦")
+      thinkmod.thinking_role_lines("alice") == ("光啊——！！", "邦邦卡邦——！")
       and thinkmod.thinking_role_lines("ellen") == ()
       and len(thinkmod.thinking_pool(deepseek=True, role_key="ellen")) == 2,
       str(thinkmod.thinking_role_lines("alice")))
@@ -4942,16 +4971,17 @@ check("★文字：文字块落在气泡大椭圆内部（不会画到椭圆外�
       and thinkmod.THINKING_TEXT_RECT[1] + thinkmod.THINKING_TEXT_RECT[3] <= 158 + 8,
       str(thinkmod.THINKING_TEXT_RECT))
 # ★★这条是**补**的（原缺 ⇒ 反向验证 R3 例成为「不可观测的等价变异体」）：
-#   文字是 `AlignHCenter|AlignVCenter` 画在 box 里的 ⇒ 把矩形从 164×92@(42,37) 放大到
-#   192×104@(28,30)，**块心只从 (124,83) 挪到 (124,82)**、墨迹落点与换行位置全不变，
-#   于是「最宽一行 ≤ 块宽」更宽松、「真机字形出界 0 px」照旧 ⇒ 行为层**一条都红不了**。
-#   ⇒ 「量出来的紧致矩形」只能在这一层钉死（与字号 `(20, 26)` 同款钉法）：
-#   宽 164 = 最宽一行 161 + 3px 余量；高 92 = 单行块 59 + 一行余量（留给台词换行）。
-#   改这两个数就应当红 —— 不许「反正居中、看不出来」地随手放大。
-check("★文字（二轮）：文字块就是**量出来的紧致矩形** `(42, 37, 164, 92)`（宽 164 = 最宽一行 161 + 3px、"
+#   文字是 `AlignHCenter|AlignVCenter` 画在 box 里的 ⇒ 只把矩形往外放（块心不动）时，
+#   **墨迹落点与换行位置全不变** ⇒「最宽一行 ≤ 块宽」更宽松、「真机字形出界 0 px」照旧
+#   ⇒ 行为层**一条都红不了**。⇒「量出来的紧致矩形」只能在这一层钉死（与字号 `(20, 26)` 同款钉法）：
+#   宽 192 = 最宽一行 186 + 6px 余量；高 92 = 单行块 59 + 一行余量（留给台词换行）。
+#   改这几个数就应当红 —— 不许「反正居中、看不出来」地随手放大。
+# ★2026-10-08（第十七批 `rev61`）：口癖台词「邦邦卡邦」→「邦邦卡邦——！」⇒ 最宽一行
+#   160 → 186（旧宽 164 会让它出界）⇒ 矩形 164×92@(42,37) → **192×92@(28,37)**，块心仍是 (124,83)。
+check("★文字（二轮）：文字块就是**量出来的紧致矩形** `(28, 37, 192, 92)`（宽 192 = 最宽一行 186 + 6px、"
       "高 92 = 单行块 59 + 一行余量）—— 与字号 `(20, 26)` 同款钉法：这些数字都是量出来的，"
-      "不许随手放大缩小（★放大到 192×104 时文字居中、墨迹几乎不动，行为层抓不到，只能在这一层钉）",
-      thinkmod.THINKING_TEXT_RECT == (42, 37, 164, 92),
+      "不许随手放大缩小（★只往外放、块心不动时文字居中、墨迹几乎不动，行为层抓不到，只能在这一层钉）",
+      thinkmod.THINKING_TEXT_RECT == (28, 37, 192, 92),
       str(thinkmod.THINKING_TEXT_RECT))
 
 

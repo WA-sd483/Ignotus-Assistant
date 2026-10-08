@@ -45,6 +45,8 @@ check("默认 mute_mode is False（静音模式默认关）", cfg["general"]["mu
       str(cfg.get("general")))
 check("默认 patpat_mode is False（patpat 模式默认关）", cfg["general"]["patpat_mode"] is False,
       str(cfg.get("general")))
+check("★默认 split_reply is False（分段回复默认关 —— 默认行为必须与改动前逐位一致）",
+      cfg["general"]["split_reply"] is False, str(cfg.get("general")))
 
 tmp_cfg.write_text(json.dumps({"general": {"close_action": "  QUIT  "}}), encoding="utf-8")
 cfg = cfgmod.load_config()
@@ -121,6 +123,27 @@ check("★闭环：写盘后再 load_config，仍是 True（= 真机「关掉软
       cfgmod.load_config()["general"]["mute_mode"] is True)
 check("save_config 不改动传进来的 cfg（调用方还要继续用它）",
       _mute_cfg["general"]["mute_mode"] is True, str(_mute_cfg["general"]))
+
+# 分段回复（2026-10-08 第十七批 `rev61`）：与静音**同一条记忆口径**（落盘；脏值一律当「关」）
+for _dirty in ("", "yes", 1, [], None):
+    tmp_cfg.write_text(json.dumps({"general": {"split_reply": _dirty}}), encoding="utf-8")
+    _got_sp = cfgmod.load_config()["general"]["split_reply"]
+    check("split_reply 脏值 %r ⇒ False（绝不因磁盘上脏值把输出节奏改掉）" % (_dirty,),
+          _got_sp is False, repr(_got_sp))
+tmp_cfg.write_text(json.dumps({"general": {"split_reply": True}}), encoding="utf-8")
+check("★★磁盘上的 split_reply=True **被读回 True**（= 真机「关掉软件再打开」的等价路径）",
+      cfgmod.load_config()["general"]["split_reply"] is True)
+check("★反向对照：同一份磁盘数据下 mute_mode 仍是默认 False（两个字段各记各的）",
+      cfgmod.load_config()["general"]["mute_mode"] is False)
+_split_cfg = {"general": {"close_action": "tray", "split_reply": True}, "volume": 0.5}
+cfgmod.save_config(_split_cfg)
+_written_sp = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+check("★★save_config 把 split_reply 写进 config.json（它**不在** `_RUNTIME_ONLY_GENERAL` 里）",
+      _written_sp["general"].get("split_reply") is True, str(_written_sp.get("general")))
+check("★闭环：写盘后再 load_config，仍是 True（重开保持）",
+      cfgmod.load_config()["general"]["split_reply"] is True)
+check("save_config 不改动传进来的 cfg（split_reply 仍是 True）",
+      _split_cfg["general"]["split_reply"] is True, str(_split_cfg["general"]))
 
 # patpat 模式：★**仍然**是纯运行时（用户口径「与其它模式一样」；重启即关）
 # —— 别照着上面静音那条抄「落盘」：2026-09-29 只有静音改了。
@@ -2662,6 +2685,73 @@ check("收尾：拨回「关」，后面的用例接着用", cfg["general"]["mut
 _vm5.is_installed = _orig_installed_s5
 gen._apply_model_state()
 
+# ---- 分段回复行（2026-10-08 第十七批 `rev61`）：同款圆形滑块 + 落盘 + **不发通知** ----
+def _attrs_called5(fn):
+    """AST：函数体里**真实发生**的调用 → 名字集合（`x.attr(...)` 取 attr、`f(...)` 取 f）。
+
+    ★注释 / 字符串骗不到绿（与 §4 防假绿清单同款）；`save_config` 是模块级函数，
+    所以要连**裸名字调用**一起收，只收 `.attr` 会漏掉它。
+    """
+    import inspect as _ins5
+    import textwrap as _tw5
+    tree = _ast.parse(_tw5.dedent(_ins5.getsource(fn)))
+    out = set()
+    for n in _ast.walk(tree):
+        if not isinstance(n, _ast.Call):
+            continue
+        if isinstance(n.func, _ast.Attribute):
+            out.add(n.func.attr)
+        elif isinstance(n.func, _ast.Name):
+            out.add(n.func.id)
+    return out
+
+
+row_split = getattr(gen, "_split_row", None)
+check("通用设置含「分段回复」开关行（同款 `_SettingToggleRow`）",
+      isinstance(row_split, gui._SettingToggleRow))
+check("分段回复行右侧是圆形滑块 `_ToggleSwitch`（不是 QPushButton）",
+      isinstance(row_split._switch, gui._ToggleSwitch)
+      and row_split.findChildren(QPushButton) == [],
+      type(row_split._switch).__name__ if row_split is not None else "None")
+check("分段回复滑块尺寸 = 44x24（静音 / 开机自启 / 桌宠固定同款）",
+      (row_split._switch.width(), row_split._switch.height()) == (44, 24),
+      f"{row_split._switch.width()}x{row_split._switch.height()}")
+check("★分段回复滑块初始状态 == 配置值（默认关）",
+      row_split.is_enabled() is False and cfg["general"]["split_reply"] is False,
+      f"{row_split.is_enabled()}/{cfg['general']['split_reply']}")
+row_patpat = getattr(gen, "_patpat_row", None)
+check("★位置：与静音 / patpat **同一张分组卡**里（即「模式切换」分组）",
+      row_split.parentWidget() is row_mute.parentWidget()
+      and row_split.parentWidget() is row_patpat.parentWidget())
+_src_gui5 = Path(gui.__file__).read_text(encoding="utf-8")
+check("★顺序（源码级）：静音 → 分段 → patpat（用户点名的「模式切换第 2 条」）",
+      _src_gui5.index("self._mute_row = card.add_row(")
+      < _src_gui5.index("self._split_row = card.add_row(")
+      < _src_gui5.index("self._patpat_row = card.add_row("))
+sw_split = row_split._switch
+QTest.mouseClick(sw_split, Qt.LeftButton)
+check("点击后开启：内存 cfg 立刻是 True", cfg["general"]["split_reply"] is True,
+      str(cfg["general"]))
+check("★★开启后**写盘**了（config.json 里出现 split_reply=True）",
+      json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("split_reply") is True,
+      str(json.loads(tmp_cfg.read_text(encoding="utf-8")).get("general")))
+check("开启后滑块停在「开」", row_split.is_enabled() is True and sw_split.isChecked() is True)
+_split_calls5 = _attrs_called5(gui.GeneralPanel._toggle_split_reply)
+check("★切换**不发通知**：`_toggle_split_reply` 里没有 `notify_*` / `add_system_message`"
+      "（用户口径：这个开关只落配置 + 本页提示）",
+      not {a for a in _split_calls5 if a.startswith("notify") or a == "add_system_message"},
+      str(sorted(_split_calls5)))
+check("★正对照：它**真的**落盘（有 `save_config` 调用；否则上面那条「只落配置」是空话）",
+      "save_config" in _split_calls5, str(sorted(_split_calls5)))
+check("★正对照：静音的 `_toggle_mute_mode` **确实**会 notify（说明上面那条判据抓得到东西）",
+      any(a.startswith("notify") for a in _attrs_called5(gui.GeneralPanel._toggle_mute_mode)),
+      str(sorted(_attrs_called5(gui.GeneralPanel._toggle_mute_mode))))
+QTest.mouseClick(sw_split, Qt.LeftButton)
+check("★再点一次关闭（内存回 False 且磁盘同步写成 False —— 每次切换都落一次盘）",
+      row_split.is_enabled() is False and cfg["general"]["split_reply"] is False
+      and json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("split_reply") is False,
+      str(cfg["general"]))
+
 # ---- 静音模式的**语音**开关：词表互斥 + 必须早于 detect_action ----
 import app.main as _main  # noqa: E402
 
@@ -4550,12 +4640,34 @@ check("判定收敛成 is_chat_visible() 的反面（关着 / 停在管理·设�
 check("条件不满足时是**主动收起**（else 分支调 hide_bubble），不是只「不弹」",
       "pet.hide_bubble()" in _seg, _seg[:160])
 check("气泡内容 = 这一轮的中文全文（show_bubble 收到的是 zh）",
-      "pet.show_bubble(zh)" in _seg, _seg[:160])
+      "pet.show_bubble(zh" in _seg, _seg[:160])
 check("气泡挂在「说话态」这个唯一入口上（_enter_speaking_ui 里叫出来）",
-      "show_pet_bubble(zh)" in _src_b, "没接到 _enter_speaking_ui")
-check("两个开场路径（正常 / 兜底出字）都带中文调 _enter_speaking_ui",
-      "_enter_speaking_ui(zh)" in _src_b and '_enter_speaking_ui(stream_ui["zh"])' in _src_b,
-      "有开场路径漏了中文参数")
+      "show_pet_bubble(zh" in _src_b, "没接到 _enter_speaking_ui")
+# ★2026-10-08（第十七批 `rev61`）起，「把文字冒出来」这件事收敛成**一个**入口
+#   `_start_reply_display(key, zh)`：正常开场（`on_speak_started`）与兜底先出字
+#   （`_reply_text_fallback`）、非流式回退（`on_tts_ready`）三条路都走它
+#   —— 分次后「建气泡 / 落历史 / 排后续段」三件事必须一起做，多一个入口就会漏一处。
+check("开场统一走 `_start_reply_display`（正常 / 兜底 / 非流式三条路都在）",
+      "_start_reply_display(key, zh)" in _src_b
+      and '_start_reply_display(key, stream_ui["zh"]' in _src_b
+      and "_start_reply_display(key, zh, timed=True)" in _src_b,
+      "有开场路径漏了统一入口")
+check("★「带中文调 _enter_speaking_ui」只许有**一处调用点**（= 上面那个统一入口里）",
+      _src_b.count("_enter_speaking_ui(") == 2,      # 1 处定义 + 1 处调用
+      str(_src_b.count("_enter_speaking_ui(")))
+# ★★2026-10-08（第十九批 `rev63`，真机 bug「先出字、后出声」）：非流式回退那条路**不再先
+#   出字**——文字改挂在 `play_wav` 的**开场回调**上（打开设备 / 读文件都在那之后，真机差
+#   0.4s 上下）。它有自己的回传（`_TtsRevealBridge` → `on_tts_reveal`），因为本路径**没有
+#   音频段边界回调**，第 2 段起要走计时器链（`timed=True`）—— 这一点与流水线路径不同。
+check("★非流式回退：文字挂在「声音真正开始」那一刻（`play_wav(tmp, on_started=reveal)`）",
+      "play_wav(tmp, on_started=reveal)" in _src_b, "非流式那条路又在 play 之前出字了")
+check("★非流式回退：开场回传是 `_TtsRevealBridge` → `on_tts_reveal`（与流水线那条分开）",
+      "class _TtsRevealBridge" in _src_b
+      and "tts_reveal_bridge.reveal.connect(on_tts_reveal)" in _src_b, "")
+_rev = _src_b[_src_b.index("def on_tts_reveal"):_src_b.index("def _start_reply_display")]
+check("★非流式回退的 on_tts_reveal：走统一入口 + `timed=True` + sleeping 守卫 + 执行动作",
+      "_start_reply_display(key, zh, timed=True)" in _rev
+      and "_run_pending_action()" in _rev and "asleep" in _rev, _rev[:200])
 _bl = _src_b[_src_b.index("def back_to_listening"):_src_b.index("# ---- AI 对话")]
 check("这一轮结束（back_to_listening）收气泡", "pet.hide_bubble()" in _bl, _bl[:120])
 _gi = _src_b[_src_b.index("def go_idle"):_src_b.index("wake_timer.timeout.connect")]

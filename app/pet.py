@@ -966,17 +966,27 @@ class _PetBubble(QWidget):
         return cursor.charFormat().foreground().color().name().upper()
 
     # ---- 对外：显示 / 淡出 / 跟随 ----
-    def show_text(self, text, sprite, avail=None):
+    def show_text(self, text, sprite, avail=None, segments=None):
         """把气泡叫出来（文字变了就重算高度与朝向），并**重放**弹出动画。
 
         已经在显示时再叫一次 = 用新文字重放（同一轮里用户抢话 -> 新一轮），不叠加两个气泡。
         **四改**：超长回复先切段（`bubble_pages`），这里只摆出**第一段**；段与段之间的切换由
         `_schedule_page()` / `_next_page()` 接手。**只有一段时全程没有定时器、不淡字** ——
         短回复的行为与四改前逐位一致。
+
+        `segments`（2026-10-08，第十七批 `rev61`）：「分次输出」这一轮要显示的**若干段**
+        （`app/split_reply.py` 的产物）。给了它就按**它**分页（每段自己再按高度切），
+        于是口癖「邦邦卡邦——！」会**单独成一页**（方案 §10.2 #11：桌宠气泡不分次，
+        但口癖的单独显示在气泡里也要生效）；不给则与改动前逐位一致（按高度整条分页）。
         """
         self._stop_anims()                 # 上一轮的段定时器 / 淡字动画一律作废，必须**先**停
         self._full_text = str(text or "")
-        self._pages = bubble_pages(self._full_text)
+        segs = [str(s) for s in (segments or []) if str(s or "").strip()]
+        if segs:
+            # 每段仍各自过一遍 `bubble_pages`：段本身也可能比气泡高（长段照样要翻页）
+            self._pages = [p for s in segs for p in bubble_pages(s)]
+        else:
+            self._pages = bubble_pages(self._full_text)
         self._page_i = 0
         self._set_page_text(self._pages[0] if self._pages else self._full_text)
         self._sprite = sprite
@@ -4011,12 +4021,17 @@ class PetWindow(QWidget):
 
     # ---- 聊天气泡（出现条件由 main.show_pet_bubble 判定，这里只管画）----
 
-    def show_bubble(self, text) -> bool:
-        """在这一轮回复开始时把气泡叫出来，内容是这句中文全文。空文本不显示。"""
+    def show_bubble(self, text, segments=None) -> bool:
+        """在这一轮回复开始时把气泡叫出来，内容是这句中文全文。空文本不显示。
+
+        `segments`：可选的「分次输出」分段（见 `_Bubble.show_text`）——
+        给了它，气泡就按这些段分页（口癖会单独占一页）。
+        """
         text = str(text or "").strip()
         if not text:
             return False
-        self._bubble.show_text(text, self._sprite_rect(), self._avail_rect())
+        self._bubble.show_text(text, self._sprite_rect(), self._avail_rect(),
+                               segments=segments)
         return True
 
     def hide_bubble(self):

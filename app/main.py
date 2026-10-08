@@ -22,6 +22,15 @@ from . import health          # ★P2（2026-10-02）：诊断内核（提示区
 from . import logging_setup
 from . import winapp          # ★进程身份（AppUserModelID / 应用名）：系统 / 管家类软件认应用的前提
 from .logging_setup import get_logger
+# 「分次输出」的纯函数（触发判据 / 拆显示 / 间隔；2026-10-08 第十七批 `rev61`）。
+# ★本模块只 import 纯函数（不碰 Qt / tts / 文件），所以放模块级是安全的 ——
+#   而**主线程与 `_ask_ai` 的工作线程都要用它**，必须两边算出**同一份**分段
+#   （否则音频切点与界面气泡就对不上）。
+from .split_reply import (display_segments as split_display_segments,
+                          enabled as split_reply_enabled,
+                          segment_ratios as split_segment_ratios,
+                          split_schedule as split_pause_schedule,
+                          strip_end_period as split_strip_end_period)
 # ai（openai）与 asr（sherpa_onnx）加载较慢，均改为延迟导入：
 # ai 在 _ask_ai 内导入，asr 在后台线程 init_asr 内导入。
 
@@ -212,12 +221,34 @@ class _SpeakStartBridge(QObject):
     started = Signal(str, str)  # (role_key, 完整中文)
 
 
+class _TtsRevealBridge(QObject):
+    """**非流式回退**路径的「文字与声音同刻」回传（线程安全）：来自 `play_wav` 的开场回调。
+
+    ★为什么不复用 `_SpeakStartBridge`：两条开场路径的**后续推进方式不一样** ——
+    流水线路径有音频段边界回调（`_SplitSegBridge`，`timed=False`），这条路径**没有**
+    （`play_wav(tmp)` 整段播）⇒ 第 2 段起必须交给计时器链（`timed=True`，方案 §13.1 #3）。
+    这个区别要在**开场那一刻**由「哪条路径」决定，所以路径本身必须带得过来。
+    ★`seq` 由**主线程按值**传入（跨线程绝不读共享状态，同 `_SplitSegBridge` 的口径）。
+    """
+    reveal = Signal(int, str, str)  # (请求序号, role_key, 完整中文)
+
+
 class _ReplyDoneBridge(QObject):
     """整段回复已完整（线程安全）：写聊天记录，并放行播放（中文吐完是开场的条件之一）。
 
     ⚠️ 参数个数必须与 `emit(...)` 一致，理由同 `_ReplyBridge`。
     """
     done = Signal(str, str, str, str)  # (role_key, 中文, 日语, API 名称)
+
+
+class _SplitSegBridge(QObject):
+    """分次输出：音频播到「第 i 段」的边界时，从**流水线工作线程**回主线程报一次。
+
+    `(请求序号, 段下标)` —— **两个都必须是 int**（跨线程只许传基本类型）。
+    主线程拿「请求序号」比对当前 `stream_ui["seq"]`：过期的（上一轮 / 已作废）一律丢弃，
+    这就是方案 §9.3 那条「**持续否决**」的判据 —— 光靠一个瞬时布尔会被迟到回调改回来。
+    """
+    seg = Signal(int, int)  # (请求序号, 段下标；段 0 由 on_started 报，这里从 1 起)
 
 
 # 语音迟迟就绪不了（合成服务异常 / 卡住）时的**最后兜底**：中文吐完后超过这个时间还没开场，
@@ -640,6 +671,9 @@ def main() -> int:
         awake["v"] = False
         # 顺手让上一轮挂下的「文字兜底」定时器作废（seq 一变，`_reply_text_fallback` 就丢弃）
         stream_ui["seq"] += 1
+        # ★同时清掉「分次进行中」：只增 seq 不清它 ⇒ `rearm_listening` 被**持续否决**，
+        #   睡醒之后她永远不接指令（方案 §9.3 那个坑的另一种表现）。
+        _reset_split()
         # 用户已经点名的「打开类」动作**不该因为一句「休息吧」被悄悄吞掉**：它已经过了
         # 权限校验，只是原计划等语音开场时才执行（`_run_pending_action`）。这里先把它落掉，
         # 免得「掐掉在途回复」顺带变成一个『说了打开却没打开』的回归。
@@ -673,8 +707,15 @@ def main() -> int:
 
         ★ 但她**已经睡下**时一律不许接回来：这是「休息吧」之后还答话的根因所在
         （迟到的回复收尾会走到这里）。睡下的唯一解除方式是唤醒词，见 `on_text`。
+
+        ★★2026-10-08（第十七批 `rev61`）新增**分次期间的持续否决**：分次还没走完时不接回来
+        （方案 §9「完全禁死」——那 1~2 秒里说的话一律丢弃，含唤醒词）。判据是
+        `split_ui["split"]` 这个**状态**而不是一次性的布尔，且各处自增 `seq`，
+        所以迟到的收尾回调改不回来（本项目登记过的坑：见方案 §9.3）。
         """
         if asleep["v"]:
+            return
+        if _split_speaking():
             return
         listening["active"] = True
         wake_timer.start(WAKE_TIMEOUT_MS)
@@ -683,6 +724,15 @@ def main() -> int:
         """收到指令并处理完后，回到聆听状态，继续等待下一条指令。"""
         if asleep["v"]:
             return      # 睡下之后不许被「迟到的回复收尾」叫醒（连桌宠姿态一起挡住）
+        # ★分次输出还没走完时**不能**在这里收尾（方案 §9）：
+        #   · 没有音频（静音 / 静音模式 / 合成失败）：分次是纯计时驱动的，慢一点很正常
+        #     ⇒ 等她显示完，`_finish_split` 会再来一次；
+        #   · 有音频：`tts_done` 就代表声音已经放完了 ⇒ 剩下的段**立刻补齐**，
+        #     绝不能因为「音频回退路径没报段边界」而永远卡在「分次中」（那就是永久禁听）。
+        if _split_speaking():
+            if reply_silent["v"]:
+                return
+            _flush_split()
         rearm_listening()
         pet.hide_bubble()          # 这一轮说完了 -> 气泡淡出（就是「对话结束」那个点）
         # 又能等指令了：常驻提示挂回「待机中」，点动画（1s 一个点）自己走。
@@ -729,15 +779,92 @@ def main() -> int:
     # 回复的界面状态（**只在主线程读写**）：
     #   bubble 气泡是否已建；saved 聊天记录是否已落；zh 已到的完整中文；key 角色；
     #   seq 请求序号（过期的兜底定时器靠它丢弃）
-    stream_ui = {"bubble": False, "saved": False, "zh": "", "key": "", "seq": 0}
+    #   allow_split = 本轮**是否参与**分次（开关关着 / 危险固定回复 ⇒ False；★唤醒招呼也参与）
+    stream_ui = {"bubble": False, "saved": False, "zh": "", "key": "", "seq": 0,
+                 "allow_split": False}
     # 这一轮是不是「没有音频」（静音 / 静音模式 / 合成失败）：文字显示后要立刻恢复聆听 ——
     # 因为此时并没有声音在播，把「继续聆听」一起拖住是凭空降低响应性。
     reply_silent = {"v": False}
+    # ---- 分次输出（2026-10-08 第十七批 `rev61`；方案见仓库外 `new-proj/角色分次输出方案.md`）----
+    # 「一条回复分几次吐」的界面状态（**只在主线程读写**；工作线程只通过 `_SplitSegBridge`
+    # 发信号回来）：
+    #   segs  = 本轮要显示的若干段（`split_reply.display_segments` 的产物，唯一真值）
+    #   shown = 已显示的段数（0 = 还没开场 ⇒ 还没建气泡）
+    #   split = 分次是否**仍在进行**：这是禁听「持续否决」的判据（方案 §9.3）——
+    #           不能用瞬时布尔，否则迟到的收尾回调会把聆听状态改回来。
+    split_ui = {"segs": [], "shown": 0, "split": False, "timed": False}
+
+    def _reset_split():
+        """给新一轮（或掐掉在途回复）腾位：分段与「分次进行中」一起清掉。
+
+        ★必须与 `stream_ui["seq"] += 1` **成对出现** —— 只增 seq 不清 split，界面就永远
+        停在「分次进行中」⇒ `rearm_listening` 被持续否决，她从此不接指令。
+        """
+        split_ui["segs"] = []
+        split_ui["shown"] = 0
+        split_ui["split"] = False
+        split_ui["timed"] = False
+
+    def _split_speaking() -> bool:
+        """本轮分次输出是否还在进行（禁听的**唯一**判据，方案 §9.3）。"""
+        return bool(split_ui["split"])
+
+    def _split_segments(zh: str):
+        """这条中文回复在界面上要显示成几条（**唯一入口**：主线程显示与工作线程的音频切点
+        都从它取值 —— 工作线程那边走的是同一个纯函数 `split_display_segments`）。
+
+        ★「这一轮参不参与分次」**在这里统一判**：开关关着 / 危险固定回复
+        ⇒ 整条一段（只去段末句号）。★别只拦一边 —— 显示拆成 N 条、音频却没切（或反过来），
+        文字就会去等一个**永远不会来**的段边界，表现是「卡住 + 永久禁听」。
+        """
+        if not stream_ui.get("allow_split"):
+            one = split_strip_end_period(zh)
+            return [one] if one else []
+        segs = win.display_segments(zh)
+        return [s for s in segs if str(s or "").strip()]
 
     def _show_thinking_delayed(name: str):
         """延迟回调：若思考提示仍待显示（AI 尚未回复），则显示。"""
         if thinking_ui["pending"]:
             win.show_thinking(name)
+
+    def _ja_usable(text: str) -> bool:
+        """这一份文本能不能当日语送去合成（★唯一判据在 `app/ai.py::ja_usable`）。
+
+        ★这里**不做第二份判据**，只做三件事：
+          ① 空串直接 False；
+          ② 延迟导入（顶层 import `openai` 没必要，本模块其余地方同款）；
+          ③ 替身模块（探针把 `app.ai` 整个换掉时）没有这个函数 ⇒ **保守放行** ——
+             一道守卫绝不能把「本来能出声」变成「一声不吭」。
+        """
+        if not (text or "").strip():
+            return False
+        try:
+            from .ai import ja_usable
+        except Exception:  # noqa: BLE001
+            return True
+        return ja_usable(text)
+
+    def _notice_no_voice(key: str, zh: str, ja: str) -> None:
+        """★`rev65`：本轮**本该出声**却拿不到合规日语 ⇒ 明确告诉用户「这一句不出声」。
+
+        为什么要有：按新口径，日语三次都不合规时**不再**中文兜底合成（以前会「用中文说话」），
+        用户能看到的只有中文文字 —— 不提示的话，现象看起来就是「莫名没声音」。
+
+        ★只在「本来该有声」时提示：静音模式 / 点了喇叭静音 / 音量 0 本来就该安静，
+          那几种情况下没声音是**预期**，再弹一行提示只会是噪音。
+        ★**只提示、不动任何状态**（水印类注释里那条「不许骗用户」的反面：这里是在
+          「不出声」这件事上**如实告知**）。
+        """
+        if ja or not zh or asleep["v"]:
+            return
+        try:
+            from .tts import is_muted
+            if mute_mode_on() or is_muted() or float(cfg.get("volume", 0.5)) <= 0.0:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        win.add_system_message("（本条的日语没生成成功，这一句就不出声了）")
 
     def on_ai_reply(key: str, zh: str, ja: str, api_name: str = ""):
         # 回复回来后若当前 API 已经换人，直接丢弃这条回复：
@@ -754,6 +881,13 @@ def main() -> int:
             win.add_system_message("（AI 回复失败，请检查 API 配置或网络）")
             back_to_listening()
             return
+        # ★★`rev65`：模型把**中文**写进「日语：」那一槽时（真机 bug：合成出来的是没有意义的
+        #   怪音），这里就**当成没有日语** —— 既不送合成，也不写进历史（历史里存「中文当日语」
+        #   只会把模型越带越偏）。界面提示统一由 `_notice_no_voice` 给。
+        if ja and not _ja_usable(ja):
+            LOG.warning("本轮的日语不合规（一个假名都没有 ⇒ 大概率是中文）⇒ 当成没有日语：%r",
+                        ja[:40])
+            ja = ""
         # 历史存完整双语格式（含间隔符），保持格式一致性，避免 AI 后续模仿纯中文导致日语缺失
         if ja:
             history_content = f"中文：{zh}|||日语：{ja}"
@@ -778,8 +912,12 @@ def main() -> int:
                     #   别在这儿再写一次 "ja" —— 那会让「设定卡」页显示的语言与实际合成的不一致。
                     tmp = synthesize_with_bang(key, ja, text_language=DEFAULT_TEXT_LANGUAGE)
                 else:
-                    # 日语缺失（AI 输出纯中文）：用中文兜底合成，保证有声音
-                    tmp = synthesize_with_bang(key, zh, text_language="zh")
+                    # ★★`rev65`：没有可用日语 ⇒ **不出声**（原先改用中文兜底合成，用户听到的
+                    #   就是「角色用中文说话」）。用户口径：三次输出都没拿到合规日语 ⇒
+                    #   「不出声 + 界面提示」（提示由 `on_tts_ready` 统一给）。
+                    LOG.warning("本轮没有可用的日语（模型未按人设输出）⇒ 不出声，只显示中文：%r",
+                                zh[:40])
+                    tmp = ""
                 tts_ready_bridge.ready.emit(key, zh, ja, tmp or "")
 
             threading.Thread(target=synth_worker, daemon=True).start()
@@ -817,33 +955,57 @@ def main() -> int:
                 except OSError:
                     pass
             return
-        # 合成完成：移除思考提示、切说话态，显示文字与开始播放声音保持同步
-        thinking_ui["pending"] = False
-        win.hide_thinking()
-        pet.set_state(State.SPEAKING.value)
-        win.set_status(State.SPEAKING)
-        name = cfg["roles"][key]["name"]
-        win.add_assistant_message(key, name, zh)
-        # 执行待执行的动作（打开类），与语音播放同步进行 —— 与 `_run_pending_action`
-        # 是同一件事（先出字 / 先出声两条路都要执行），只留一份实现。
-        _run_pending_action()
+        # ★分次（方案 §13.1 #3）：**非流式回退**这条路径只对**界面文字**分次（按估算节奏），
+        #   不做音频插静音 / 不做段边界回调（`play_wav(tmp)` 照旧整段播）。
+        #   `timed=True` = 后半段交给计时器链，不等任何音频段边界。
+        split_ui["segs"] = _split_segments(zh)
+        split_ui["shown"] = 0
+        stream_ui["key"] = key
+        stream_ui["bubble"] = False
+        reply_silent["v"] = not tmp     # 没音频 ⇒ 分次走完才算这一轮说完（`_finish_split`）
+        # 本轮序号**按值**抓下来：下面要跨线程回传（到点才读会读到下一轮的号，守卫形同虚设）
+        seq_now = stream_ui["seq"]
         if not tmp:
-            # 没有音频可播（静音 / 静音模式 / 合成失败）：文字此刻**已经**显示，接下来只是
-            # 「说话态」该停多久的问题。按文本长度估算（音频时长 ≈ 0.22 s/字），让静音与
-            # 出声两种模式的说话态时长一致 —— 原先静音写死 ≤1.5s，长回复的动画一闪就没了。
+            _notice_no_voice(key, zh, ja)
+            # 没有音频可播（静音 / 静音模式 / 合成失败）：连「声音开始」那一刻都没有 ⇒
+            #   文字就地显示（`_start_reply_display` 顺手切「说话态」、清「思考中」）。
+            #   接下来只是「说话态」该停多久的问题：按文本长度估算（音频时长 ≈ 0.22 s/字），
+            #   让静音与出声两种模式的说话态时长一致 —— 原先静音写死 ≤1.5s，长回复的动画一闪就没了。
+            _start_reply_display(key, zh, timed=True)
+            # 执行待执行的动作（打开类），与「文字与声音同刻」那一刻同步 —— 与
+            # `on_speak_started` / `on_tts_reveal` 是同一件事（三条开场路径都调它），只留一份实现。
+            _run_pending_action()
             from .pipeline import silent_hold_seconds
-            reply_silent["v"] = True
+            # 说话态该停多久：**分次的停顿也算进去**（否则贴图姿态会比文字先收）
             rearm_listening()      # 并没有声音在播，别把「继续聆听」也一起拖住
-            QTimer.singleShot(int(silent_hold_seconds(ja or zh) * 1000),
+            hold = silent_hold_seconds(ja or zh) + sum(
+                split_pause_schedule(split_ui["segs"], mute=mute_mode_on()))
+            QTimer.singleShot(int(hold * 1000),
                               tts_done_bridge.done.emit)
             return
+        # ★★有音频：文字必须挂在「**声音真正开始**」那一刻（2026-10-08 第十九批 `rev63`，
+        #   真机 bug「先出字、后出声」）。以前这里是**先 `_start_reply_display` 出字、
+        #   再起播放线程** —— 而打开音频设备 / 读文件 / 写缓冲都发生在那之后 ⇒ 文字必然
+        #   早于声音（真机 0.4s 上下）。本模块的硬不变式是「文字与声音同刻」⇒ 出字改由
+        #   `play_wav` 的开场回调驱动（与流水线路径同一条不变式，只是那条路走
+        #   `speak_start_bridge`；区别只在「第 2 段起由谁推进」，故分成两个回传，见
+        #   `_TtsRevealBridge`）。顺带把「清思考提示 / 切说话态」一并挪到那一刻
+        #   （它们本来就在 `_enter_speaking_ui` 里）—— 留在原地会出现
+        #   「思考提示已经没了、回复文字还没出来」的 ~0.4s 空档。
+        def reveal():
+            tts_reveal_bridge.reveal.emit(seq_now, key, zh)
+
         # 后台播放声音，播放完成后回到聆听状态
         def play_worker():
             from .tts import play_wav
             import os
             try:
-                play_wav(tmp)
+                play_wav(tmp, on_started=reveal)
             finally:
+                # 保险：`play_wav` 没回调（打不开设备 / 直接抛异常）也必须把文字放出来，
+                # 绝不能因为「声音没起来」把整条回复吞掉（`reveal` / `_start_reply_display`
+                # 都幂等，多调一次无害）。
+                reveal()
                 try:
                     os.remove(tmp)
                 except OSError:
@@ -880,7 +1042,7 @@ def main() -> int:
         if not pet_bubble_allowed():
             pet.hide_bubble()
 
-    def show_pet_bubble(zh: str) -> None:
+    def show_pet_bubble(zh: str, segments=None) -> None:
         """桌宠聊天气泡：**出现条件只在这一处判** —— 主界面不在聊天界面（关着 / 停在管理·设置页）。
 
         用户看不到聊天区时，这一轮的回复就只剩声音（静音模式下连声音也没有）—— 气泡把这一轮的
@@ -889,9 +1051,12 @@ def main() -> int:
         条件不满足时是**主动收起**（不是「只是不弹」）：否则「先冒气泡、后打开主界面」会在桌上
         留一个孤儿气泡。收起点：`back_to_listening` / `go_idle` / 兜底那一处，以及
         `show_main_window()` / `open_pet_nav()` / 换页回调这三条**重判**路径（`refresh_pet_bubble()`）。
+
+        `segments`（2026-10-08）：分次输出时把**这几段**交给气泡分页 —— 气泡本身**不分次**
+        （一次性出来），但口癖那一段会**单独占一页**（方案 §10.2 #11）。
         """
         if zh and pet_bubble_allowed():
-            pet.show_bubble(zh)
+            pet.show_bubble(zh, segments=segments)
         else:
             pet.hide_bubble()
 
@@ -911,58 +1076,181 @@ def main() -> int:
         win.set_notice(f"{pd['label']}将在 {pd['remaining']} 秒后执行 · 说「取消」可中止")
         win.show_danger_countdown(pd["label"], pd["remaining"])
 
-    def _enter_speaking_ui(zh: str = ""):
+    def _enter_speaking_ui(zh: str = "", pages=None):
         """切到「说话」界面态：关掉「思考中」提示与状态、桌宠转说话、按需冒气泡。
 
         开场有两条路径（正常开场 / 兜底先出字），**都要走这里** —— 漏一处就会出现
         「状态栏还写着『思考中…』、回复文字却已经显示」的错位（真机报过的 bug）。
         气泡也挂在这里：它是「说话」这个界面态的一部分，不该另开第二个入口。
+        `pages`：分次输出时交给桌宠气泡的**分段**（气泡不分次，但按段分页，见
+        `show_pet_bubble`）。
         """
         thinking_ui["pending"] = False
         win.hide_thinking()
         pet.set_state(State.SPEAKING.value)
         win.set_status(State.SPEAKING)
-        show_pet_bubble(zh)
+        show_pet_bubble(zh, pages)
         # 危险操作排程中：倒计时弹窗与这一句回复**同刻**亮出来（排在气泡后面，互不相干）
         sync_danger_card()
 
     def on_speak_started(key: str, zh: str):
-        """整段语音要出声了：切说话态、建气泡（**一次性**写入完整中文）。
+        """这一轮语音要出声了：切说话态、把**第 1 段**文字冒出来。
 
         这一刻就是「文字与声音同刻出现」的时刻 —— 中文已经吐完（闸门才放行），
         而且 `play_wav` 已经把音频设备跑起来了（开场回调就是它发的），所以这里
         写进去的就是完整文本，不再有「先出字、后出声」的错位。
+
+        ★分次输出（2026-10-08，第十七批 `rev61`）：这里只建**第 1 段**；后面几段由
+        `play_wav` 的段边界回调（有音频）或 `_schedule_next_segment`（没有音频）推进。
         """
         # 已经睡下：这条回复是「休息吧」之前发出的，属于迟到 → 不出字、不出声、不执行动作
         if asleep["v"]:
             return
-        _enter_speaking_ui(zh)
-        stream_ui["key"] = key
-        if zh and not stream_ui["bubble"]:
-            win.begin_assistant_message(key, cfg["roles"][key]["name"], zh)
-            stream_ui["bubble"] = True
-        _finish_stream_message(key, zh)
+        _start_reply_display(key, zh)
         _run_pending_action()
         # 没有音频在播（静音 / 静音模式）：文字已经出来了，就别再占着「聆听」——
         # 说话态只管桌宠的姿态多久收回，不该挡住用户接着下一条指令。
+        # ★分次期间这条会被 `_split_speaking()` **持续否决**（方案 §9.3）。
         if reply_silent["v"]:
             rearm_listening()
+
+    def on_tts_reveal(seq: int, key: str, zh: str):
+        """（**非流式回退**路径）声音真正开始了 → 把**第 1 段**文字冒出来。
+
+        与 `on_speak_started` 是同一件事的两条入口（那条来自流水线的开场回调，这里来自
+        `play_wav` 的开场回调），**唯一**的区别是后续几段由谁推进：本路径没有音频段边界
+        回调 ⇒ `timed=True`（计时器链，方案 §13.1 #3）。其余（切说话态 / 执行待执行动作 /
+        没有声音就恢复聆听）与 `on_speak_started` 逐条对齐 —— 两条开场路径不许有第二种行为。
+
+        `seq` 由**主线程按值**传入 ⇒ 上一轮 / 已作废的回调在这里被丢掉（同 `_show_segment`）。
+        """
+        if seq != stream_ui["seq"] or asleep["v"]:
+            return
+        _start_reply_display(key, zh, timed=True)
+        _run_pending_action()
+        if reply_silent["v"]:
+            rearm_listening()
+
+    # ---- 分次输出：把「一条回复」按段陆续冒出来（2026-10-08 第十七批 `rev61`）----
+    # 三条推进路径，**都汇到 `_show_segment`**（它是唯一真正建气泡的地方）：
+    #   ① 有音频：`play_wav` 的段边界回调（`_SplitSegBridge`）—— 与那一段的声音同刻；
+    #   ② 无音频（静音 / 静音模式 / 合成失败）：`_schedule_next_segment` 的 QTimer 链；
+    #   ③ 兜底 / 非流式回退：同 ②（方案 §13.1 #3：只对界面文字分次）。
+
+    def _start_reply_display(key: str, zh: str, timed=None):
+        """把这一轮的**第 1 段**冒出来（**幂等**：兜底先出字、随后语音才就绪时不会建两遍）。
+
+        所有开场路径（正常开场 / 兜底先出字 / 非流式回退）**都走这里** —— 与
+        `_enter_speaking_ui` 是「说话界面态唯一入口」同一条思路。
+
+        `timed`：这一段之后用**计时器链**推进（True）/ 交给音频段边界（False）。
+        不传就按「这一轮有没有音频」判（`reply_silent`）。
+        """
+        if split_ui["shown"] > 0:
+            return                      # 已经出过字（兜底先跑过了）：一个都不许再建
+        segs = split_ui["segs"] or _split_segments(zh)
+        split_ui["segs"] = segs
+        split_ui["shown"] = 1
+        split_ui["split"] = len(segs) >= 2
+        split_ui["timed"] = bool(reply_silent["v"] if timed is None else timed)
+        text0 = segs[0] if segs else zh
+        stream_ui["key"] = key
+        _enter_speaking_ui(text0, pages=segs or None)
+        if text0 and not stream_ui["bubble"]:
+            win.begin_assistant_message(key, cfg["roles"][key]["name"], text0)
+            stream_ui["bubble"] = True
+        _finish_stream_message(key, zh)     # 历史只落**一条原文**（`zh` 是完整原文）
+        if split_ui["split"] and split_ui["timed"] and len(segs) > 1:
+            # 没有音频（或已经放弃同步的兜底路径）⇒ 分次节奏靠计时器；
+            # 有音频时由段边界回调推进（见 `_ask_ai` 的 `play`）。
+            _schedule_next_segment(stream_ui["seq"])
+
+    def _schedule_next_segment(seq: int):
+        """（无音频路径）按估算节奏把**下一段**冒出来。
+
+        `seq` **按值抓下来**：上一轮挂下的定时器不许在下一轮中途醒来（与
+        `_reply_text_fallback` 同一条守卫）。间隔见 `split_reply.split_pause_seconds`。
+        """
+        if seq != stream_ui["seq"] or not split_ui["split"]:
+            return
+        segs = split_ui["segs"]
+        nxt = split_ui["shown"]          # 下一段的下标（已显示段数）
+        if nxt >= len(segs):
+            _finish_split(seq)
+            return
+        # ★间隔：**静音模式**下一律 1.0s（`rev62` 用户口径），其余按下一段字数插值 0.3~0.7s。
+        pauses = split_pause_schedule(segs, mute=mute_mode_on())
+        delay_ms = int(round(pauses[nxt - 1] * 1000)) if pauses else 0
+        QTimer.singleShot(delay_ms, lambda: _show_segment(seq, nxt))
+
+    def _show_segment(seq: int, index: int):
+        """把第 `index` 段冒出来（**唯一真正建气泡的地方**，幂等：重复 / 乱序一律丢弃）。"""
+        if seq != stream_ui["seq"] or not split_ui["split"]:
+            return
+        if index != split_ui["shown"]:
+            return                       # 已经显示过 / 还没轮到它（两条推进路径会撞车）
+        segs = split_ui["segs"]
+        if index >= len(segs):
+            return
+        split_ui["shown"] = index + 1
+        key = stream_ui["key"] or cfg["current_role"]
+        win.add_assistant_segment(key, cfg["roles"][key]["name"], segs[index])
+        if split_ui["shown"] < len(segs):
+            if split_ui["timed"]:
+                _schedule_next_segment(seq)
+        else:
+            _finish_split(seq)
+
+    def on_split_boundary(seq: int, index: int):
+        """（有音频路径）`play_wav` 报「第 `index` 段要开口了」⇒ 把那一段文字冒出来。"""
+        _show_segment(seq, index)
+
+    def _finish_split(seq: int):
+        """分次走完：解除「持续否决」，让她重新能接指令。
+
+        ★有音频时不在这里恢复聆听 —— 那是 `tts_done`（`back_to_listening`）的活儿。
+        """
+        if seq != stream_ui["seq"] or not split_ui["split"]:
+            return
+        split_ui["split"] = False
+        if reply_silent["v"]:
+            back_to_listening()
+
+    def _flush_split():
+        """把**还没显示**的段一次补齐并结束分次（只在「已经没法再等」时调）。
+
+        唯一的调用点是 `back_to_listening`：有音频而声音已经放完 ⇒ 剩下的段必须立刻出来，
+        否则分次状态永远走不完（表现为**永久禁听**）。
+        """
+        if not split_ui["split"]:
+            return
+        segs = split_ui["segs"]
+        key = stream_ui["key"] or cfg["current_role"]
+        name = cfg["roles"][key]["name"]
+        while split_ui["shown"] < len(segs):
+            win.add_assistant_segment(key, name, segs[split_ui["shown"]])
+            split_ui["shown"] += 1
+        split_ui["split"] = False
 
     def _reply_text_fallback(seq: int):
         """最后兜底：中文已到、但语音迟迟不就绪（合成线程卡住）时，先把文字显示出来。
 
         它**放弃了同步**（文字先出、声音后到），所以必须同时切到「说话」界面态 ——
         否则「思考中」提示会与回复文字同时留在屏幕上。
+
+        ★分次（方案 §13.1 #3）：这条路径**只对界面文字分次**（按估算节奏），
+        不做音频插静音 / 不做段边界回调。
         """
         if asleep["v"]:
             return      # 已经睡下：迟到的回复不冒字（go_idle 也已让 seq 作废）
         if seq != stream_ui["seq"] or stream_ui["bubble"] or not stream_ui["zh"]:
             return
         key = stream_ui["key"] or cfg["current_role"]
-        _enter_speaking_ui(stream_ui["zh"])
-        stream_ui["bubble"] = True
-        win.begin_assistant_message(key, cfg["roles"][key]["name"], stream_ui["zh"])
-        _finish_stream_message(key, stream_ui["zh"])
+        split_ui["segs"] = _split_segments(stream_ui["zh"])
+        # 兜底**已经放弃同步**（文字先出、声音后到）⇒ 后半段直接交给计时器链推进，
+        # 不再等那个迟迟不来的音频段边界（真等不到时由 `back_to_listening` 的
+        # `_flush_split()` 兜底补齐，不会永久卡在「分次中」）。
+        _start_reply_display(key, stream_ui["zh"], timed=True)
 
     def on_reply_done(key: str, zh: str, ja: str, api_name: str = ""):
         """整段回复已完整：存下完整中文、写 API 历史。**不建气泡** —— 气泡留给
@@ -991,14 +1279,20 @@ def main() -> int:
         ai_history.setdefault(key, []).append({"role": "assistant", "content": history_content})
         if len(ai_history[key]) > 6:
             del ai_history[key][:-6]
+        _notice_no_voice(key, zh, ja)
         # 中文已到、就差语音 → 过了这段时间还没开场就先把文字显示出来（最后兜底）。
-        # **窗口按日语字数自适应**（见 `reply_text_fallback_ms` 的标定）：固定 20s 会把
+        # **窗口按「实际要合成的文本」自适应**（见 `reply_text_fallback_ms` 的标定）：固定 20s 会把
         # 「正常但慢」的长回复误判成卡死，反而制造出「先出字、后出声」。
         # **必须把本轮 seq 按值抓下来**：若让 lambda 到点时才读 stream_ui["seq"]，上一轮
         # 挂下、还没到点的定时器会在**下一轮中途**醒来，读到的已是下一轮的 seq → 守卫
         # 形同虚设，会把下一轮的文字提前捅出来（实测：第 2 轮文字比声音早 ~16.6s 出现）。
         seq_now = stream_ui["seq"]
-        QTimer.singleShot(reply_text_fallback_ms(ja),
+        # ★★窗口按**实际要合成的文本**算（2026-10-08 第十九批 `rev63`，真机 bug）：
+        #   本轮没有日语时（模型违规）`lang` 会被翻成 `"zh"`、改送**中文**去合成 ——
+        #   此时拿空的 `ja` 去算窗口只会得到「5s 常量」那一档，而中文合成实测要 **12.3s**
+        #   （29 字，本机 9880 服务实测）⇒ 窗口先到 → 主动放弃同步 → **文字比声音早 7s**。
+        #   中文兜底与日语共用同一台服务、耗时同一量级 ⇒ 窗口取「非空的那个」。
+        QTimer.singleShot(reply_text_fallback_ms(ja or zh),
                           lambda: _reply_text_fallback(seq_now))
 
     def _ask_ai(key: str, text: str, add_user_to_history: bool = True,
@@ -1038,6 +1332,13 @@ def main() -> int:
         # 记录发起请求时用的是哪个 API：回复回来时若已被切换，则丢弃（不参与当前对话）。
         # 固定回复与 API 无关 -> `api_name` 留空，别让「切了 API」那条守卫把我们的通报吞掉。
         api_name = "" if canned is not None else str(api.get("name", "") or "")
+        # 分次输出（2026-10-08，第十七批 `rev61`）：本条回复**是否参与**分次。
+        # ★只排除**危险操作固定回复**（`canned`，它要走同一条闸门、不该被拆成几段）。
+        #   ★**唤醒招呼也参与**（2026-10-08 第十八批 `rev62` 用户口径：「角色被唤醒时的
+        #   输出内容没有被分次输出而是一次全输出的，需要改为分次输出」）—— 原先那句
+        #   `and not greet_ui["pending"]` 的例外**已删**；招呼只有一句时本来就只会有一段
+        #   （`should_split` 判否），多句时现在也会按节奏分次吐出来。
+        split_on = split_reply_enabled(cfg) and canned is None
 
         # 发起新一轮回复：重置界面状态。兜底定时器到 `on_reply_done`（拿到中文）时才挂 ——
         # 在那之前没有可显示的文字，挂了也无事可做。
@@ -1046,6 +1347,11 @@ def main() -> int:
         stream_ui["zh"] = ""
         stream_ui["key"] = key
         stream_ui["seq"] += 1
+        _reset_split()      # 新一轮：分段与「分次进行中」一起清（与 seq += 1 成对，见 `_reset_split`）
+        stream_ui["allow_split"] = split_on
+        # 段边界回调要带回「本轮序号」（跨线程只能传 int）—— **按值**抓下来
+        # （到点时才读会读到下一轮的号，守卫形同虚设，同 `_reply_text_fallback` 那条注释）。
+        seq_at = stream_ui["seq"]
 
         def worker():
             from .pipeline import SpeakPipeline
@@ -1072,19 +1378,34 @@ def main() -> int:
             reply_silent["v"] = silent
 
             zh_holder = {"zh": ""}       # 中文吐完后的完整文本（on_started 拿它建气泡）
-            lang = {"v": DEFAULT_TEXT_LANGUAGE}   # 日语缺失时翻成 "zh" 走中文兜底合成
-            ja_issued = {"v": False}     # 日语整段是否已经提交合成
+            # ★`rev65`：这里原来有一份 `lang = {"v": DEFAULT_TEXT_LANGUAGE}`（缺日语时翻成
+            #   "zh" 去走**中文兜底合成**）。兜底已按用户口径撤掉（改成「不出声 + 界面提示」）
+            #   ⇒ 语言恒为 `DEFAULT_TEXT_LANGUAGE`，那份可变状态随之删除。
+            ja_issued = {"v": False, "text": ""}   # 日语整段是否已提交合成 + 送出去的那份原文
             done_seen = {"v": False}
 
             def synth(t):
                 # 静音 / 静音模式：跳过合成（文字照常显示），省掉一次无用的推理
                 if silent:
                     return None
-                return synthesize_with_bang(key, t, text_language=lang["v"])
+                return synthesize_with_bang(key, t, text_language=DEFAULT_TEXT_LANGUAGE)
 
             def play(path, on_started):
                 # 界面文字挂到「声音真正开始」那一刻：打开音频设备、读文件都在那之前，
                 # 若在 play 之前就显示文字，真机上会「先看见字、后听见声」。
+                # ★分次（方案 §四 B2 / §13.3）：把整段音频按**各段字数占比**切开、在切点插
+                #   停顿，并在每一段开口时回主线程报一次 —— 于是「文字与声音同刻」这条
+                #   不变式对**每一段**都成立。
+                #   ★分段在**工作线程**里现算（与主线程的 `gui.display_segments` 走的是
+                #     同一个纯函数 ⇒ 两边结果必然一致；不能靠共享状态，因为闸门可能先开）。
+                segs = (split_display_segments(zh_holder["zh"], split_on=True)
+                        if split_on else [])
+                if len(segs) >= 2:
+                    play_wav(path, on_started=on_started,
+                             cuts=split_segment_ratios(segs),
+                             pauses=split_pause_schedule(segs),
+                             on_segment=lambda i: split_seg_bridge.seg.emit(seq_at, i))
+                    return
                 play_wav(path, on_started=on_started)
 
             def remove(path):
@@ -1130,6 +1451,13 @@ def main() -> int:
                     # 于是既无缝、又不比逐句慢多少。
                     if not ja_issued["v"]:
                         ja_issued["v"] = True
+                        ja_issued["text"] = payload or ""
+                        # ★诊断（2026-10-08 第二十批 `rev64`）：真机「每次打开软件后的初次
+                        #   唤醒，语音只合成了一句」—— 先留痕，才知道是「送进 TTS 的日语本来
+                        #   就少了半句」还是「TTS 首请求交回一段残 wav」（后者看
+                        #   `tts._log_synth` 那一行）。一行一条，别再加更多噪音。
+                        LOG.info("送 TTS 的日语：%d 字 %r", len(ja_issued["text"]),
+                                 ja_issued["text"][:60])
                         pipe.speak(payload)
                 elif kind == "done":
                     payload = payload or {}
@@ -1147,7 +1475,7 @@ def main() -> int:
                 # 每个 API 可以用不同的服务与模型（兼容任意 OpenAI 兼容接口）
                 reply = chat_stream(api, persona, history, text,
                                     action_result=action_result, on_event=on_event,
-                                    zh_only=zh_only)
+                                    zh_only=zh_only, split_reply=split_on)
                 failure = bool(reply.get("truncated"))
             except Exception:  # noqa: BLE001
                 # ★2026-10-01：这里以前是**光秃秃的 `failure = True`** —— 整个 API 异常
@@ -1162,7 +1490,8 @@ def main() -> int:
                 pipe.cancel()
                 try:
                     reply = chat_once(api, persona, history, text,
-                                      action_result=action_result, zh_only=zh_only)
+                                      action_result=action_result, zh_only=zh_only,
+                                      split_reply=split_on)
                 except Exception:  # noqa: BLE001
                     # ★同上的第二处：非流式回退也失败 ⇒ 这条回复变成空字符串。
                     LOG.exception("非流式回退也失败（api=%s）⇒ 本条回复为空", api_name)
@@ -1178,14 +1507,30 @@ def main() -> int:
             if not ja_issued["v"]:
                 zh_final = ((reply or {}).get("zh") or zh_holder["zh"] or "").strip()
                 ja_final = ((reply or {}).get("ja") or "").strip()
-                if ja_final:
+                if ja_final and _ja_usable(ja_final):
                     pipe.speak(ja_final)
-                elif zh_final:
-                    zh_holder["zh"] = zh_final
-                    lang["v"] = "zh"
-                    pipe.speak(zh_final)
                 else:
-                    pipe.speak("")      # 什么都没有：只走节拍（界面那边会提示回复失败）
+                    # ★★`rev65`：没有**合规**日语 ⇒ **不出声**（原先改用中文兜底合成，用户听到的
+                    #   就是「角色用中文说话」）。用户口径：三次输出都没拿到合规日语 ⇒
+                    #   「不出声 + 界面提示」（提示由 `on_reply_done` 统一给）。
+                    #   ★仍然分两种情形留痕：有文本但**不是日语**（模型写错语言）
+                    #     还是压根没给（模型没按人设输出）—— 排查方向完全不同。
+                    LOG.warning("本轮没有可用的日语（%s）⇒ 不出声，只显示中文：%r",
+                                "日语不合规" if ja_final else "模型未按人设输出",
+                                (ja_final or zh_final)[:40])
+                    pipe.speak("")      # 不合成：只走节拍（文字照常显示）
+            else:
+                # ★★`rev64` 诊断：收尾这次解析是**权威**的。若它比已经送出去的日语更长，说明模型
+                #   把日语拆成了**交替写**的形状（`日语：A|||中文：B|||日语：C…`）—— 流式在
+                #   第一个分界处只看得到 A（这种形状要等收尾的 `_reclaim_labeled_lines` 才能把
+                #   C 搬回来）⇒ 这一轮语音会少了后半句（界面文字是对的）。★本批**只留痕不改判**
+                #   （真机复测有据之后再定怎么救），免得在音频链路上引入「念两遍」的风险。
+                ja_all = ((reply or {}).get("ja") or "").strip()
+                if ja_all and len(ja_all.replace("\n", "")) > len(
+                        (ja_issued["text"] or "").replace("\n", "")):
+                    LOG.warning("本轮送合成的是半句日语（收尾解析更长：已送 %d 字 / 实际 %d 字）",
+                                len((ja_issued["text"] or "").replace("\n", "")),
+                                len(ja_all.replace("\n", "")))
             # 兜底：中文若没到也放行闸门，免得合成线程干等（已放行过就是幂等空操作）
             pipe.release_text_gate()
 
@@ -1353,6 +1698,14 @@ def main() -> int:
         text = (text or "").strip()
         if not text:
             return
+        # ★★分次输出期间**一律不处理**（含唤醒词）—— 方案 §9.2 的「完全禁死」。
+        #   麦克风是**常开**的（`listening["active"]` 只是「这一刻在不在等指令」的标记），
+        #   所以光把 `listening["active"]` 按住是不够的：下面那道门是
+        #   `if listening["active"] or key`，只要用户说的话里含**唤醒词**就照样会
+        #   `on_command` ⇒ 在分次中途触发第二次思考与输出（正是要防的那件事）。
+        #   ⇒ 守卫必须放在**最前面**，把「唤醒词穿透」这条单独堵掉。
+        if _split_speaking():
+            return
         key, word = match_wake_word(text)
         # ★★★唤醒流程成立的条件是「**还没醒**」（`awake` 的含义见它的定义处），
         #   而**不是**「此刻不在聆听」。两者差别就是「反复被唤醒」这个 bug：
@@ -1423,8 +1776,14 @@ def main() -> int:
     # 整段回复（流水线）两条回传：开场（文字与声音同刻出现）+ 整段就绪（写历史）
     speak_start_bridge = _SpeakStartBridge()
     speak_start_bridge.started.connect(on_speak_started)
+    # 非流式回退路径的开场（文字与声音同刻；后续段走计时器链）
+    tts_reveal_bridge = _TtsRevealBridge()
+    tts_reveal_bridge.reveal.connect(on_tts_reveal)
     reply_done_bridge = _ReplyDoneBridge()
     reply_done_bridge.done.connect(on_reply_done)
+    # 分次输出：音频播到段边界时从**工作线程**回主线程把下一段文字冒出来（方案 §13.4）
+    split_seg_bridge = _SplitSegBridge()
+    split_seg_bridge.seg.connect(on_split_boundary)
 
     # 先显示窗口和桌宠（不等语音识别初始化，避免启动慢）
     if silent_boot:

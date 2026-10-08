@@ -17,6 +17,16 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
+# 「分次输出」的**间隔下限**（分次的音频切点处要插多少静音）—— 直接取纯函数模块里的
+# 那个绝对值，别在 tts 里再写一份 0.30（两份常量必然漂移，见 docs/04 §4 防假绿清单）。
+from .logging_setup import get_logger  # noqa: E402
+from .split_reply import PAUSE_MIN as _SPLIT_PAUSE_MIN  # noqa: E402
+
+# 本模块的 logger（★2026-10-08 第二十批 `rev64`）：每次合成留**一行**诊断 —— 真机报
+# 「每次打开软件后的初次唤醒，合成的语音不完整（只合成了一句）」，靠这一行分清是
+# 「送进来的日语本身就短」还是「TTS 冷启动的首个请求交回半截 wav、重试用尽仍交出它」。
+LOG = get_logger("tts")
+
 # 全局音量（0.0~1.0，1.0 为原始音量）。主程序通过 set_volume 设置，play_wav 播放时应用增益。
 _volume = 0.5
 # 全局静音开关：静音时播放增益为 0（音量值本身不变，便于点击喇叭图标恢复原音量）。
@@ -289,6 +299,18 @@ def normalize_bang(text: str) -> str:
     return _BANG_PAT.sub(_BANG_CANON, text or "")
 
 
+# 「纯标点 / 纯空白」片段（切口癖之后常会剩下「——！」这种）。送去合成是白跑一次 HTTP，
+# 拿回来的还是一段怪音频（GPT-SoVITS 对只有标点的输入行为不确定）⇒ `synthesize_with_bang`
+# 里直接跳过（2026-10-08，第十七批 `rev61`；落点见方案 §11 的「纯标点片段跳过」）。
+_PUNCT_ONLY_CHARS = "！!?？。．.,，、；;：:…—－–~～\"'“”‘’「」『』（）()【】[] \t\n\r"
+
+
+def _is_punct_only(text: str) -> bool:
+    """整段只有标点 / 空白（⇒ 不值得送合成）？空串返回 False。"""
+    s = text or ""
+    return bool(s) and all(ch in _PUNCT_ONLY_CHARS for ch in s)
+
+
 def _preprocess_ja_text(text: str) -> str:
     """预处理日语文本：
     - 口癖「邦邦卡邦」的**各种写法**先归一成假名（★2026-09-30 晚；见 `normalize_bang`）；
@@ -400,6 +422,37 @@ def _wav_too_short(data: bytes, text: str, ratio: float = _TOO_SHORT_RATIO) -> b
     return sec < _EXPECT_SEC_PER_CHAR * n * ratio
 
 
+def _log_synth(role_key: str, lang: str, text: str, attempts: int, sec: float,
+               too_short: bool) -> None:
+    """★诊断（2026-10-08 第二十批 `rev64`）：**每次合成恰好留一行**。
+
+    真机 bug「每次打开软件后的**初次唤醒**，合成的语音不完整（只合成了一句）」有两个候选：
+    ①送进来的日语本身少了半句（已由 `ai._lang_boundary` 的流式判据修掉）；
+    ②TTS **冷启动的首个请求**返回半截 wav，而重试用尽后仍把最长的那份交出去
+      （`_wav_too_short` 那条路径 —— 有声音但是残的，看日志才知道）。
+    ⇒ 这一行同时给出「字数 / 实际秒数 / 期望秒数 / 重试了几次 / 是否偏短」，一眼分清。
+    """
+    n = len((text or "").replace("\n", "").strip())
+    LOG.info("TTS 合成 role=%s lang=%s 字数=%d 尝试=%d wav=%.2fs 期望≈%.2fs%s",
+             role_key, lang, n, attempts, sec, _EXPECT_SEC_PER_CHAR * n,
+             "（★偏短，重试已用尽）" if too_short else "")
+
+
+def _reject_ja(text: str) -> bool:
+    """`text_language == "ja"` 的**语言白名单**：这份文本看起来像日语吗？
+
+    ★唯一判据在 `ai.ja_usable`（有平假名 ⇒ 日语；否则 ≤4 字豁免）—— 这里只**延迟导入**它：
+      ① `tts` 顶层不该为了一个判据去背 `openai`；② 判据只有一份，别在两处各写一遍。
+    ★导入失败（探针把 `app.ai` 换掉等）⇒ **放行**：绝不能让一道守卫把「本来能出声」
+      变成「一声不吭」。
+    """
+    try:
+        from .ai import ja_usable
+    except Exception:  # noqa: BLE001
+        return False
+    return not ja_usable(text)
+
+
 def synthesize(role_key: str, text: str, out_path, retries: int = 3, text_language: str = DEFAULT_TEXT_LANGUAGE) -> bool:
     """调用 GPT-SoVITS 合成 text，保存 wav 到 out_path。返回是否成功。
 
@@ -413,6 +466,15 @@ def synthesize(role_key: str, text: str, out_path, retries: int = 3, text_langua
         return False
     # 空文本不合成
     if not text or not text.strip():
+        return False
+    # ★★`rev65`：**语言白名单**（最后一道防线，见 docs/02 §41.3）。模型把中文写进「日语：」
+    #   那一槽时（真机 bug「合成出的语音没有实际意义、不是日语」），上游那道闸门
+    #   （`ai.ja_usable`：流式放行 + 收尾 + 非流式）会先拦；这里再拦一次 ⇒
+    #   **怪音永远到不了用户耳朵**。判据只有一份，这里不重写。
+    #   ★本出口**不走 `_log_synth`**：它自己打一条 ERROR，比那行体检信息更直接
+    #     （`smoke_tts` 钉的是「三条出口恰好三行」，别在这里再加一行）。
+    if text_language == "ja" and _reject_ja(text):
+        LOG.error("拒绝把非日语文本送进日语 TTS（没有假名、且不短）：%r", text[:40])
         return False
     # 日语文本预处理：顿号/空格 → 句号（避免 GPT-SoVITS 合成静音）
     if text_language == "ja":
@@ -451,6 +513,7 @@ def synthesize(role_key: str, text: str, out_path, retries: int = 3, text_langua
                 # ★三项都要过：非静音、而且**长度对得上**（防「只念出开头一部分」）
                 if not _wav_too_short(data, text):
                     Path(out_path).write_bytes(data)
+                    _log_synth(role_key, text_language, text, attempt + 1, sec, False)
                     return True
         except Exception:
             pass
@@ -460,7 +523,10 @@ def synthesize(role_key: str, text: str, out_path, retries: int = 3, text_langua
     # （★别在这里改成 return False：那会让「偶发偏短」直接变成「完全没声音」，更糟）
     if best is not None:
         Path(out_path).write_bytes(best)
+        # ★诊断：这一次交出去的正是**偏短**的那份（= 用户听到「语音不完整」）⇒ 必须留痕
+        _log_synth(role_key, text_language, text, retries, best_sec, True)
         return True
+    _log_synth(role_key, text_language, text, retries, 0.0, True)
     return False
 
 
@@ -483,7 +549,84 @@ def _fire_started(on_started):
             pass
 
 
-def play_wav(path, on_started=None) -> float:
+def _fire_segment(on_segment, index):
+    """触发「第 index 段（0 基）要开口了」回调（分次输出用）。
+
+    与 `_fire_started` 同一套：回调里出错不能把播放带崩。★`index` 只传 int ——
+    实现方要把它 emit 到 Qt 信号里跨线程回主界面，跨线程只许传 str/int。
+    """
+    if on_segment is not None:
+        try:
+            on_segment(int(index))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _nearest_valley(audio, pos: int, sr: int, window: float = 0.15,
+                    frame: float = 0.01) -> int:
+    """在 `pos` 附近（±`window` 秒）找一个**振幅波谷**，返回它的样本下标。
+
+    分次的切点先按「字数占比」估算，直接照估算点切会**切在字中间**（爆音 / 半个音）。
+    这里在估算点附近逐个 10ms 帧量 RMS，取最安静的那一帧当切点 ——
+    句子之间的自然停顿处本来就是低振幅区，所以这一步基本都能吸对。
+    """
+    n = len(audio)
+    if n <= 0 or sr <= 0:
+        return 0
+    pos = min(max(int(pos), 0), n - 1)
+    f = max(1, int(sr * frame))
+    lo = max(0, pos - int(sr * window))
+    hi = min(n, pos + int(sr * window) + f)
+    best, best_rms = pos, None
+    i = lo
+    while i + f <= hi:
+        rms = float(np.sqrt(np.mean(audio[i:i + f] ** 2)))
+        if best_rms is None or rms < best_rms:
+            best_rms, best = rms, i + f // 2
+        i += f
+    return min(max(best, 0), n)
+
+
+def _split_audio(audio, sr: int, cuts, pauses):
+    """按**字数占比**把整段音频切开、在切点插静音；返回 `(新音频, 段起点下标)`。
+
+    - `cuts`：累计占比（N 段 ⇒ N-1 个值，`split_reply.segment_ratios` 的产物）；
+    - `pauses`：每个切点处要插的静音秒数（`split_reply.split_schedule` 的产物）；
+    - 返回的「段起点」取**静音开始处** —— 第 i 段的文字应当在第 i 段声音**之前那个停顿里**
+      出现（用户在看的那一刻正好是停顿，然后下一段话说出来）。
+    `cuts` 为空（整段输出 / 回退路径）时原样返回、不做任何事。
+    """
+    n = len(audio)
+    cut_list = tuple(cuts or ())
+    if not cut_list or n <= 0 or sr <= 0:
+        return audio, []
+    pause_list = tuple(pauses or ())
+    points: list[int] = []
+    for r in cut_list:
+        p = int(round(min(max(float(r), 0.0), 1.0) * n))
+        p = _nearest_valley(audio, p, sr)
+        if points and p <= points[-1]:
+            # 相邻切点不能重合 / 逆序：否则会插出一个 0 长的段、两个段边界挤在一起
+            p = points[-1] + max(1, int(sr * 0.05))
+        if p >= n:
+            break
+        points.append(p)
+    if not points:
+        return audio, []
+    pieces: list[np.ndarray] = []
+    marks: list[int] = []
+    prev = 0
+    for i, p in enumerate(points):
+        pieces.append(audio[prev:p])
+        marks.append(sum(len(x) for x in pieces))
+        pause = float(pause_list[i]) if i < len(pause_list) else _SPLIT_PAUSE_MIN
+        pieces.append(np.zeros(max(0, int(sr * pause)), dtype=np.float32))
+        prev = p
+    pieces.append(audio[prev:])
+    return np.concatenate(pieces), marks
+
+
+def play_wav(path, on_started=None, cuts=None, pauses=None, on_segment=None) -> float:
     """播放 wav（去开头静音后），返回时长（秒）。
 
     优先用 sounddevice 流式分块播放：每块写入前应用最新音量，实现播放中拖动滑块实时调音量；
@@ -493,6 +636,19 @@ def play_wav(path, on_started=None) -> float:
     与「听到声音」对齐 —— 打开设备（`sd.OutputStream`）、读文件等耗时都发生在那之前，
     若在调用本函数**之前**就显示文字，真机上会「先看见字、后听见声」（实测差 0.5s 以上）。
     所以界面文字必须挂在这个回调上，而不是 play 之前。
+
+    ★**分次输出**（2026-10-08，第十七批 `rev61`）的可选三件套 —— 落地口径见
+    `new-proj/角色分次输出方案.md` §13（做法 B2：字和声都分）：
+
+    - `cuts`：各段边界的**累计字数占比**（N 段 ⇒ N-1 个值，见 `split_reply.segment_ratios`）；
+    - `pauses`：每个边界处要插的静音秒数（见 `split_reply.split_schedule`）；
+    - `on_segment(i)`：第 i 段（0 基，`i ≥ 1`）**要开口**的那一刻回调 ⇒ 调用方据此把
+      那一段文字冒出来。于是「文字与声音同刻」这条不变式对**每一段**都成立。
+
+    切点先按占比估算、再**就近吸到振幅波谷**（见 `_nearest_valley`），免得切在字中间。
+    ★winsound 回退路径**不插静音、也不切音频**（方案 §13.3）：声音是连续的，但
+      `on_segment` **仍按估算时间补齐** —— 少报一个，调用方的「分次中」状态就永远走不完
+      （表现为**永久禁听**，见方案 §9.3 的「持续否决」）。
     """
     with wave.open(str(path), "rb") as f:
         sr = f.getframerate()
@@ -501,6 +657,10 @@ def play_wav(path, on_started=None) -> float:
     audio = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
     # 去掉合成结果开头的静音，避免"开头丢字"（用原始振幅判断，避免音量小影响裁剪）
     audio = _trim_leading_silence(audio, sr)
+    # 回退路径（winsound）用**未切**的那份：它不插静音（方案 §13.3）
+    plain = audio
+    # 分次：按占比切 + 插静音（`marks` = 各段起点在**切过之后的音频**里的样本下标）
+    audio, marks = _split_audio(audio, sr, cuts, pauses)
     # 开头补 80ms 静音，兜底设备启动延迟（先于 on_started 送进缓冲 = 设备暖机，
     # 于是 on_started 之后紧接着就是人声，不会把这段静音算成额外的「文字先行」）
     lead = np.zeros(int(sr * 0.08), dtype=np.float32)
@@ -518,7 +678,12 @@ def play_wav(path, on_started=None) -> float:
             # 这一刻之后紧接着就是人声，界面文字此刻出现才叫「同刻」。
             stream.write((lead * _effective_volume()).astype(np.float32))
             _fire_started(on_started)
+            seg_next = 0        # 下一个要报的段号（段 0 已由 on_started 报过：它就是「文字与声音同刻」）
             for start in range(0, len(audio), chunk):
+                # 走到某个「段起点」→ 报一次：那一段文字此刻出现，与它自己的声音同刻
+                while seg_next < len(marks) and len(lead) + start >= marks[seg_next]:
+                    _fire_segment(on_segment, seg_next + 1)
+                    seg_next += 1
                 seg = audio[start:start + chunk]
                 # 实时读取最新音量/静音状态（拖动滑块或点击喇叭时下一块立即生效）
                 seg = (seg * _effective_volume()).astype(np.float32)
@@ -535,10 +700,19 @@ def play_wav(path, on_started=None) -> float:
     fd, tmp = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
-        _write_wav_mono(tmp, np.concatenate([lead, audio]) * _effective_volume(), sr)
+        _write_wav_mono(tmp, np.concatenate([lead, plain]) * _effective_volume(), sr)
         winsound.PlaySound(tmp, winsound.SND_FILENAME | winsound.SND_ASYNC)
         _fire_started(on_started)  # 异步播放已下发 → 声音从这里开始
-        time.sleep(duration + 0.15)  # 略加余量，覆盖异步启动延迟
+        duration = (len(lead) + len(plain)) / sr if sr else 0.0
+        # ★不插静音 / 不切音频，但**段边界回调照报**（按占比估算的时间点）——
+        #   见 docstring：少报一个，调用方就永久卡在「分次中」。
+        elapsed = 0.0
+        for i, r in enumerate(cuts or ()):
+            t = (len(lead) + min(max(float(r), 0.0), 1.0) * len(plain)) / sr if sr else 0.0
+            time.sleep(max(0.0, t - elapsed))
+            elapsed = max(elapsed, t)
+            _fire_segment(on_segment, i + 1)
+        time.sleep(max(0.0, duration + 0.15 - elapsed))  # 略加余量，覆盖异步启动延迟
     finally:
         try:
             winsound.PlaySound(None, 0)
@@ -667,7 +841,9 @@ def synthesize_with_bang(role_key: str, text: str, text_language: str = DEFAULT_
     audio_segments = []
     parts = text.split(BANG)
     for i, part in enumerate(parts):
-        if part.strip():
+        # ★纯标点片段**不送合成**（切口癖后留下的「——！」这类）：
+        #   白跑一次 HTTP，拿回来的还会是一段怪音频。
+        if part.strip() and not _is_punct_only(part):
             tmp = synthesize_to_file(role_key, part, text_language, target_rms=target_rms)
             if tmp:
                 seg, sr = _read_wav_mono(tmp)

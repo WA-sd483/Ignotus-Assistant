@@ -264,10 +264,44 @@ check("zh_only：提示带字数区间（20~40 字，与平时的 21.5 字量级
       ai._MUTE_MODE_HINT)
 check("zh_only：提示显式禁止「因为省了日语就展开/罗列」",
       "不要因为省掉日语就把内容展开" in ai._MUTE_MODE_HINT, ai._MUTE_MODE_HINT)
-check("zh_only：这条字数要求**只**出现在静音提示里（人设必须保持不限长）",
+check("zh_only：人设里**没有**字数上限（长度口径只活在**临时 system 提示**里）",
       "字以内" not in ai._MUTE_MODE_HINT and "字以内" not in ai._build_messages(
           "PERSONA", [], "你好")[0]["content"],
       ai._MUTE_MODE_HINT)
+
+# ---- 分段回复（`split_reply`，2026-10-08 第十七批 `rev61`）----
+# ★与静音提示同类：**临时 system、绝不进人设**；开关关着时一个字符都不加（默认行为逐位不变）。
+# ★为什么「分不分 / 分几段」交给模型：截点虽只落在句子边界，但「该选哪几个边界」是语用判断
+#   （`愛麗絲要出發了。請祝愛麗絲好運` 不切、`那個，其實` 却独立成条），程序判不出来。
+_msgs_split = ai._build_messages("PERSONA", [], "你好", split_reply=True)
+check("split_reply：追加「允许分几步说」的 system 提示",
+      any(m["role"] == "system" and "[分段回复]" in m["content"] for m in _msgs_split),
+      str(_msgs_split))
+check("split_reply：提示要求「按换行分成 1~3 段」且两种语言**段数与顺序一一对应**",
+      "按换行分成 1~3 段" in ai._SPLIT_REPLY_HINT
+      and "一一对应" in ai._SPLIT_REPLY_HINT, ai._SPLIT_REPLY_HINT)
+check("split_reply：提示带「不要为了分条而分条」的克制口径（否则每句都变成一条）",
+      "不要为了分条而分条" in ai._SPLIT_REPLY_HINT, ai._SPLIT_REPLY_HINT)
+check("★split_reply **默认关**：不追加该提示（与改动前逐位一致）",
+      not any("[分段回复]" in m.get("content", "") for m in _msgs_plain)
+      and not any("[分段回复]" in m.get("content", "")
+                  for m in ai._build_messages("PERSONA", [], "你好", split_reply=False)))
+# ★★2026-10-08 第二十批 `rev64`：用户真机报「开了分段回复后，输出的中文总字数明显超出 40 字」
+# ⇒ 这条提示**必须**带总长度约束（与静音提示同一档：平时 20 字上下、最多 40 字）；而
+# 「人设不限长」这条不变式没变 —— 长度口径只活在**临时 system 提示**里，persona 一个字不加。
+check("★★split_reply：提示带**总长度**约束（分段不改变长度：中文整轮 ≤ 40 字）",
+      "不超过 40 字" in ai._SPLIT_REPLY_HINT and "总长度不变" in ai._SPLIT_REPLY_HINT,
+      ai._SPLIT_REPLY_HINT)
+check("★★split_reply：显式禁止「因为能分几段就把话变多」",
+      "不要因为能分几段就把话变多" in ai._SPLIT_REPLY_HINT, ai._SPLIT_REPLY_HINT)
+check("★split_reply 与人设解耦：长度口径**不进人设**（persona 一个字不加）",
+      "40" not in ai._build_messages("PERSONA", [], "你好")[0]["content"]
+      and "字以内" not in ai._build_messages("PERSONA", [], "你好")[0]["content"])
+check("★两个开关各自独立：静音 + 分段都开时，两条 system **都在**（顺序：分段在前）",
+      [(("静音模式" in m["content"]), ("[分段回复]" in m["content"]))
+       for m in ai._build_messages("PERSONA", [], "你好", zh_only=True, split_reply=True)
+       if m["role"] == "system"] == [(False, False), (False, True), (True, False)],
+      str(ai._build_messages("PERSONA", [], "你好", zh_only=True, split_reply=True)))
 
 # 请求层：只回中文的模型回复要被正常接受，且**只请求一次**（重试会白烧两次 API）
 _mute_calls = {"n": 0}
@@ -418,7 +452,8 @@ class _StreamClient:
         self.chat.completions = _StreamCompletions(text, finish, sink, on_char)
 
 
-def run_stream(text, finish="stop", events=None, on_char=None, zh_only=False):
+def run_stream(text, finish="stop", events=None, on_char=None, zh_only=False,
+               split_reply=False):
     """跑一遍 chat_stream，返回 (结果, 事件列表, 请求参数)。events 可外部传入以便边跑边看。"""
     sink = []
     if events is None:
@@ -429,7 +464,7 @@ def run_stream(text, finish="stop", events=None, on_char=None, zh_only=False):
         out = ai.chat_stream({"api_key": "k", "base_url": "https://example.com/v1",
                               "model": "m"}, "p", [], "hi",
                              on_event=lambda k, p: events.append((k, p)),
-                             zh_only=zh_only)
+                             zh_only=zh_only, split_reply=split_reply)
     finally:
         ai.OpenAI = orig
     return out, events, sink
@@ -461,6 +496,21 @@ check("zh_only：请求里带上了「只输出中文」的 system 提示",
       any(m.get("role") == "system" and "只输出中文" in m.get("content", "")
           for m in sink[0].get("messages", [])), str(sink[:1]))
 
+# 分段回复开关在**流式**这条路上也必须把提示带进请求（否则「能分次」只是界面层的空话）
+out, ev, sink = run_stream("日语：おはよう。\n元気？|||中文：早上好。\n还好吗？",
+                           split_reply=True)
+check("split_reply：流式请求里带上了「允许分几步说」的 system 提示",
+      any(m.get("role") == "system" and "[分段回复]" in m.get("content", "")
+          for m in sink[0].get("messages", [])), str(sink[:1]))
+check("split_reply：带换行的日语段仍**整段一次**送出（不对着换行再切开）",
+      [p for k, p in ev if k == "ja"] == ["おはよう。\n元気？"], str(ev))
+check("split_reply：中文按原文整段交给界面（拆几条是界面层的事）",
+      ev[-1][1] == {"zh": "早上好。\n还好吗？", "ja": "おはよう。\n元気？"}, str(ev[-1]))
+check("★split_reply 默认关：流式请求里**没有**这条提示（默认路径逐位不变）",
+      not any("[分段回复]" in m.get("content", "")
+              for m in run_stream("日语：おはよう。|||中文：早上好。")[2][0]
+              .get("messages", [])))
+
 # 日语必须**一吐完就送**：日语段只占整条回复的前半，事件必须在那之前发出来，
 # 否则「合成与中文生成并行」就是空的（等于退回整段串行）。
 TEXT2 = "日语：おはよう。元気？|||中文：早上好。还好吗？"
@@ -475,11 +525,16 @@ def _on_char(i, _ch):
 
 
 run_stream(TEXT2, events=ev2, on_char=_on_char)
-check("日语在「分界符一出现」就送出（不是等整段回复写完）",
-      probe["ja_at"] is not None and probe["ja_at"] < len(TEXT2),
-      f"{probe} len={len(TEXT2)}")
-check("送出时刻落在整条回复的前 70%（确实提前了）",
-      probe["ja_at"] is not None and probe["ja_at"] <= len(TEXT2) * 0.7,
+# ★2026-10-08 第二十批 `rev64`：**流式**下「裸 `|||`」不再是分界判据（半截文本上判不准 ——
+# 那正是「初次唤醒只合成第一句」的成因，见 §2e 的逐字流式守卫）⇒ 送出时刻从「`|||` 那一格」
+# 挪到**紧随其后的「中文：」标签收齐那一刻**（人设格式里标签就贴着 `|||`，实际只晚几个字符；
+# 此后仍与中文段的生成**并行**合成）。⇒ 「早」按**标签刚收齐**那一格钉。
+_JA_AT_MAX = TEXT2.index("中文：") + 4      # 「中文：」最后一个字符的那次回调 + 1
+check("★rev64：日语在「`|||` + 紧随的『中文：』标签」收齐那一刻送出（不是等整段回复写完）",
+      probe["ja_at"] is not None and probe["ja_at"] <= _JA_AT_MAX,
+      f"{probe} len={len(TEXT2)} max={_JA_AT_MAX}")
+check("★rev64：送出时刻仍在整条回复的前 80%（合成与中文生成**并行**这条没丢）",
+      probe["ja_at"] is not None and probe["ja_at"] < len(TEXT2) * 0.8,
       f"{probe} len={len(TEXT2)}")
 
 # 模型没按人设、把中文写在前面：顺序要自动纠正，别把中文送进日语语音
@@ -514,6 +569,237 @@ out, ev, _ = run_stream("日语：おはよう。|||中文：早上好", finish=
 check("截断时不发 done（避免先写了记录、又回退重来）",
       all(k != "done" for k, _ in ev), str([k for k, _ in ev]))
 check("截断时 truncated 为 True", out.get("truncated") is True, str(out))
+
+
+# ========== 2e. ★rev63：模型把 ||| 写进**同一语言各段之间**，日语不许只剩前半句 ==========
+# 真机 bug「日语语音输出不完整」：`_SPLIT_REPLY_HINT` 让模型把同语言也分段写，模型实测会把
+# `|||` 写在**日语各段之间**；旧写法「第一个 `|||` 就是语言分界」会把后半句日语整段丢掉
+# （它还会漏进中文侧显示出来）。分界改看「**另一种语言的标签** / `|||` 后面是谁」。
+_JA2 = "おはよう。\n今日は何をしましょうか？"
+_ZH2 = "早上好。\n今天做点什么呢？"
+_SPLIT_SHAPES = {
+    "pipe_between_ja_lines":
+        "日语：おはよう。|||今日は何をしましょうか？|||中文：早上好。|||今天做点什么呢？",
+    "label_repeated_each_line":
+        "日语：おはよう。\n日语：今日は何をしましょうか？|||中文：早上好。\n中文：今天做点什么呢？",
+    "interleaved":
+        "日语：おはよう。|||中文：早上好。|||日语：今日は何をしましょうか？|||中文：今天做点什么呢？",
+    "zh_first_pipes":
+        "中文：早上好。|||今天做点什么呢？|||日语：おはよう。|||今日は何をしましょうか？",
+}
+for _name, _raw in _SPLIT_SHAPES.items():
+    _j2, _z2, _c2 = ai._stream_regions(_raw, ai.detect_order(_raw))
+    check(f"★rev63/{_name}：两段日语**都在**（不再只剩前半句）",
+          (_j2, _z2) == (_JA2, _ZH2), str((_j2, _z2)))
+    check(f"★rev63/{_name}：非流式解析与流式**同一条口径**",
+          ai._parse_zh_ja(_raw) == (_ZH2, _JA2), str(ai._parse_zh_ja(_raw)))
+_leftover = [(ai._stream_regions(_r, ai.detect_order(_r))[0],
+              ai._stream_regions(_r, ai.detect_order(_r))[1])
+             for _r in _SPLIT_SHAPES.values()]
+check("★rev63：`|||` 折成换行后**不留**竖线（竖线会显示到气泡里、也会被送进 TTS）",
+      not [x for x in _leftover if "|" in x[0] or "|" in x[1]], str(_leftover))
+check("★rev63：分段提示写死「||| 全篇只能出现一次」（模型照做的前提）",
+      "只能出现一次" in ai._SPLIT_REPLY_HINT, ai._SPLIT_REPLY_HINT)
+
+# ★★2026-10-08 第二十批 `rev64`：真机「**每次打开软件后的初次唤醒**，合成的语音只念了第一句」
+# —— 首次那轮的 history 是**空的**，模型最容易把 `|||` 写在**同一语言各段之间**；而逐字流式
+# （真机就是 1~4 字的小分块）下 `_lang_boundary` 那句「后面没有假名 ⇒ 这就是语言分界」是
+# **否定判据**，`after` 只到第一个汉字（`今`）时就被认成界 ⇒ 日语只剩前半句（界面却是对的）。
+# ⇒ 逐字喂进去，ja 事件也必须是**整段日语**。`interleaved` 形状**不在**这里测：交替写只有
+# 收尾的 `_reclaim_labeled_lines` 才认得出来，本批只留一条 WARNING（见 `main.py` / docs/02 §40）。
+for _name4, _raw4 in _SPLIT_SHAPES.items():
+    if _name4 == "interleaved":
+        continue
+    _o4, _e4, _ = run_stream(_raw4, split_reply=True)
+    _ja4 = [p for k, p in _e4 if k == "ja"]
+    check(f"★★rev64/逐字流式/{_name4}：ja 事件是**整段日语**（不只第一句）",
+          _ja4 == [_JA2], str(_ja4))
+    check(f"★★rev64/逐字流式/{_name4}：返回值与收尾解析同口径",
+          (_o4["zh"], _o4["ja"]) == (_ZH2, _JA2), str((_o4["zh"], _o4["ja"])))
+
+
+# ========== 2f. ★rev63：整条流没有日语 ⇒ 补一次非流式请求 ==========
+# 真机 bug「唤醒后输出的语音是中文」：模型没按人设吐日语时，旧代码直接改用**中文兜底
+# 合成**（用户听到的就是「角色用中文说话」）。现在改成先补一次非流式请求（`chat_once`
+# 自带「缺日语 ⇒ 附加格式要求重试」），补不到才落回中文兜底。
+_ONCE_OK = "日语：きょうはいいてんきですね。|||中文：今天天气不错呢。"
+_ONCE_CALL = {"n": 0, "calls": []}
+
+
+class _OnceMsg:
+    def __init__(self, c):
+        self.content = c
+        self.finish_reason = "stop"
+
+
+class _OnceResp:
+    def __init__(self, c):
+        self.choices = [type("Ch", (), {"message": _OnceMsg(c)})()]
+        self.usage = None
+
+
+class _TwoShapeClient:
+    """流式那条吐**中文**（模型违规）；非流式那条吐正确的双语。"""
+
+    def __init__(self, stream_text, once_text, sink):
+        self._stream_text, self._once_text, self._sink = stream_text, once_text, sink
+        self.chat = type("C", (), {"completions": self})()
+
+    def create(self, **kw):
+        self._sink.append(kw)
+        if kw.get("stream"):
+            return _FakeStream(self._stream_text, "stop", None)
+        return _OnceResp(self._once_text)
+
+
+def _run_two_shape(stream_text, once_text, **kw):
+    calls, events = [], []
+    orig = ai.OpenAI
+    ai.OpenAI = lambda **kw2: _TwoShapeClient(stream_text, once_text, calls)
+    try:
+        out = ai.chat_stream({"api_key": "k", "base_url": "https://example.com/v1",
+                              "model": "m"}, "p", [], "hi",
+                             on_event=lambda k, p: events.append((k, p)), **kw)
+    finally:
+        ai.OpenAI = orig
+    return out, events, calls
+
+
+out, ev, calls = _run_two_shape("今天天气不错呢。", _ONCE_OK)
+check("★rev63：整条流没有日语时，**补一次**请求（共 2 次，第二次不是流式）",
+      len(calls) == 2 and calls[0].get("stream") is True
+      and not calls[1].get("stream"), str([c.get("stream") for c in calls]))
+check("★rev63：补回来以后本轮**仍然有日语**（语音不会是中文），ja 事件在 done 之前",
+      out["ja"] == "きょうはいいてんきですね。"
+      and [k for k, _ in ev] == ["ja", "done"], str((out, ev)))
+check("★rev63：补请求时带的是**同一份**上下文（messages 与会话历史同源）",
+      calls[1].get("messages") == calls[0].get("messages"), "两次请求的上下文不一致")
+out, ev, calls = _run_two_shape("今天天气不错呢。", _ONCE_OK, zh_only=True)
+check("★rev63：静音模式（zh_only）**不**补请求（本来就只要中文，别白烧 API）",
+      len(calls) == 1 and out["ja"] == "" and out["zh"] == "今天天气不错呢。",
+      str((len(calls), out)))
+out, ev, calls = _run_two_shape("日语：おはよう。|||中文：早上好。", _ONCE_OK)
+check("★rev63：**本来就有日语**时不补请求（默认路径逐位不变）",
+      len(calls) == 1 and out["ja"] == "おはよう。", str((len(calls), out)))
+
+
+# ========== 2g. ★rev65：日语语言闸门 + 最多补两次（共三次输出） ==========
+# 真机 bug「合成出的语音没有实际意义（不是日语）」：模型把**中文**写进「日语：」那一槽，
+# 而旧放行判据是「有平假名 **或** 段首写着『日语：』」—— 标签是模型自己写的 ⇒ 写了就一定
+# 放行 ⇒ 整句中文被送进日语克隆 TTS（只合成出 1.18s 怪音）。
+# `rev65` 把放行判据收成**只看文本本身**（`ai.ja_usable`）；拦下后补请求
+# （`_JA_RETRY_LIMIT` 次 ⇒ 加上最初那次共 **三次输出**），三次仍拿不到合规日语就
+# `ja=""`（**不出声**，界面提示由 `main.py` 给）。详见 `docs/02` §41。
+
+# ---- 2g.1 `ja_usable`：三处共用的唯一判据（ai / main / tts）----
+check("★rev65：`_JA_SHORT_EXEMPT_CHARS` = 4（用户口径：短句豁免 ≤4 字）",
+      ai._JA_SHORT_EXEMPT_CHARS == 4, str(ai._JA_SHORT_EXEMPT_CHARS))
+check("★rev65：有平假名 ⇒ 合规日语（正常路径一位不变）",
+      ai.ja_usable("おはよう。") and ai.ja_usable("はい、そうです！"),
+      "有平假名却被判不合规")
+check("★rev65：≤4 字豁免（「はい！」「アリス」这种短到不可能是一句中文的）",
+      all(ai.ja_usable(x) for x in ("はい！", "アリス", "え？", "アイス")),
+      "短句豁免失效")
+check("★rev65：5 字以上、无平假名的一律拒（整句中文 / 长片假名都拒）",
+      not any(ai.ja_usable(x) for x in (
+          "爱丽丝喜欢和老师一起玩的游戏哦。",   # 真机被误送进 TTS 的就是这种
+          "今天天气不错呢。",
+          "ビリビリピクシブ")),   # 长片假名（无平假名）同样拒
+      "长中文被误放行")
+check("★rev65：空串 / 纯空白 ⇒ 不合规（别把空串当短句放过）",
+      not ai.ja_usable("") and not ai.ja_usable("  \n  "), "空串被放行")
+
+_ZH_IN_JA_SLOT = ("日语：爱丽丝喜欢和老师一起玩的游戏哦。今天也很开心呢。"
+                  "|||中文：爱丽丝喜欢和老师一起玩的游戏哦。今天也很开心呢。")
+_out_g, _ev_g, _ = run_stream(_ZH_IN_JA_SLOT)
+check("★rev65：**中文写进日语槽** ⇒ 流体不发 ja 事件（中文到不了日语 TTS）",
+      [k for k, _ in _ev_g if k == "ja"] == [], str(_ev_g))
+check("★rev65：拿不到合规日语 ⇒ 本轮 `ja` 置空（只显示中文，不出声）",
+      _out_g["ja"] == "" and _ev_g[-1][1]["ja"] == "" and bool(_ev_g[-1][1]["zh"]),
+      str((_out_g, _ev_g[-1])))
+
+# ---- 2g.2 `_JA_RETRY_LIMIT`：最初 1 次 + 补 2 次 = 共三次输出 ----
+check("★rev65：`_JA_RETRY_LIMIT` = 2", ai._JA_RETRY_LIMIT == 2, str(ai._JA_RETRY_LIMIT))
+
+import logging as _logging  # noqa: E402
+
+_once8 = {"calls": [], "logs": []}
+
+
+def _stub_ok(_api, _persona, _history, _user_text, **kw):
+    _once8["calls"].append(1)
+    return {"zh": "今天天气不错呢。", "ja": "きょうはいいてんきですね。"}
+
+
+def _stub_second(_api, _persona, _history, _user_text, **kw):
+    _once8["calls"].append(1)
+    if len(_once8["calls"]) < 2:
+        return {"zh": "今天天气不错呢。", "ja": ""}
+    return {"zh": "今天天气不错呢。", "ja": "きょうはいいてんきですね。"}
+
+
+def _stub_never(_api, _persona, _history, _user_text, **kw):
+    _once8["calls"].append(1)
+    return {"zh": "今天天气不错呢。", "ja": ""}
+
+
+def _stub_boom(_api, _persona, _history, _user_text, **kw):
+    _once8["calls"].append(1)
+    raise RuntimeError("网络断了")
+
+
+class _Cap8(_logging.Handler):
+    def emit(self, rec):
+        _once8["logs"].append(rec.getMessage())
+
+
+_cap8 = _Cap8()
+_o_once8 = ai.chat_once
+ai.LOG.addHandler(_cap8)
+try:
+    ai.chat_once = _stub_ok
+    _o1, _e1, _ = run_stream("今天天气不错呢。")
+    _n1 = len(_once8["calls"])
+
+    _once8["calls"].clear()
+    ai.chat_once = _stub_second
+    _o2, _e2, _ = run_stream("今天天气不错呢。")
+    _n2 = len(_once8["calls"])
+
+    _once8["calls"].clear()
+    _once8["logs"].clear()
+    ai.chat_once = _stub_never
+    _o3, _e3, _ = run_stream("今天天气不错呢。")
+    _n3 = len(_once8["calls"])
+    _log3 = list(_once8["logs"])
+
+    _once8["calls"].clear()
+    _once8["logs"].clear()
+    ai.chat_once = _stub_boom
+    _o4, _e4, _ = run_stream("今天天气不错呢。")
+    _n4 = len(_once8["calls"])
+    _log4 = list(_once8["logs"])
+finally:
+    ai.chat_once = _o_once8
+    ai.LOG.removeHandler(_cap8)
+
+check("★rev65：第一次补请求就拿回日语 ⇒ 采纳成对结果、发 ja 事件（只补一次）",
+      _n1 == 1 and _o1["ja"] == "きょうはいいてんきですね。"
+      and [k for k, _ in _e1] == ["ja", "done"], str((_n1, _o1, _e1)))
+check("★rev65：第二次补请求才拿回日语 ⇒ 仍然出声（「最多两次」是上限，不是只补一次）",
+      _n2 == 2 and _o2["ja"] == "きょうはいいてんきですね。"
+      and [k for k, _ in _e2] == ["ja", "done"], str((_n2, _o2, _e2)))
+check("★rev65：两次都拿不到 ⇒ 恰好补 `_JA_RETRY_LIMIT`(=2) 次就停、ja 置空、中文照常出",
+      _n3 == ai._JA_RETRY_LIMIT == 2 and _o3["ja"] == ""
+      and _o3["zh"] == "今天天气不错呢。" and [k for k, _ in _e3] == ["done"],
+      str((_n3, _o3, _e3)))
+check("★rev65：三次都失败要留一条 WARNING（真机可查）",
+      any("三次输出都没有合规日语" in m for m in _log3), str(_log3))
+check("★rev65：补请求抛异常（网络 / 额度）不吞掉中文，也照样补满两次",
+      _n4 == 2 and _o4["zh"] == "今天天气不错呢。" and _o4["ja"] == "",
+      str((_n4, _o4)))
+check("★rev65：补请求失败也要留痕（别静默）",
+      any("补请求失败" in m for m in _log4), str(_log4))
 
 
 # ========== 3. ApiPanel：添加 / 编辑 / 切换 ==========

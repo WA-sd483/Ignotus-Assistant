@@ -97,7 +97,7 @@ REPLY_JA = "はい！"
 
 
 def _fake_chat_stream(api, persona, history, user_text, action_result=None,
-                      on_event=None, zh_only=False):
+                      on_event=None, zh_only=False, split_reply=False):
     CALLS["stream"] += 1
     # ★`rewake` 模式：先把「想」这一步拖住 —— 这 1 秒里 `listening["active"]` 是 False，
     #   正是「醒着但不在聆听」那个窗口（脚本要在这个窗口里再喊一次唤醒词）。
@@ -112,7 +112,8 @@ def _fake_chat_stream(api, persona, history, user_text, action_result=None,
     return {"zh": REPLY_ZH, "ja": REPLY_JA, "truncated": False}
 
 
-def _fake_chat_once(api, persona, history, user_text, action_result=None, zh_only=False):
+def _fake_chat_once(api, persona, history, user_text, action_result=None, zh_only=False,
+                    split_reply=False):
     CALLS["once"] += 1
     return {"zh": REPLY_ZH, "ja": REPLY_JA}
 

@@ -30,9 +30,29 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QScrollBar,
     QSizePolicy,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
+
+# 「分次输出」的纯函数（触发判据 / 拆显示 / 间隔）——见 app/split_reply.py 的模块 docstring。
+from .split_reply import display_segments as _split_display_segments
+from .split_reply import enabled as _split_reply_enabled
+from .split_reply import segment_avatar as _segment_avatar
+
+
+def display_segments(cfg, text):
+    """一条回复 ⇒ 界面要显示的若干条气泡文案（**唯一入口**，2026-10-08 第十七批 `rev61`）。
+
+    - 「分段回复」开关**关**着 ⇒ 整条一段（只去段末句号），等于这功能不存在；
+    - **开**着 ⇒ **按句子**分段（句数达阈值；`。` `？` `！` `？！` `……` 处断，以关联词
+      开头的那句并进上一句）＋ 口癖切出独立一条，段数上限 3。
+    （★2026-10-08 第十八批 `rev62`：原先是「按换行分段」。）
+
+    ★实时显示（`main.py`）与历史重建（`MainWindow._load_chat_history`）**都必须走它** ——
+    两边各写一份读法，切页 / 换角色后同一句话就会变样。
+    """
+    return _split_display_segments(text, split_on=_split_reply_enabled(cfg))
 
 # Qt 的 QWIDGETSIZE_MAX（PySide6 未导出该常量）：setMaximumHeight 用它表示「不限制」
 MAX_WIDGET_H = 16777215
@@ -6225,6 +6245,17 @@ class GeneralPanel(_MessagePanel, QWidget):
             on_toggle=self._toggle_mute_mode,
             flat=True,
         ))
+        # 分段回复（2026-10-08，第十七批 `rev61`）：开着 = 允许把一条回复分几次吐出来
+        # （模型侧按换行分段 + 显示层拆成多条气泡 + 音频按段插停顿）。
+        # ★位置是用户点名的「模式切换第 2 条」：静音模式之后、patpat 之前。
+        # ★落盘的偏好（与静音同一套）；关掉 = 完全走改动前的整段路径（含口癖也不拆）。
+        self._split_row = card.add_row(_SettingToggleRow(
+            "分段回复",
+            hint="",
+            enabled=bool(self._general().get("split_reply", False)),
+            on_toggle=self._toggle_split_reply,
+            flat=True,
+        ))
         # patpat 模式（2026-09-20）：左键点贴图摸一下她。与静音模式同一套写法（只同步这一行、
         # 不整页重建），但★**不是同一份记忆**：静音已在 2026-09-29 改成落盘，patpat 仍是纯运行时。
         # **不做素材门禁**：`pet/patpat/` 缺图时也允许打开（用户口径「可直接打开」）。
@@ -6358,6 +6389,27 @@ class GeneralPanel(_MessagePanel, QWidget):
         self._refresh_health(False)     # 静音开关也影响顶上那条「静音模式」提示
         self._msg("已开启静音模式：回复只输出中文，不再合成语音（已记住，重启后仍是开启）。"
                   if on else "已关闭静音模式：恢复日语语音。（已记住，重启后仍是关闭）")
+
+    def _toggle_split_reply(self):
+        """「分段回复」开关（滑块已经先切了视觉状态，这里只把它落到配置里）。
+
+        与静音模式**同一套写法与同一条记忆规则**：只同步这一行、不整页重建；落盘持久化
+        （用户 2026-10-08 拍板「与静音模式同类」，见方案 §10.2 #15）。
+        ★本开关**只管输出节奏**（分不分次、口癖拆不拆）：关掉就是「完全走改动前的整段路径」，
+          不会动任何人设 / 语音 / 历史口径，所以出问题能一键关。
+        """
+        row = getattr(self, "_split_row", None)
+        if row is None:
+            return
+        if row.is_locked():
+            return
+        on = bool(row.is_enabled())
+        self._general()["split_reply"] = on
+        save_config(self.cfg)
+        self._msg("已开启分段回复：回复可能分成几条依次出现（含桌宠气泡里的口癖）。"
+                  "（已记住，重启后仍是开启）"
+                  if on else
+                  "已关闭分段回复：回复恢复整段一次性显示。（已记住，重启后仍是关闭）")
 
     def _toggle_patpat_mode(self):
         """patpat 模式开关（滑块已经先切了视觉状态，这里只把它落到配置里）。
@@ -6811,6 +6863,9 @@ class ChatView(QWidget):
     AVATAR_GAP = 10        # 头像与气泡间距
     MIN_BUBBLE_W = 140     # 窗口极窄时的兜底，避免气泡被压成竖条
     BUBBLE_PAD_X = 14      # 气泡左右内边距（与 `_Bubble` 的 QSS padding 保持一致）
+    # ---- 「一条回复 = 一个组」的两个竖直间距（2026-10-08 第十八批 `rev62`，用户口径）----
+    ROW_GAP = 14           # 不同消息之间（`_rows_lay` 的行间距，保持现状）
+    GROUP_GAP = 6          # **同一条回复内**、后续气泡与上一个气泡的间距（缩短为 6px）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -6827,7 +6882,7 @@ class ChatView(QWidget):
         self._rows_lay = QVBoxLayout(self._container)
         # 左右外边距必须与 `ROW_MARGIN` 一致（气泡上限是按它算出来的）
         self._rows_lay.setContentsMargins(self.ROW_MARGIN, 20, self.ROW_MARGIN, 20)
-        self._rows_lay.setSpacing(14)
+        self._rows_lay.setSpacing(self.ROW_GAP)
         self._rows_lay.addStretch(1)
         self._scroll.setWidget(self._container)
         lay.addWidget(self._scroll)
@@ -6838,6 +6893,11 @@ class ChatView(QWidget):
         sb.rangeChanged.connect(self._on_range_changed)
         # 加载角色头像缓存
         self._avatar_cache = {}
+        # 当前「角色回复组」（一条回复的 N 段共用一个组行）——见 `begin_reply_group`。
+        # 任何**不属于这一组**的新行（用户消息 / 系统消息 / 思考提示 / 清空）都会把它置 None，
+        # 免得一条迟到的 `add_segment` 挂到上一条回复的组里去。
+        self._reply_group = None
+        self._line_pad_cache = None   # 惰性取一次 Qt 的默认布局外边距，见 `_line_pad`
         # 量「自然单行宽」用：**不换行**的同款标签，它的 sizeHint 就是单行总宽（含内边距）。
         # 直接对气泡标签本身取 sizeHint 不行 —— 换行标签的 sizeHint 走 Qt 的「猜宽度」
         # 启发式（长文本只给 200px 上下），撑不到上限。
@@ -6901,15 +6961,16 @@ class ChatView(QWidget):
         return self._avatar_cache[role_key]
 
     def add_bubble(self, role: str, name: str, text: str, role_key: str = "") -> "_Bubble":
-        """role: 'user'(右) 或 'assistant'(左)；返回气泡控件。"""
+        """role: 'user'(右) 或 'assistant'(左)；返回气泡控件。
+
+        ★这是**单条**行的入口（用户消息 / 系统消息 / 独立一条的角色消息）。一条回复
+        分成 N 段时走 `begin_reply_group` + `add_segment`（组内的行间距与头像另有口径）。
+        """
+        self._reply_group = None      # 新的一行不属于任何组 ⇒ 把组关掉
         row = QHBoxLayout()
         row.setSpacing(self.AVATAR_GAP)  # 头像与气泡间留空隙
         if role == "assistant":
-            av = self.avatar(role_key) if role_key else _load_avatar("", self.AVATAR_W)
-            av_lbl = QLabel()
-            av_lbl.setPixmap(av)
-            av_lbl.setFixedSize(self.AVATAR_W, self.AVATAR_W)
-            row.addWidget(av_lbl, 0, Qt.AlignTop)
+            row.addWidget(self._avatar_label(role_key), 0, Qt.AlignTop)
             bubble = _Bubble(text, role="assistant")
             self._fit_bubble(bubble)   # 定宽后再进布局，第一遍 layout 就是对的
             row.addWidget(bubble, 0, Qt.AlignTop)
@@ -6923,6 +6984,112 @@ class ChatView(QWidget):
         self._append_row(self._wrap(row))
         return bubble
 
+    def _avatar_label(self, role_key: str) -> QLabel:
+        """头像那一格（固定 `AVATAR_W` 见方，调用方按顶部对齐摆）。"""
+        lbl = QLabel()
+        lbl.setPixmap(self.avatar(role_key) if role_key else _load_avatar("", self.AVATAR_W))
+        lbl.setFixedSize(self.AVATAR_W, self.AVATAR_W)
+        return lbl
+
+    # ---- 角色回复的「组」：一条回复的 N 段共用一个行（2026-10-08 第十八批 `rev62`）----
+    # ★为什么做成一个组、而不是每段各插一行：`_rows_lay` 只有**一个**全局 spacing，没法
+    #   「上一行 14px、这一行 6px」；把同一条回复装进一个组、组内自己排（VBox spacing 0 +
+    #   显式 `addSpacing`）才精确到像素（用户口径：组内 6px，带头像的那行保持原间距）。
+    # ★不带头像的段用**等宽占位**（`addSpacing(AVATAR_W + AVATAR_GAP)`）顶出头像那一列 ⇒
+    #   气泡左边缘与带头像的那些**严丝合缝对齐**（用户口径「注意气泡左侧要对齐」）。
+    def _line_pad(self) -> tuple[int, int]:
+        """Qt 给「装进 widget 的布局」的**默认外边距** `(横向, 纵向)`（本机 9 / 9）。
+
+        `add_bubble` 那些**单条行**用的就是这个默认值（没人显式设过），组内的行必须复用它
+        —— 不然组里的气泡会比单条行偏左 / 偏上几个像素。
+
+        ★★**不能**建个临时 widget 去 `layout().contentsMargins()` 读：那个值**取决于父窗口**
+          （实测：主窗口里的控件 9，没有父的裸控件 11）—— 建临时控件读到的 11 会让每条
+          气泡偏右 2px、组首尾各多 2px。`pixelMetric` 就是 `QLayout` 内部算这个默认值的
+          同一调用（传 `self` ⇒ 与真行同一个上下文），所以这里直接问它。
+        """
+        if self._line_pad_cache is None:
+            st = self.style()
+            self._line_pad_cache = (
+                st.pixelMetric(QStyle.PM_LayoutLeftMargin, None, self),
+                st.pixelMetric(QStyle.PM_LayoutTopMargin, None, self),
+            )
+        return self._line_pad_cache
+
+    def begin_reply_group(self, role_key: str, name: str, text: str) -> "_Bubble":
+        """建出**一条角色回复**的组（第 1 段，恒带头像），返回第 1 段的气泡。"""
+        self._reply_group = None
+        col = QVBoxLayout()
+        # 组内行的**竖直**外边距被清零了（见 `_seg_line_holder`），所以首尾各补一个
+        # `_line_pad()` ⇒ 组与上下两条消息的间距跟**单条行**完全一样（14 + 9 = 23）。
+        _pad_v = self._line_pad()[1]
+        col.setContentsMargins(0, _pad_v, 0, _pad_v)
+        col.setSpacing(0)          # 组内间距**全部**由 `_add_seg_to_col` 显式给（6 / 14）
+        bubble = self._add_seg_to_col(col, role_key, text, first=True)
+        self._append_row(self._wrap(col))
+        self._reply_group = {"col": col, "role_key": role_key}
+        return bubble
+
+    def add_segment(self, role_key: str, name: str, text: str):
+        """分次输出：把**下一段**并进当前这条回复的组里（组不在 ⇒ 退化成另起一组）。
+
+        带不带头像、间距多少，全由 `split_reply.segment_avatar` 这一个纯函数说了算 ——
+        实时显示与历史重建（`_load_chat_history`）走的是同一份判据，切页后长得一模一样。
+        """
+        if not str(text or "").strip():
+            return None
+        group = self._reply_group
+        if group is None:
+            return self.begin_reply_group(role_key, name, text)
+        return self._add_seg_to_col(group["col"], role_key, text, first=False)
+
+    def _seg_line_holder(self, line: QHBoxLayout) -> QWidget:
+        """把组内一行的 HBox 装进透明容器，并把**竖直**外边距清 0。
+
+        ★为什么只清竖直：横向那 9px 是**单条行**（`add_bubble`）气泡 x 的来历，组内的行必须
+        与它同一个 x；竖直那 9px 会混进组内的 6px 间距里（不清 ⇒ 实测「6px」量出来 25px），
+        所以竖向间距**全部**交给 `_add_seg_to_col` 的 `addSpacing` 管。
+        """
+        line.setContentsMargins(self._line_pad()[0], 0, self._line_pad()[0], 0)
+        return self._wrap(line)
+
+    def _avatar_row_gap(self) -> int:
+        """**带头像**的那一行与上一行的间距 = **现有的**行间距（用户口径「保持现有间隔」）。
+
+        = `ROW_GAP`(14) + 行内**默认外边距**的上下两个（本机 9×2）= **32**，也就是
+        「单条消息与单条消息之间」眼睛看到的那段距离（实测 `base_gap == 32`）。
+        ★组内的行把竖直外边距清零了（见 `_seg_line_holder`），所以这里必须**显式补**回来；
+          不补的话，中间那条短句会比「两条消息之间」近 18px（看着像被挤在一起）。
+        ★组**第 1 行**不用它：那一行的 32 由「`_rows_lay` spacing 14 + 组首/上一行尾的
+          两个 `pad`」自然给出来，再加一次就成了 64。
+        """
+        return self.ROW_GAP + 2 * self._line_pad()[1]
+
+    def _add_seg_to_col(self, col, role_key: str, text: str, *, first: bool) -> "_Bubble":
+        """组内加**一行**：`[头像或等宽占位][gap][气泡][stretch]`，并补上它上面的间距。
+
+        间距：带头像的那一行 = `_avatar_row_gap()`（= 现有的行间距 32），其余 `GROUP_GAP`(6)。
+        ★第 1 行**不加**间距 —— 组与上一条消息之间的 32 由 `_rows_lay` 的 spacing 与组首尾
+        的 `pad` 给出来，这里再加一次会翻倍。
+        """
+        avatar = _segment_avatar(text, first=first)
+        if not first:
+            col.addSpacing(self._avatar_row_gap() if avatar else self.GROUP_GAP)
+        line = QHBoxLayout()
+        line.setSpacing(self.AVATAR_GAP)   # 与 `add_bubble` 同款：头像与气泡间留空隙
+        if avatar:
+            line.addWidget(self._avatar_label(role_key), 0, Qt.AlignTop)
+        else:
+            # ★占位要含 `AVATAR_GAP`：Qt **不会**在显式 `addSpacing` 与下一项之间再加
+            #   layout spacing（实测：只占 `AVATAR_W` ⇒ 气泡跑到 45，比带头像那行少 10px）。
+            line.addSpacing(self.AVATAR_W + self.AVATAR_GAP)
+        bubble = _Bubble(text, role="assistant")
+        self._fit_bubble(bubble)            # 定宽后再进布局，第一遍 layout 就是对的
+        line.addWidget(bubble, 0, Qt.AlignTop)
+        line.addStretch(1)                  # 右侧占满，气泡紧贴文字
+        col.addWidget(self._seg_line_holder(line), 0, Qt.AlignLeft)
+        return bubble
+
     def add_system(self, text: str, link_text: str = "", on_link=None):
         """居中灰字系统消息。
 
@@ -6933,6 +7100,7 @@ class ChatView(QWidget):
         ★★别让正文自己带 HTML：`text` / `link_text` 都过 `html.escape`，否则用户可控的
           目录名里一个 `<` 就能把这条消息渲染乱（QLabel 认富文本）。
         """
+        self._reply_group = None      # 系统消息不属于任何回复组
         row = QHBoxLayout()
         body = html.escape(str(text))
         has_link = bool(link_text) and on_link is not None
@@ -6970,13 +7138,10 @@ class ChatView(QWidget):
     def show_thinking(self, name: str, role_key: str = ""):
         """显示「头像 + 灰色气泡『xxx 正在思考...』」（AI 思考/合成期间）。"""
         self.hide_thinking()
+        self._reply_group = None      # 「正在思考」不属于任何回复组
         row = QHBoxLayout()
         row.setSpacing(self.AVATAR_GAP)
-        av = self.avatar(role_key) if role_key else _load_avatar("", self.AVATAR_W)
-        av_lbl = QLabel()
-        av_lbl.setPixmap(av)
-        av_lbl.setFixedSize(self.AVATAR_W, self.AVATAR_W)
-        row.addWidget(av_lbl, 0, Qt.AlignTop)
+        row.addWidget(self._avatar_label(role_key), 0, Qt.AlignTop)
         bubble = _Bubble(f"{name} 正在思考...", role="assistant", dim=True)
         self._fit_bubble(bubble)
         row.addWidget(bubble, 0, Qt.AlignTop)
@@ -7042,6 +7207,7 @@ class ChatView(QWidget):
 
     def clear(self):
         # 移除所有气泡行（保留最后的 stretch）
+        self._reply_group = None      # 组就在这些行里，一起没了（引用必须同步清掉）
         while self._rows_lay.count() > 1:
             item = self._rows_lay.takeAt(0)
             w = item.widget()
@@ -8804,14 +8970,32 @@ class MainWindow(QWidget):
         self._chat_view.add_system(text)
 
     def add_assistant_message(self, role_key: str, name: str, text: str):
-        """AI 回复气泡（角色头像 + 气泡，靠左）。整条一次性给出，并落进聊天记录。"""
-        self._chat_view.add_bubble("assistant", name, text, role_key=role_key)
+        """AI 回复气泡（角色头像 + 气泡，靠左）。**整条**一次性给出，并落进聊天记录。"""
+        self._chat_view.begin_reply_group(role_key, name, text)
         self._save_chat_message(role_key, "assistant", text)
 
     # ---- 回复气泡：**一次性**出现（文字与声音同刻）----
+    # ★★2026-10-08（第十七批 `rev61`）起这条不变式**改了**（方案 §13.4 点名作废并改写）：
+    #   「分段回复」开着且这一轮触发了分次时，一条回复会有 **N 个气泡**，按节奏陆续出现
+    #   （见 `main.py` 的分次调度）；**聊天记录里仍然只存一条**（`finish_assistant_message`
+    #   收的是完整原文），切页重建时由 `display_segments` 拆回同样的 N 条。
+    #   开关关着时与改动前**逐位一致**（一次建一条、一次写完整文字）。
+    def display_segments(self, text: str):
+        """这条回复在界面上要显示成几条（**与历史重建共用同一个纯函数**）。"""
+        return display_segments(self.cfg, text)
+
     def begin_assistant_message(self, role_key: str, name: str, text: str):
-        """建出这条回复的气泡（此时中文已经吐完，写进去的就是完整文本）。"""
-        self._chat_view.add_bubble("assistant", name, text, role_key=role_key)
+        """建出这条回复的**组**（第 1 段恒带头像）。分次时后面几段用 `add_assistant_segment`。"""
+        self._chat_view.begin_reply_group(role_key, name, text)
+
+    def add_assistant_segment(self, role_key: str, name: str, text: str):
+        """分次输出：再冒一个同属这一轮的气泡（**只画，不落历史** —— 历史只存一条）。
+
+        ★头像与行间距的口径落在 `ChatView.add_segment` / `split_reply.segment_avatar`
+        （第 1 段与短句带头像、其余段等宽占位对齐、组内 6px）—— 这里只负责转交。
+        """
+        if (text or "").strip():
+            self._chat_view.add_segment(role_key, name, text)
 
     def finish_assistant_message(self, role_key: str, text: str):
         """回复结束：把最终中文落进聊天记录。"""
@@ -9004,7 +9188,16 @@ class MainWindow(QWidget):
         for m in hist:
             if m["role"] == "assistant":
                 role = self.cfg["roles"].get(self._current_role_key, {})
-                self._chat_view.add_bubble("assistant", role.get("name", ""), m["text"], role_key=self._current_role_key)
+                # ★必须走**同一个**拆显示纯函数（`display_segments`）：实时显示时怎么拆，
+                #   这里就怎么还原 —— 否则切页 / 换角色后同一句话会变样（方案 §13.2 #3）。
+                #   头像 / 组内间距同理：**同一个组**（`begin_reply_group` + `add_segment`，
+                #   判据是 `split_reply.segment_avatar`）⇒ 重建出来与实时显示一模一样。
+                _name = role.get("name", "")
+                for i, seg in enumerate(display_segments(self.cfg, m["text"])):
+                    if i == 0:
+                        self._chat_view.begin_reply_group(self._current_role_key, _name, seg)
+                    else:
+                        self._chat_view.add_segment(self._current_role_key, _name, seg)
             elif m["role"] == "user":
                 self._chat_view.add_bubble("user", "你", m["text"])
             else:

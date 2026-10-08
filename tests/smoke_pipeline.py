@@ -528,6 +528,338 @@ for _probe in sorted(_TESTS.glob("*_probe.py")):
         check(f"{_probe.name} 的 app.{_mod} 替身覆盖了 app 代码导入的全部名字",
               not _miss, f"缺 {_miss}")
 
+# ========== 11. 分次输出：触发判据 / 拆显示 / 间隔（纯函数）==========
+# 2026-10-08 第十七批 `rev61`。落地口径见仓库外 `new-proj/角色分次输出方案.md` §13（§14 是
+# 第十八批 `rev62` 的四条修订），实现全在 `app/split_reply.py`（纯函数，不碰 Qt / tts / 文件）。
+# ★这里全部**钉绝对值**：触发窗口（2 句 / 含短句抬到 3 句）、**按句子**分段、关联词合并、
+#   段末去句号、口癖显示写法、间隔上下限（静音模式 1.0s）、段数上限 —— 这些数字一旦被改动
+#   而没人发现，用户看到的就是「回复节奏变了」这种**肉眼不易复现**的回归（方案 §8.4）。
+print()
+print("== 11. 分次输出：触发判据 / 拆显示 / 间隔（纯函数）==")
+import random as _random  # noqa: E402
+
+from app import split_reply as sr  # noqa: E402
+
+# ---- 11.1 常量（钉绝对值：下游全是「常量 × 系数」，不钉住就成假绿）----
+check("触发窗口：普通 2 句、含短句 3 句；短句上限 4 字；段数上限 3",
+      (sr.NORMAL_MIN_SENTENCES, sr.SHORT_SENTENCE_MIN_SENTENCES,
+       sr.SHORT_SENTENCE_MAX, sr.MAX_SEGMENTS) == (2, 3, 4, 3),
+      str((sr.NORMAL_MIN_SENTENCES, sr.SHORT_SENTENCE_MIN_SENTENCES,
+           sr.SHORT_SENTENCE_MAX, sr.MAX_SEGMENTS)))
+check("间隔区间 = 0.30 ~ 0.70 秒（用户 2026-10-08 口径）",
+      (sr.PAUSE_MIN, sr.PAUSE_MAX) == (0.30, 0.70), str((sr.PAUSE_MIN, sr.PAUSE_MAX)))
+check("口癖的界面规范写法 = `邦邦卡邦——！`", sr.BANG_DISPLAY == "邦邦卡邦——！", sr.BANG_DISPLAY)
+check("★静音模式的固定间隔 = 1.0s（用户 2026-10-08 口径：间隔时间**全部**改成 1 秒）",
+      sr.MUTE_PAUSE_SECONDS == 1.0, str(sr.MUTE_PAUSE_SECONDS))
+
+# ---- 11.2 数句：★核心回归 —— 连续「……」只算一句（用 ai.split_sentences 会算两句）----
+from app.ai import split_sentences as _ai_split  # noqa: E402
+
+_ELL = "因為愛麗絲的行動，添了不少麻煩……"
+check("★省略号句：`……` 并作**一处**句末 ⇒ 1 句（旧的 `ai.split_sentences` 会切成 2 段）",
+      sr.count_sentences(_ELL) == 1 and len(_ai_split(_ELL)) == 2,
+      f"count={sr.count_sentences(_ELL)} ai_split={len(_ai_split(_ELL))}")
+check("`——` / 连写标点也并作一处（`邦邦卡邦——！` = 1 句）",
+      sr.count_sentences("邦邦卡邦——！") == 1, str(sr.count_sentences("邦邦卡邦——！")))
+check("句末没标点的那一小截也算一句（`好的，沒關係。謝謝老師` = 2 句）",
+      sr.count_sentences("好的，沒關係。謝謝老師") == 2)
+check("换行 = 模型自己划的分段边界，本身就是一个断句点",
+      sr.count_sentences("哇！\n老師\n是的") == 3, str(sr.count_sentences("哇！\n老師\n是的")))
+check("空文本 = 0 句", sr.count_sentences("") == 0 and sr.count_sentences("   ") == 0)
+
+# ---- 11.3 短句判定（1~4 字，**含标点**）----
+check("`哇！`(2) / `老師`(2) / `是的`(2) 都是短句", all(
+    sr.is_short_sentence(x) for x in ("哇！", "老師", "是的")), "1~4 字")
+check("`那個，其實`(5) 与 `好的，沒關係。`(7) **不是**短句",
+      not sr.is_short_sentence("那個，其實") and not sr.is_short_sentence("好的，沒關係。"))
+check("空片段不算短句（否则空行会把门槛抬起来）",
+      sr.is_short_sentence("") is False and sr.is_short_sentence("   ") is False)
+
+# ---- 11.4 触发门槛（≥2 句；含短句 ⇒ ≥3 句）----
+check("★含短句 ⇒ 门槛抬到 3 句（2 句**不**触发）",
+      sr.should_split("哇！老師知道和貓友好相處的方法嗎？") is False)
+check("★不含短句 ⇒ 2 句就触发",
+      sr.should_split("愛麗絲要出發了。請祝愛麗絲好運") is True)
+check("两句里有一句是短句 ⇒ 仍不触发（`老師` 是短句）",
+      sr.should_split("老師\n哇！") is False)
+check("三句且含短句 ⇒ 触发（三条短句）",
+      sr.should_split("哇！\n老師\n是的") is True)
+check("单句（无论多长）都不触发", sr.should_split(_ELL) is False)
+
+# ---- 11.5 拆显示：唯一真值（开关关 = 整段；开关开 = 按换行 + 口癖切出 + 上限 3）----
+check("开关**关**：整条一段（只去段末句号），换行也不拆",
+      sr.display_segments("邦邦卡邦——！\n升級了。", split_on=False) == ["邦邦卡邦——！\n升級了"])
+check("开关关：**不**切口癖（用户 2026-10-08 拍板：口癖的单独显示受本开关控制）",
+      sr.display_segments("邦邦卡邦——！升級了！", split_on=False) == ["邦邦卡邦——！升級了！"])
+check("开关开 + 未达阈值：归档为**一整段**（天然兼容旧行为）",
+      sr.display_segments("好的，沒關係。謝謝老師", split_on=True) == ["好的，沒關係。謝謝老師"])
+check("★开关开 + 达标：**按句子**切成 N 条（`。` 处断；换行只是**又一个**断句点）", sr.display_segments(
+    "日語一段。\n愛麗絲要出發了。\n請祝愛麗絲好運", split_on=True)
+    == ["日語一段", "愛麗絲要出發了", "請祝愛麗絲好運"])
+check("★同一行里的多个句子也各成一条（不再需要模型自己换行）", sr.display_segments(
+    "日語一段。愛麗絲要出發了！請祝愛麗絲好運？", split_on=True)
+    == ["日語一段", "愛麗絲要出發了！", "請祝愛麗絲好運？"])
+check("★★关联词：用户给的例子**逐字**验（`是……？还是……？` 不许被断开）", sr.display_segments(
+    "那个，今天要和老师做什么呢？是新任务吗？还是要一起玩游戏呢？", split_on=True)
+    == ["那个，今天要和老师做什么呢？", "是新任务吗？还是要一起玩游戏呢？"])
+check("关联词并起来时，上一句句末的标点**原样留着**（只在段末才去「。」）", sr.display_segments(
+    "今天去散步吧。或者在家玩遊戲？", split_on=True) == ["今天去散步吧。或者在家玩遊戲？"])
+check("关联词只认**句首**（句中的「还是」不算，照常各成一条）", sr.display_segments(
+    "好啊，愛麗絲知道了。愛麗絲還是想自己去。", split_on=True)
+    == ["好啊，愛麗絲知道了", "愛麗絲還是想自己去"])
+check("关联词表里的其它词同样并（`不然` / `但是`），表外的**不**并（普通句首）", sr.display_segments(
+    "先去散步吧。不然要遲到了。", split_on=True) == ["先去散步吧。不然要遲到了"]
+    and sr.display_segments("先去散步吧。但是要遲到了。", split_on=True)
+    == ["先去散步吧。但是要遲到了"]
+    and sr.display_segments("先去散步吧。要遲到了。", split_on=True)
+    == ["先去散步吧", "要遲到了"])
+check("★段末去句号：只吃「。」（「！」「？」「……」保留；4 句超上限 ⇒ 后两句并成最后一条）",
+      sr.display_segments("愛麗絲知道了。\n出發了！真的嗎……\n為什麼？", split_on=True)
+      == ["愛麗絲知道了", "出發了！", "真的嗎……為什麼？"])
+# ★★2026-10-08 第二十批 `rev64`（真机问题②：第三段里明显有两句、中间却连标点都没有）：
+# **cap 必须提到「去段末句号」之前** —— 以前先逐段去句号、再把溢出段拼进最后一段，被并进来的
+# 每一段在拼接前就已经没有「。」了（`那里有宝箱。爱丽丝很期待` ⇒ `那里有宝箱爱丽丝很期待`）。
+check("★★rev64：被并进最后一段的句子之间**标点不丢**（先 cap 再去段末句号）",
+      sr.display_segments(
+          "老师，爱丽丝想和你一起去冒险。今天天气很好呢。要不要去地下城？那里有宝箱。爱丽丝很期待。",
+          split_on=True)
+      == ["老师，爱丽丝想和你一起去冒险", "今天天气很好呢。要不要去地下城？",
+          "那里有宝箱。爱丽丝很期待"])
+check("★★rev64：段**中** / 段**间**的「。」保留、只有**段末**那个被去掉（同一份输入，5 句 ⇒ 3 段）",
+      sr.display_segments("一。\n二。\n三。\n四。\n五。", split_on=True) == ["一", "二", "三。四。五"])
+check("段**中**的句号保留（`好的，沒關係。謝謝老師`）",
+      sr.strip_end_period("好的，沒關係。謝謝老師") == "好的，沒關係。謝謝老師")
+check("★口癖切出独立一条 + 规范写法（`邦邦卡邦——！`）",
+      sr.display_segments("邦邦卡邦——！升級了！", split_on=True)
+      == ["邦邦卡邦——！", "升級了！"])
+check("★口癖**不受句数阈值约束**（2 句 + 含短句本该不拆，口癖照样独立）",
+      sr.should_split("邦邦卡邦——！升級了！") is False
+      and len(sr.display_segments("邦邦卡邦——！升級了！", split_on=True)) == 2)
+check("口癖只认**首段句首**那一次（句中 / 第二段里的不算 ⇒ 按句子分段后仍是 3 条，口癖留在原地）",
+      sr.display_segments("愛麗絲說邦邦卡邦——！老師知道了。\n愛麗絲出發了。", split_on=True)
+      == ["愛麗絲說邦邦卡邦——！", "老師知道了", "愛麗絲出發了"]
+      and sr.display_segments("老師知道了。\n邦邦卡邦——！升級了！", split_on=True)
+      == ["老師知道了", "邦邦卡邦——！", "升級了！"])
+check("★段数上限 3（多出来的并进最后一段，一字不丢）",
+      sr.cap_segments(["a", "b", "c", "d", "e"]) == ["a", "b", "cde"])
+check("上限在 `display_segments` 里真的生效（5 行 ⇒ 3 段）",
+      len(sr.display_segments("一。\n二。\n三。\n四。\n五。", split_on=True)) == 3)
+check("空白 / 空文本 ⇒ 空列表（调用方不必再造一个空气泡）",
+      sr.display_segments("", split_on=True) == []
+      and sr.display_segments("  \n ", split_on=True) == [])
+
+# ---- 11.6 间隔：字数插值 + 抖动，且**必在 [0.30, 0.70]** ----
+class _ConstRng:
+    """伪随机源：`uniform(a, b)` 恒返回给定值 —— 用它把**上下限钳位**单独测出来。"""
+
+    def __init__(self, v):
+        self.v = v
+
+    def uniform(self, a, b):
+        return self.v
+
+
+check("★1 字档 → 无抖动时贴插值线，抖到负数也压不过下限 0.30",
+      abs(sr.split_pause_seconds("嗯", rng=_ConstRng(0.0)) - (0.30 + 0.40 / 30)) < 1e-9
+      and sr.split_pause_seconds("嗯", rng=_ConstRng(-9.0)) == sr.PAUSE_MIN)
+check("★30 字及以上 → 贴着上限 0.70（抖到正数也顶不上去）",
+      sr.split_pause_seconds("あ" * 40, rng=_ConstRng(0.0)) == sr.PAUSE_MAX
+      and sr.split_pause_seconds("あ" * 40, rng=_ConstRng(9.0)) == sr.PAUSE_MAX)
+check("★间隔**随下一段字数单调不减**（同一次抖动对比：短段 < 长段）",
+      sr.split_pause_seconds("短句", rng=_random.Random(7))
+      < sr.split_pause_seconds("這是一句比較長的話，大概二十來個字左右吧。", rng=_random.Random(7)))
+check("「？」句尾多 0.08、「！」多 0.04（同长度、同抖动下比句号长）",
+      sr.split_pause_seconds("愛麗絲知道了？", rng=_random.Random(1))
+      > sr.split_pause_seconds("愛麗絲知道了。", rng=_random.Random(1))
+      and sr.split_pause_seconds("愛麗絲知道了！", rng=_random.Random(1))
+      > sr.split_pause_seconds("愛麗絲知道了。", rng=_random.Random(1)))
+_many = [sr.split_pause_seconds("あ" * n, rng=_random.Random(n)) for n in range(0, 41)]
+check("★随机取 41 个样本，全部落在 [0.30, 0.70]（含抖动后不许越界）",
+      all(sr.PAUSE_MIN <= v <= sr.PAUSE_MAX for v in _many),
+      str((min(_many), max(_many))))
+check("★**最后一段之后没有间隔**（N 段 ⇒ N-1 个间隔）",
+      len(sr.split_schedule(["一", "二", "三"], rng=_random.Random(0))) == 2
+      and sr.split_schedule(["只有一段"], rng=_random.Random(0)) == ()
+      and sr.split_schedule([], rng=_random.Random(0)) == ())
+check("★段数 ≥ 3 时间隔取**低端**（乘 0.85，抵掉总时长增长）",
+      abs(sr.split_schedule(["一", "二", "三"], rng=_random.Random(0))[0]
+          - round(sr.split_pause_seconds("二", rng=_random.Random(0)) * 0.85, 4)) < 1e-9)
+
+# ---- 11.7 音频切点占比：累计字数占比，N 段 ⇒ N-1 个值 ----
+check("★2 段各半 ⇒ 一个 0.5 的切点",
+      sr.segment_ratios(["aaaa", "bbbb"]) == (0.5,), str(sr.segment_ratios(["aaaa", "bbbb"])))
+check("口癖（7 字）+ 内容（4 字）⇒ 切点在 7/11",
+      abs(sr.segment_ratios(["邦邦卡邦——！", "升級了！"])[0] - 7 / 11) < 1e-9,
+      str(sr.segment_ratios(["邦邦卡邦——！", "升級了！"])))
+check("单段 / 空 ⇒ 没有切点（调用方据此不插静音）",
+      sr.segment_ratios(["一整段"]) == () and sr.segment_ratios([]) == ())
+check("空段按 1 字兜底（占比不许出现 0 长度段）",
+      sr.segment_ratios(["", "ab"]) == (1 / 3,), str(sr.segment_ratios(["", "ab"])))
+
+# ---- 11.8 开关读法：只认真正的 True（脏值一律当关）----
+check("`enabled()` 只认 `general.split_reply` 为真 bool",
+      sr.enabled({"general": {"split_reply": True}}) is True
+      and sr.enabled({"general": {"split_reply": False}}) is False
+      and sr.enabled({"general": {"split_reply": "yes"}}) is False
+      and sr.enabled({}) is False and sr.enabled(None) is False)
+
+# ========== 12. 分次输出：第十八批 `rev62` 四条修订（静音间隔 / 唤醒分次 / 组布局）==========
+# 用户 2026-10-08 四条口径：①唤醒招呼也要分次；②静音模式间隔**全部 1.0s**；
+# ③**按句子**分段 + 关联词并回同一条（第 11 节）；④界面：只有第 1 段（与中间短句）带头像、
+# 其余段**只气泡且左边缘对齐**、组内竖直间距 **6px**、带头像那行**保持现有间距**。
+print()
+print("== 12. 分次输出：rev62 四条修订（静音 1.0s / 唤醒也分次 / 组布局）==")
+
+# ---- 12.1 静音模式：间隔**全部** 1.0s（不插值、不抖动）----
+_mute2 = sr.split_schedule(["一", "二"], rng=_random.Random(5), mute=True)
+_mute3 = sr.split_schedule(["一", "二", "三"], rng=_random.Random(5), mute=True)
+_nomute3 = sr.split_schedule(["一", "二", "三"], rng=_random.Random(5))
+check("★静音模式：N 段 ⇒ N−1 个间隔，且**每个**都恰好 1.0s（不插值、不加抖动）",
+      _mute2 == (1.0,) and _mute3 == (1.0, 1.0)
+      and sr.split_schedule(["只有一段"], mute=True) == ()
+      and sr.split_schedule([], mute=True) == (),
+      f"{_mute2} / {_mute3}")
+check("★静音模式的固定间隔**比非静音的上限还长**（用户报：「分次输出的间隔有点太短了」）",
+      sr.MUTE_PAUSE_SECONDS > sr.PAUSE_MAX, f"{sr.MUTE_PAUSE_SECONDS} vs {sr.PAUSE_MAX}")
+check("静音模式走的是**同一个**常量 `MUTE_PAUSE_SECONDS`（调用方不许再写死一个数）",
+      _mute3[0] == sr.MUTE_PAUSE_SECONDS == 1.0, str(_mute3))
+check("非静音（正对照）：同一段结果与静音**不同**，且仍落在 [0.30, 0.70]",
+      _nomute3 != _mute3 and all(sr.PAUSE_MIN <= v <= sr.PAUSE_MAX for v in _nomute3),
+      f"{_nomute3} vs {_mute3}")
+
+# ---- 12.2 唤醒招呼也参与分次 + 两处间隔都按静音取（源码级守卫）----
+_main_src = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(
+    encoding="utf-8")
+_split_on_vals = [ast.unparse(n.value) for n in ast.walk(ast.parse(_main_src))
+                  if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "split_on" for t in n.targets)]
+check("★唤醒招呼也参与分次：`split_on` 里**不再**有 `greet_ui` 例外（只留「开关 + 非兜底」）",
+      len(_split_on_vals) == 1 and "greet_ui" not in _split_on_vals[0]
+      and "split_reply_enabled" in _split_on_vals[0] and "canned" in _split_on_vals[0],
+      str(_split_on_vals))
+_pause_calls = [ln.strip() for ln in _main_src.splitlines() if "split_pause_schedule(" in ln]
+# 界面计时器链那两处（`split_ui` / `_schedule_next_segment`）⇒ 必须带 `mute=`；
+# 音频那条路（`pauses=` 传给 `play_wav`）⇒ **不带**：它插进的是**真实语音**里的停顿（仍按
+# 字数插值），而静音模式 `synth()` 返回 None ⇒ 没有 wav ⇒ 那个分支根本不会执行。
+_display_pause_calls = [c for c in _pause_calls if not c.startswith("pauses=")]
+_audio_pause_calls = [c for c in _pause_calls if c.startswith("pauses=")]
+check("★界面计时器链的**每处**间隔都按静音模式取（`mute=mute_mode_on()`）—— 漏一处静音还是短的",
+      len(_display_pause_calls) >= 2
+      and all("mute=mute_mode_on()" in c for c in _display_pause_calls),
+      str(_pause_calls))
+check("★音频那条路（`play_wav(pauses=…)`）**不**带 mute：静音模式不合成、走不到；"
+      "真实语音里的停顿仍按字数插值",
+      len(_audio_pause_calls) == 1 and "mute=" not in _audio_pause_calls[0],
+      str(_audio_pause_calls))
+
+# ---- 12.3 组布局：头像规则 / 左对齐 / 组内 6px（真控件实测）----
+_SEG1 = "那個，其實愛麗絲有點想問老師一件事。"
+_SEG2 = "老師今天下午有空陪愛麗絲画画吗？"
+_SEG3 = "欸嘿！"
+_FULL2 = _SEG1 + _SEG2 + _SEG3
+_segs = sr.display_segments(_FULL2, split_on=True)
+check("★这一轮真的会分次：整段被切成 3 条（前两条不是短句、末条是 4 字短句）",
+      _segs == ["那個，其實愛麗絲有點想問老師一件事", _SEG2, _SEG3], str(_segs))
+
+
+def _settle(seconds=0.45):
+    """等「新行进入」动画（200ms）跑完 —— 间距要按**最终**位置量。"""
+    _t0 = time.time()
+    while time.time() - _t0 < seconds:
+        qapp.processEvents()
+        time.sleep(0.02)
+
+
+def _gx(b):
+    return b.mapTo(cv._container, QPoint(0, 0)).x()
+
+
+def _gap(upper, lower):
+    """`lower` 顶边与 `upper` 底边之间的竖直距离（像素实测，避开动画期）。"""
+    return (lower.mapTo(cv._container, QPoint(0, 0)).y()
+            - (upper.mapTo(cv._container, QPoint(0, 0)).y() + upper.height()))
+
+
+def _row_avatars(col):
+    """组内每一**行**的头像个数（`addSpacing` 的占位不是 widget —— 直接跳过）。"""
+    rows = []
+    for i in range(col.count()):
+        holder = col.itemAt(i).widget()
+        if holder is None:
+            continue
+        rows.append(len([w for w in holder.findChildren(gui.QLabel)
+                         if w.pixmap() is not None and not w.pixmap().isNull()]))
+    return rows
+
+
+check("★组内间距的绝对值：`GROUP_GAP == 6`（用户口径）；组间仍是 `ROW_GAP == 14`",
+      (cv.GROUP_GAP, cv.ROW_GAP) == (6, 14), f"{cv.GROUP_GAP} / {cv.ROW_GAP}")
+check("★「保持现有间隔」的实现 = `ROW_GAP` + 行外边距**上下两个**（钉住公式）",
+      cv._avatar_row_gap() == cv.ROW_GAP + 2 * cv._line_pad()[1]
+      and cv._avatar_row_gap() > cv.GROUP_GAP, str(cv._avatar_row_gap()))
+
+_ref1 = cv.add_bubble("assistant", "爱丽丝", "参考一：单条角色气泡。", role_key=role)
+_ref2 = cv.add_bubble("assistant", "爱丽丝", "参考二：单条角色气泡。", role_key=role)
+_b1 = cv.begin_reply_group(role, "爱丽丝", _segs[0])
+_col = cv._reply_group["col"]
+_b2 = cv.add_segment(role, "爱丽丝", _segs[1])
+_b3 = cv.add_segment(role, "爱丽丝", _segs[2])
+_settle()
+
+check("★组内第 1 段的气泡 x 与**单条**角色气泡完全相同（组没有把它整体右移）",
+      _gx(_b1) == _gx(_ref1), f"{_gx(_b1)} vs {_gx(_ref1)}")
+check("★不带头像的段，气泡左边缘仍与带头像那行**严丝合缝对齐**"
+      "（等宽占位；用户口径「气泡左侧要对齐」）",
+      _gx(_b1) == _gx(_b2) == _gx(_b3), f"{_gx(_b1)} / {_gx(_b2)} / {_gx(_b3)}")
+check("★组内**后续**气泡之间的竖直间距 = 6px（用户口径「竖直方向上的间隔缩短为 6px」）",
+      _gap(_b1, _b2) == cv.GROUP_GAP, f"{_gap(_b1, _b2)} vs {cv.GROUP_GAP}")
+check("★带头像的那一行保持**现有的**与上一行的间隔（= 两条单条消息之间的距离）",
+      abs(_gap(_b2, _b3) - _gap(_ref1, _ref2)) <= 1,
+      f"{_gap(_b2, _b3)} vs 单条 {_gap(_ref1, _ref2)}")
+check("★组与上一条消息的间距也是**现有的**行间距（组首尾各补一个默认外边距）",
+      abs(_gap(_ref2, _b1) - _gap(_ref1, _ref2)) <= 1,
+      f"{_gap(_ref2, _b1)} vs {_gap(_ref1, _ref2)}")
+check("★组内的行**竖向外边距已清零**（否则「6px」实测会被顶成 25px）、组内 spacing 0",
+      _col.contentsMargins().top() == cv._line_pad()[1]
+      and _col.contentsMargins().bottom() == cv._line_pad()[1]
+      and _col.spacing() == 0,
+      f"{_col.contentsMargins().top()} / {_col.spacing()}")
+check("★头像：第 1 段 + 中间那条**短句**带、其余段不带（`segment_avatar` 是唯一真值）",
+      _row_avatars(_col) == [1, 0, 1]
+      and sr.segment_avatar(_segs[0], first=True) is True
+      and sr.segment_avatar(_segs[1]) is False
+      and sr.segment_avatar(_segs[2]) is True
+      and sr.segment_avatar("   ", first=True) is False,
+      str(_row_avatars(_col)))
+
+_after = cv.add_bubble("assistant", "爱丽丝", "参考三：单条角色气泡。", role_key=role)
+check("★`add_bubble`（用户 / 系统 / 单条角色消息）会**关掉当前组**："
+      "迟到的 `add_segment` 不会挂到上一条回复的组里",
+      _after is not None and cv._reply_group is None)
+cv.add_segment(role, "爱丽丝", "隔壁组的第 1 段。")
+check("组不在时 `add_segment` **退化**成另起一组（新组的第 1 段恒带头像）",
+      cv._reply_group is not None and cv._reply_group["col"] is not _col
+      and _row_avatars(cv._reply_group["col"]) == [1])
+
+# ---- 12.4 历史重建：切页 / 换角色后长得**一模一样**（同一个纯函数 + 同一个头像判据）----
+win.cfg.setdefault("general", {})["split_reply"] = True
+check("★开关就位后 `win.display_segments` 真的按 3 条拆（读的是**活的**配置）",
+      win.display_segments(_FULL2) == _segs, str(win.display_segments(_FULL2)))
+win._save_chat_message(role, "assistant", _FULL2)
+win._load_chat_history()
+_settle()
+_rebuilt = cv._container.findChildren(gui._Bubble)
+_tail3 = [b._lbl.text() for b in _rebuilt][-3:]
+check("★切页 / 换角色后重建：同一条回复被拆回**同样的 3 条**（`display_segments` 共用）",
+      _tail3 == _segs, str(_tail3))
+check("★重建出来的组：x 全部对齐、头像仍是 1 / 0 / 1、组内 6px 与带头像行的间隔都照旧",
+      len({_gx(b) for b in _rebuilt[-3:]}) == 1
+      and _row_avatars(cv._reply_group["col"]) == [1, 0, 1]
+      and _gap(_rebuilt[-3], _rebuilt[-2]) == cv.GROUP_GAP
+      and abs(_gap(_rebuilt[-2], _rebuilt[-1]) - cv._avatar_row_gap()) <= 1,
+      f"{[_gx(b) for b in _rebuilt[-3:]]} / {_row_avatars(cv._reply_group['col'])}"
+      f" / {_gap(_rebuilt[-3], _rebuilt[-2])} / {_gap(_rebuilt[-2], _rebuilt[-1])}")
+
 print()
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")
 print("FAILED: " + ", ".join(fails) if fails else "ALL_OK")

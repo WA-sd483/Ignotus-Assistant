@@ -376,8 +376,146 @@ try:
 except OSError:
     pass
 
+# ========== 7. 分次输出：纯标点跳过 / 音频切片 / 播放签名（2026-10-08 第十七批 `rev61`）==========
+# 落地口径见 `docs/02` §37；纯函数在 `app/split_reply.py`（那边由 `smoke_pipeline` 钉）。
+import inspect  # noqa: E402
 
 print()
+print("== 7. 分次输出：纯标点跳过 / 音频切片 / 播放签名 ==")
+
+# ---- 7.1 纯标点片段：切口癖之后常只剩「——！」，送去合成 = 白跑一次 HTTP + 一段怪音频 ----
+check("`——！` / `。` / `…` / 空白都是纯标点（⇒ 跳过合成）",
+      all(tts._is_punct_only(x) for x in ("——！", "。", "…", "  ！？")))
+check("★空串**不算**纯标点（空片段另有一条判据，别混在一起）",
+      tts._is_punct_only("") is False)
+check("有实字的片段不算纯标点（`邦邦卡邦——！` 里有汉字）",
+      tts._is_punct_only("邦邦卡邦——！") is False)
+
+_o_synth7 = tts.synthesize_to_file
+_calls7 = []
+
+
+def _rec_synth(*a, **k):
+    _calls7.append(a[1] if len(a) > 1 else k.get("text"))
+    return None
+
+
+tts.synthesize_to_file = _rec_synth
+try:
+    _bang_only = tts.synthesize_with_bang("alice", "ばんばかばん——！")
+    _after_only = list(_calls7)
+    _calls7.clear()
+    tts.synthesize_with_bang("alice", "ばんばかばん！新しい任務です。")
+    _after_content = list(_calls7)
+finally:
+    tts.synthesize_to_file = _o_synth7
+check("★口癖后面只剩标点 ⇒ **一次合成都不发**（`ばんばかばん——！`）",
+      _after_only == [], str(_after_only))
+check("★正对照：口癖后面有实字 ⇒ 照常送合成（否则上面那条是空转）",
+      _after_content == ["！新しい任務です。"], str(_after_content))
+
+# ---- 7.2 `_split_audio`：切点就近吸波谷 + 在切点插静音 ----
+_SR7 = 1000
+_gap = np.ones(2000, dtype=np.float32)
+_gap[1000:1100] = 0.0          # 估算切点 1000 附近造一段 100ms 静音（= 自然停顿）
+_out7, _marks7 = tts._split_audio(_gap, _SR7, (0.5,), (0.3,))
+check("★切点**就近吸到振幅波谷**（估算 1000、静音段 1000~1100 ⇒ 落进去）",
+      len(_marks7) == 1 and 1000 <= _marks7[0] <= 1100, str(_marks7))
+check("★段起点 = **静音开始处**（第 i 段文字在停顿里出现，随后才开口）；长度 = 原长 + 0.3s",
+      len(_out7) == 2300 and _marks7 == [1005], str((len(_out7), _marks7)))
+check("★`cuts` 为空（整段 / 回退路径）⇒ 原样返回、一个样本都不动",
+      tts._split_audio(_gap, _SR7, (), ())[0] is _gap
+      and tts._split_audio(_gap, _SR7, (), ())[1] == [])
+check("★相邻切点不许重合（逆序 / 重合会插出 0 长段）：两个 cut 都落在 1/3、1/3 时",
+      len(tts._split_audio(np.ones(3000, dtype=np.float32), _SR7,
+                           (0.33, 0.33), (0.3, 0.3))[1]) == 2)
+
+# ---- 7.3 `play_wav` 的新签名：全都有默认值（老调用 `play_wav(tmp)` 一个字不用改）----
+_pw7 = inspect.signature(tts.play_wav)
+check("★`play_wav` 的签名加了 cuts / pauses / on_segment（顺序与文档一致）",
+      list(_pw7.parameters) == ["path", "on_started", "cuts", "pauses", "on_segment"],
+      str(list(_pw7.parameters)))
+check("★新增参数**全都有默认值**（既有调用点不受影响）",
+      all(_pw7.parameters[k].default is None
+          for k in ("on_started", "cuts", "pauses", "on_segment")))
+check("★winsound 回退路也会**按估算时间补报**段边界（少报一个 = 调用方永久禁听）",
+      "on_segment" in inspect.getsource(tts.play_wav)
+      and "_split_audio" in inspect.getsource(tts.play_wav))
+
+# ---- 7.4 ★rev64：诊断日志（**每次合成恰好一行**）----
+# 真机 bug「每次打开软件后的**初次唤醒**，合成的语音不完整」有两个候选根因，靠这一行分开：
+# ①送进来的日语本身就少了半句（由 `ai._lang_boundary` 的流式判据修掉）；
+# ②TTS 冷启动的首个请求返回半截 wav、重试用尽后仍把最长的那份交出去。
+_src_synth7 = inspect.getsource(tts.synthesize)
+check("★rev64：`synthesize` 的三条出口都调 `_log_synth`（成功 / 交出偏短那份 / 彻底失败）",
+      _src_synth7.count("_log_synth(") == 3, str(_src_synth7.count("_log_synth(")))
+check("★rev64：`_log_synth` 带 LOG.info + 字数 / 尝试次数 / 实际秒数 / 期望秒数",
+      all(_k in inspect.getsource(tts._log_synth)
+          for _k in ("LOG.info", "字数=%d", "尝试=%d", "wav=%.2fs", "期望≈%.2fs")))
+check("★rev64：`tts` 的 logger 挂在自己的子名上（`ignotus.tts`）",
+      tts.LOG.name == "ignotus.tts", tts.LOG.name)
+
+
+print()
+# ========== 8. ★rev65：日语 TTS 的**语言白名单**（最后一道防线，见 docs/02 §41.3） ==========
+# 真机 bug「合成出的语音没有实际意义（不是日语）」：中文被写进「日语：」那一槽。
+# 上游闸门（`ai.ja_usable`）已拦；这里再拦一次 ⇒ **怪音永远到不了用户耳朵**。
+print("== 8. ★rev65：日语 TTS 语言白名单 ==")
+check("★rev65：`_reject_ja` 与 `ai.ja_usable` 同源 —— 整句中文 ⇒ 拒",
+      tts._reject_ja("爱丽丝喜欢和老师一起玩的游戏哦。今天也很开心呢。") is True,
+      "长中文没被拒")
+check("★rev65：合规日语不受影响（有平假名 ⇒ 放行）",
+      tts._reject_ja("おはよう。") is False and tts._reject_ja("はい！") is False,
+      "合规日语被误拒")
+
+import types as _types  # noqa: E402
+
+_o_aimod8 = sys.modules.get("app.ai")
+sys.modules["app.ai"] = _types.ModuleType("app.ai")      # 故意**没有** ja_usable
+try:
+    _allow8 = tts._reject_ja("爱丽丝喜欢和老师一起玩的游戏哦。今天也很开心呢。")
+finally:
+    if _o_aimod8 is not None:
+        sys.modules["app.ai"] = _o_aimod8
+    else:
+        sys.modules.pop("app.ai", None)
+check("★rev65：拿不到判据（`app.ai` 不可用）⇒ **放行** —— 守卫绝不把「本来能出声」变成「一声不吭」",
+      _allow8 is False, str(_allow8))
+
+# 集成：非日语文本**一次 HTTP 都不发**就返回 False（正对照：合规日语照常下发）
+_guard8 = []
+
+
+def _guard_urlopen8(req, timeout=None):
+    _guard8.append(1)
+    return _Resp(_WAV)
+
+
+_o_alive8 = tts._service_alive
+_o_urlopen8 = tts.urllib.request.urlopen
+tts._service_alive = lambda: True
+tts.urllib.request.urlopen = _guard_urlopen8
+_u8 = Path(__file__).resolve().parent / "_tts_guard_out.wav"
+try:
+    _bad8 = tts.synthesize("alice", "爱丽丝喜欢和老师一起玩的游戏哦。今天也很开心呢。",
+                           _u8, text_language="ja")
+    _bad_calls8 = len(_guard8)
+    _guard8.clear()
+    _good8 = tts.synthesize("alice", "おはよう。", _u8, text_language="ja")
+    _good_calls8 = len(_guard8)
+finally:
+    tts._service_alive = _o_alive8
+    tts.urllib.request.urlopen = _o_urlopen8
+    try:
+        _u8.unlink()
+    except OSError:
+        pass
+check("★rev65：非日语文本进日语合成 ⇒ 返回 False 且**一次 HTTP 都不发**",
+      _bad8 is False and _bad_calls8 == 0, str((_bad8, _bad_calls8)))
+check("★rev65：正对照 —— 合规日语照常下发请求（否则上面那条是空转）",
+      _good8 is True and _good_calls8 == 1, str((_good8, _good_calls8)))
+
+
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")
 print("FAILED: " + ", ".join(fails) if fails else "ALL_OK")
 sys.exit(1 if fails else 0)

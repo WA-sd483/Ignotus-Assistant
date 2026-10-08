@@ -108,7 +108,7 @@ def _fake_synth(role_key, text, text_language="ja"):
     return f"wav::{text}"
 
 
-def _fake_play(path, on_started=None):
+def _fake_play(path, on_started=None, cuts=None, pauses=None, on_segment=None):
     """假播放：先模拟打开音频设备的耗时，**然后**才回调「声音开始」。"""
     time.sleep(PLAY_DEVICE_DELAY)
     play_calls.append((time.time(), path))
@@ -509,6 +509,82 @@ check("兜底窗口随字数单调递增",
 check("兜底窗口有上限（极端长回复不干等）",
       _orig_fallback_ms("あ" * 5000) == 90000,
       str(_orig_fallback_ms("あ" * 5000)))
+
+# ---- 兜底窗口必须按**实际要合成的文本**算（不只看日语）----
+# ★rev63 真机 bug「开关闭静音后唤醒她，文字先出、声音后到」：本轮没有日语时（模型违规）
+#   `_ask_ai` 会把 `lang` 翻成 "zh"、改送**中文**去合成 —— 此时拿空的 `ja` 去算窗口只剩
+#   「5s 常量」那一档，而中文合成实测要 **12.3s**（29 字，本机 9880 服务实测）⇒ 窗口先到
+#   ⇒ 主动放弃同步 ⇒ 文字比声音早 7s 以上。窗口改成「非空的那个」（`ja or zh`）。
+_expressions = []
+for _n in _ast.walk(_ast.parse(_main_src)):
+    if not isinstance(_n, _ast.Call):
+        continue
+    _f = _n.func
+    if (getattr(_f, "attr", None) or getattr(_f, "id", None)) != "singleShot":
+        continue
+    if _n.args and _is_fallback_window(_n.args[0]):
+        _expressions.append(_ast.unparse(_n.args[0]))
+check("兜底窗口按「日语**或**中文」算（缺日语时，中文兜底合成也必须有足够窗口）",
+      len(_expressions) == 1 and "ja" in _expressions[0] and "zh" in _expressions[0]
+      and " or " in _expressions[0], str(_expressions))
+
+# ---- ★rev65：日语语言闸门 / 补两次（共三次输出）/ 不出声 —— AST 铉子 ----
+# 真机 bug「合成出的语音没有实际意义（不是日语）」根因是**放行判据**被模型自己写的标签
+# 收买（`日语：<中文>` 也放行）。这批把判据收成 `ai.ja_usable`（有平假名，或 ≤4 字），
+# 拦下后最多补两次（共三次输出），三次仍拿不到就**不出声**。铉住三个常量与两条「不出声」
+# WARNING，免得下一批把口径改回「标签放行」或悄悄回到「中文兜底出声」。
+_ai_src65 = (BASE / "app" / "ai.py").read_text(encoding="utf-8")
+_ai_tree65 = _ast.parse(_ai_src65)
+_int_consts65 = {}
+for _n65 in _ai_tree65.body:
+    if (isinstance(_n65, _ast.Assign) and len(_n65.targets) == 1
+            and isinstance(_n65.targets[0], _ast.Name)
+            and isinstance(_n65.value, _ast.Constant)
+            and isinstance(_n65.value.value, int)
+            and not isinstance(_n65.value.value, bool)):
+        _int_consts65[_n65.targets[0].id] = _n65.value.value
+check("★rev65：`ai._JA_RETRY_LIMIT` = 2（最初 1 次 + 补 2 次 = 共三次输出）",
+      _int_consts65.get("_JA_RETRY_LIMIT") == 2, str(_int_consts65.get("_JA_RETRY_LIMIT")))
+check("★rev65：`ai._JA_SHORT_EXEMPT_CHARS` = 4（用户口径：短句豁免 ≤4 字）",
+      _int_consts65.get("_JA_SHORT_EXEMPT_CHARS") == 4,
+      str(_int_consts65.get("_JA_SHORT_EXEMPT_CHARS")))
+check("★rev65：唯一判据 `ai.ja_usable` 只有一份（三处共用，别在两处各写一遍）",
+      sum(isinstance(n, _ast.FunctionDef) and n.name == "ja_usable"
+          for n in _ai_tree65.body) == 1)
+import inspect as _inspect  # noqa: E402
+
+check("★rev65：`ai.chat_stream` 的放行只剩 `ja_usable`（不再「段首写着『日语：』就放行」）",
+      "ja_usable" in _inspect.getsource(ai.chat_stream)
+      and "_RE_JA_FIRST" not in _inspect.getsource(ai.chat_stream))
+
+_main_tree65 = _ast.parse(_main_src)
+_warn_novoice65 = [n for n in _ast.walk(_main_tree65)
+                   if isinstance(n, _ast.Call)
+                   and getattr(n.func, "attr", None) == "warning"
+                   and any(isinstance(a, _ast.Constant) and isinstance(a.value, str)
+                           and "不出声" in a.value for a in n.args)]
+check("★rev65：`main.py` 有**两条**「没有可用日语 ⇒ 不出声」WARNING（流式 worker + 非流式）",
+      len(_warn_novoice65) == 2, str(len(_warn_novoice65)))
+_notice65 = [n for n in _ast.walk(_main_tree65)
+             if isinstance(n, _ast.Call) and getattr(n.func, "id", None) == "_notice_no_voice"]
+check("★rev65：`_notice_no_voice` 恰好被**两处**调用（on_tts_ready / on_reply_done）",
+      len(_notice65) == 2, str(len(_notice65)))
+check("★rev65：界面提示文案在（用户能看懂「这一句为什么没声音」）",
+      "（本条的日语没生成成功，这一句就不出声了）" in _main_src)
+
+
+# ---- ★rev64：收尾发现「完整日语比送出去的更长」要留 WARNING（交替写的形状流式看不全）----
+# 真机 bug「初次唤醒的语音只合成了一句」的根因是 `ai._lang_boundary` 的**否定判据**在半截文本上
+# 误判（已在 `ai.py` 修掉，`smoke_api` 有逐字流式的守卫）。同族的**交替写**形状
+# （`日语：A|||中文：B|||日语：C…`）只有**收尾**才认得出来 ⇒ 本批**只留痕不改判**（音频链路
+# 不许引入「念两遍」的风险），所以钉住「有且只有一条这样的 LOG.warning」—— 免得下一批把这条
+# 留痕顺手删掉，真机又回到「零痕迹」。
+_warn_half = [n for n in _ast.walk(_ast.parse(_main_src))
+              if isinstance(n, _ast.Call) and getattr(n.func, "attr", None) == "warning"
+              and any(isinstance(a, _ast.Constant) and isinstance(a.value, str)
+                      and "半句日语" in a.value for a in n.args)]
+check("★rev64：`main.py` 有且只有一条「半句日语」WARNING（已送 vs 收尾解析的比对）",
+      len(_warn_half) == 1, str(len(_warn_half)))
 
 try:
     _tmp_cfg.unlink()

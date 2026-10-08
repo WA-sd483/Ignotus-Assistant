@@ -142,7 +142,9 @@ def _calls_func(node, name):
 
 
 for _fn in ("go_idle", "rearm_listening", "back_to_listening", "on_text",
-            "on_speak_started", "_reply_text_fallback", "on_tts_ready"):
+            "on_speak_started", "_reply_text_fallback", "on_tts_ready",
+            "on_tts_reveal"):        # rev63：非流式回退的开场（文字挂在声音开场回调上）
+
     check(f"main.py 里能找 {_fn}()", _func(_fn) is not None)
 
 _go, _rearm, _back = _func("go_idle"), _func("rearm_listening"), _func("back_to_listening")
@@ -157,7 +159,8 @@ check("back_to_listening：第一条就是 asleep 守卫（连桌宠姿态一起
       _back is not None and _first_stmt_is_asleep_guard(_back))
 check("on_text：唤醒时解除 asleep（否则叫醒后只答一句、之后又聋了）",
       _func("on_text") is not None and _sets_asleep(_func("on_text"), False))
-for _fn in ("on_speak_started", "_reply_text_fallback", "on_tts_ready"):
+for _fn in ("on_speak_started", "_reply_text_fallback", "on_tts_ready",
+            "on_tts_reveal"):
     check(f"{_fn}：丢弃睡下之后才到的回复",
           _func(_fn) is not None and _mentions(_func(_fn), "asleep"))
 

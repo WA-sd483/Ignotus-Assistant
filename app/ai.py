@@ -9,10 +9,19 @@ from openai import OpenAI
 
 # 默认端点统一在 config.py 里定义（DeepSeek：模型名 deepseek-flash）
 from .config import DEFAULT_BASE_URL, DEFAULT_MODEL  # noqa: E402
+from .logging_setup import get_logger  # noqa: E402
+
+# 本模块的 logger（`rev63` 起：整条流没有日语时要留痕，否则这类模型违规**零痕迹**）。
+LOG = get_logger("ai")
 
 # 兼容旧引用
 BASE_URL = DEFAULT_BASE_URL
 MODEL = DEFAULT_MODEL
+# 「日语不合规时补请求几次」（`rev65`）：加上最初那次流式，**共三次输出**。
+# ★为什么是 2：用户口径 —— 「最多重新输出两次（共三次），三次都失败后再采用不出声 +
+#   界面提示」。实现在 `chat_stream` 收尾（`_JA_RETRY_LIMIT`）。
+_JA_RETRY_LIMIT = 2
+
 MAX_TOKENS = 2048  # 必须同时覆盖「推理思考 token + 中文 + 日语」；320 太小，思考就吃光预算
 
 
@@ -65,6 +74,35 @@ def _has_hiragana(text: str) -> bool:
     return bool(_HIRAGANA_RE.search(text or ""))
 
 
+# ★★2026-10-08 第二十一批 `rev65`：「这份文本能不能当日语送去合成」的**唯一判据**。
+#   真机 bug「合成出的语音没有实际意义（不是日语）」：模型把**中文**写进了「日语：」那一槽
+#   （`日语：爱丽丝喜欢和老师一起玩的游戏哦。…|||中文：…`），而闸门原来是
+#   「有平假名 **或** 段首写着『日语：』就放行」—— 标签是模型自己写的，写了就一定放行
+#   ⇒ 30 字中文被送进日语克隆模型，GPT-SoVITS 的日语前端读不了简体 ⇒ 只合成出 1.18s 怪音。
+#   ⇒ 判据改成**只看文本本身**：有平假名 ⇒ 日语；没有则只有**极短**
+#   （≤ `_JA_SHORT_EXEMPT_CHARS` 字）才豁免（「はい！」「アイス」这种短到不可能是一句中文的）。
+#   ★为什么不能用片假名当判据：中文回复里会正经出现片假名站名（ビリビリ / ピクシブ，见
+#     `_HIRAGANA_RE` 的注释）⇒ 片假名只能靠「短」这条豁免放行。
+#   ★三处共用同一份判据：`chat_stream.pump`（流式放行）/ `main.py`（收尾与非流式两条路）/
+#     `tts.synthesize`（最后一道防线）。**任何一处都不许再写第二份判据。**
+_JA_SHORT_EXEMPT_CHARS = 4
+
+
+def ja_usable(text: str) -> bool:
+    """这份文本能不能当日语送去合成（语言闸门）。
+
+    有平假名 ⇒ 是日语（平假名只在日语里出现，见 `_has_hiragana`）；
+    否则只有 ≤ `_JA_SHORT_EXEMPT_CHARS` 字（去掉空白 / 换行后）才豁免 —— 兜住「はい！」
+    这类极短句，同时把「整句中文」（真机实测 15~31 字）挡在门外。
+    """
+    s = (text or "").replace("\n", "").replace(" ", "").replace("\u3000", "").strip()
+    if not s:
+        return False
+    if _has_hiragana(s):
+        return True
+    return len(s) <= _JA_SHORT_EXEMPT_CHARS
+
+
 def _strip_label(text: str, which: str) -> str:
     """去掉开头的「中文：」/「日语：」标签（正则全量版，用于已完整的文本）。"""
     pat = _RE_ZH_LABEL if which == "zh" else _RE_JA_LABEL
@@ -107,6 +145,103 @@ def _split_zh_ja_pair(left: str, right: str) -> tuple[str, str]:
     return left, right  # 实在分不出来：按旧约定「中文在前」处理
 
 
+def _has_label(text: str, which: str) -> bool:
+    """整段里出现过「日语：」/「中文：」标签吗（用来兜底判语言，见 `_parse_zh_ja`）。"""
+    pat = _RE_ZH_LABEL if which == "zh" else _RE_JA_LABEL
+    return bool(pat.search(text or ""))
+
+
+def _fold_pipes(text: str) -> str:
+    """把**同一语言内部**残留的 `|||` 折成换行、并剪掉首尾的孤立刻线。
+
+    模型偶尔把「同语言的各段」也用间隔符连起来（`日语：A|||B|||中文：…`）：那些 `|||`
+    不是语言分界，但会原样显示进聊天气泡、也会被送进 TTS（日语模型念不了 `|`）⇒ 必须消掉。
+    （语言分界那一个已经被 `_lang_boundary` 切走了，剩下的都是**语言内部**的。）
+    """
+    t = re.sub(r"\s*\|\|\|\s*", "\n", text or "")
+    return t.strip().strip("|").strip()
+
+
+def _strip_line_labels(text: str, which: str) -> str:
+    """去掉**每一行行首**的语言标签（模型偶尔逐行都写一遍「日语：」）。
+
+    ★标签绝不能进 TTS（`tts._preprocess_ja_text` 不认它，会当成汉字念出来），
+      也不该显示到气泡里。只有**行首**才算标签 —— 正文里出现「日语：」三个字不算。
+    """
+    pat = _RE_ZH_LABEL if which == "zh" else _RE_JA_LABEL
+    out = []
+    for ln in (text or "").split("\n"):
+        s = ln.lstrip()
+        m = pat.match(s)
+        out.append(s[m.end():] if m else ln)
+    return "\n".join(out)
+
+
+def _reclaim_labeled_lines(ja: str, zh: str) -> tuple[str, str]:
+    """把**跑错边**的「带标签的行」搬回它自己那一边。
+
+    模型偶尔把两种语言**交替**写（`日语：A|||中文：B|||日语：C|||中文：D`）：后半句日语
+    `C` 会落在中文侧（于是既不会出声、还会连标签一起显示出来）。带**日语标签**的行不可能
+    是中文、带**中文标签**的行也不可能是日语 ⇒ 按标签无歧义地搬回去（没有标签的行不动）。
+    ★必须在 `_fold_pipes` **之后**做：那时每一段才是独立的一行。
+    """
+    def _split(text, label_pat):
+        keep, moved = [], []
+        for ln in (text or "").split("\n"):
+            m = label_pat.match(ln.lstrip())
+            if m:
+                moved.append(ln.lstrip()[m.end():])
+            else:
+                keep.append(ln)
+        return "\n".join(keep).strip(), moved
+
+    ja_keep, ja_moved = _split(ja, _RE_ZH_LABEL)   # 日语侧里带**中文**标签的行 → 搬去中文侧
+    zh_keep, zh_moved = _split(zh, _RE_JA_LABEL)   # 中文侧里带**日语**标签的行 → 搬去日语侧
+    ja2 = "\n".join([p for p in [ja_keep] + zh_moved if p])
+    zh2 = "\n".join([p for p in [zh_keep] + ja_moved if p])
+    return ja2, zh2
+
+
+def _lang_boundary(text: str, order: str, streaming: bool = False) -> int | None:
+    """语言分界的**起点下标**（`None` = 还没出现）。
+
+    ★★2026-10-08 第十九批 `rev63`（真机 bug「日语语音输出不完整」）：分界**不能只看
+      第一个 `|||`** —— 人设要求「日语在前、一个 `|||`、中文在后」，而 `_SPLIT_REPLY_HINT`
+      又让模型把**同一语言的各段**分开写，模型实测会把 `|||` 写在**日语各段之间**
+      （`日语：A|||B|||中文：C`）：只认第一个 `|||` 会把 B 那半句日语整段丢掉
+      （而且它还会漏进中文侧）。判据改成看**分界之后那一段是谁**：
+        - 「**另一种语言**的标签」⇒ 一定是分界（标签才是语言的标志）；
+        - `|||` ⇒ 看它**后面**第一个非空字符：`ja_first` 后面还有假名 ⇒ 那是日语内部的
+          分段符（继续往后找）；后面没有假名 ⇒ 才是分界。`zh_first` 反过来。
+
+    ★★2026-10-08 第二十批 `rev64`（真机 bug「每次打开软件后的**初次唤醒**，合成的语音只念了
+      第一句」）：上面那条「后面没有假名 ⇒ 分界」是**否定判据**，在**半截文本**上会误判 ——
+      流式下 `after` 往往只到第一个字（`日语：A|||今日は…|||中文：C` 在第一个 `|||` 后面
+      先到的是 `今` 这种**汉字**）⇒ 被当成「后面没有假名 ⇒ 这就是语言分界」⇒ 日语只剩前半句，
+      而界面用的是收尾时的完整解析（正确）⇒ 现象正是「文字三段、语音只有一句」。
+      ⇒ `streaming=True`（`chat_stream.pump` 的**逐帧**调用）时**只认正向判据**（另一种语言的
+      标签 / 后面已经出现平假名），否定判据一律先返回 `None`、继续往后等；收尾那次调用
+      （`pump(final=True)` / `_parse_zh_ja`）文本已完整，才允许用它兜底。
+    """
+    other_label = _RE_ZH_LABEL if order == "ja_first" else _RE_JA_LABEL
+    m = other_label.search(text or "")
+    if m is not None:
+        return m.start()
+    other_is_ja = order == "zh_first"      # 分界之后那一段该是日语吗
+    for pm in re.finditer(r"\|\|\|", text or ""):
+        after = text[pm.end():].lstrip()
+        if not after:
+            continue        # 后面还没收到（或只剩空白）⇒ 还判不了，等下一个字
+        if _has_hiragana(after) == other_is_ja:
+            if streaming and not other_is_ja:
+                # ★★`rev64`：这一支是**否定判据**（`after` 里没假名 ⇒ 当作中文）—— 流式下
+                #   `after` 只有半截（日语那句的下一个字还没到）⇒ 现在认就是错的。
+                #   继续往后找：真正的分界要么带「中文：」标签、要么等收尾那次调用再认。
+                continue
+            return pm.start()
+    return None
+
+
 def _parse_zh_ja(text: str) -> tuple[str, str]:
     """从 AI 回复中提取中文和日语。
 
@@ -118,6 +253,14 @@ def _parse_zh_ja(text: str) -> tuple[str, str]:
     仍失败则日语置空（不合成，宁缺毋滥），由调用方用中文兜底。
     """
     text = text or ""
+    # ★第一顺位：与流式路径**同一套**分界（`_lang_boundary`）——否则同一条回复在
+    #   「流式」与「非流式回退」两条路上会被切得不一样（模型把 `|||` 写进同语言各段之间时，
+    #   旧写法「按第一个 `|||` 切」会把后半句日语丢掉，见 `_lang_boundary` 的注释）。
+    _order = detect_order(text)
+    if _has_label(text, "zh") or _has_label(text, "ja") or "|||" in text:
+        _ja, _zh, _closed = _stream_regions(text, _order)
+        if _zh and _ja:
+            return _zh, _ja
     if "|||" in text:
         left, right = text.split("|||", 1)
         zh, ja = _split_zh_ja_pair(left, right)
@@ -160,18 +303,24 @@ def detect_order(raw: str) -> str:
     return "ja_first"
 
 
-def _stream_regions(raw: str, order: str = "ja_first") -> tuple[str, str, bool]:
+def _stream_regions(raw: str, order: str = "ja_first",
+                    streaming: bool = False) -> tuple[str, str, bool]:
     """把「当前已收到的文本」切成 (日语段, 中文段, 是否已到分界)。
 
     流式每一步都会重算，所以必须容忍半截文本：标签只打了一半时对应段返回空串
     （宁可先不显示，也不要把标签的半个字当台词）；间隔符只到一半时 `rstrip("|")`。
+
+    ★分界怎么找**统一交给 `_lang_boundary`**（语言标签优先 / `|||` 要看清后面是谁）——
+      绝不能再退回「第一个 `|||` 就是分界」：那正是「日语只剩前半句」的成因（见该函数注释）。
     """
-    pat = _RE_BOUNDARY_JA_FIRST if order == "ja_first" else _RE_BOUNDARY_ZH_FIRST
-    m = pat.search(raw)
+    m = _lang_boundary(raw, order, streaming)
     if m is None:
         head, tail, closed = raw, "", False
     else:
-        head, tail, closed = raw[:m.start()], raw[m.end():], True
+        # 分界是标签：标签本身留给下面的 `_strip_prefix_label` 吃（它连冒号一起管）；
+        # 分界是 `|||`：把这三个字符一起切掉。
+        end = m + 3 if raw.startswith("|||", m) else m
+        head, tail, closed = raw[:m], raw[end:], True
     if order == "zh_first":
         # 中文在前的回复：head 是中文段、tail 是日语段
         zh = _strip_prefix_label(head, "zh")
@@ -185,7 +334,13 @@ def _stream_regions(raw: str, order: str = "ja_first") -> tuple[str, str, bool]:
     if not closed:
         # 间隔符可能只收到一半（`|` / `||`），别把它显示出来
         ja, zh = ja.rstrip("|"), zh.rstrip("|")
-    return ja, zh, closed
+    # 同一语言**内部**残留的 `|||`（模型把各段也用间隔符连了）折成换行，
+    # 并逐行清掉重复的语言标签 —— 两样都不能漏给界面与 TTS（见上面两个函数的注释）。
+    ja_r = _strip_line_labels(_fold_pipes(ja), "ja")
+    zh_r = _strip_line_labels(_fold_pipes(zh), "zh")
+    # 最后一道：两种语言**交替**写时，跑错边的行按标签搬回来（见该函数注释）
+    ja_r, zh_r = _reclaim_labeled_lines(ja_r, zh_r)
+    return ja_r, zh_r, closed
 
 
 def resolve_endpoint(api) -> tuple[str, str, str]:
@@ -306,9 +461,36 @@ _MUTE_MODE_HINT = (
     "不要因为省掉日语就把内容展开、补充解释或罗列。"
 )
 
+# 分段回复（2026-10-08，第十七批 `rev61`）：**只在「分段回复」开关开着时**追加。
+# ★与 `_MUTE_MODE_HINT` 同类（临时 system，不进人设）—— 人设必须保持「不限长」口径
+#   （`smoke_api` 有反向断言钉着），**绝不许**把这条写进 `persona/*.md`。
+# ★为什么「分不分、分几段」交给**模型**判：截点虽然只落在句子边界，但「该选哪几个边界」
+#   是语用判断（`愛麗絲要出發了。請祝愛麗絲好運` 不切、`那個，其實` 却独立成条），
+#   程序判不出来。程序只做两件事：**给格式**（这条提示）与**按换行切**（`split_reply.py`）。
+#   ⇒ 无换行 = 单段 = 与改动前逐位一致（天然兼容旧行为）。
+# ★★2026-10-08 第二十批 `rev64`（用户真机报「开了分段回复后，中文总字数明显超出 40 字」，
+#   设定卡用的是「局内聊天记录统计」那一项）：这条提示补**总长度**硬约束 —— **分段不改变
+#   长度**（中文整轮 ≤ 40 字、平时 20 字上下，与 `_MUTE_MODE_HINT` 同一档标定），并加一个
+#   **两段**的示例（首轮历史为空时，模型最容易把 `|||` 写进同一语言各段之间）。
+_SPLIT_REPLY_HINT = (
+    "[分段回复] 这一轮允许把话**分成几步**说（像真人一条条发消息），但**总长度不变**："
+    "中文**整轮不超过 40 字**（平时 20 字上下）—— 分段只是把同样多的话换个节奏说出来，"
+    "**不要因为能分几段就把话变多、展开、补充解释或罗列**。\n"
+    "想分的时候，就把日语与中文**各自按换行分成 1~3 段**：日语那几段在前（每段一行）、"
+    "写完日语再写**一个** ||| 把两种语言隔开、中文那几段在后（每段一行），"
+    "两种语言的**段数与顺序一一对应**。\n"
+    "★||| **全篇只能出现一次**、只用来分隔日语与中文：**同一语言内部要分段只用换行，"
+    "段与段之间绝对不要再写 |||**（写成 `日语：A|||B|||中文：C` 会让程序把 B 当成中文，"
+    "日语语音就只剩前半句）。\n"
+    "★不要为了分条而分条：一口气能说完的，就照旧写成一段（不写换行）。\n"
+    "例子（**只示范两段的形状**，不要照抄内容）——\n"
+    "日语：おはよう。\n今日も一緒に遊ぼうね。|||中文：早上好。\n今天也一起玩吧。"
+)
+
 
 def _build_messages(persona: str, history: list[dict], user_text: str,
-                    action_result: str | None = None, zh_only: bool = False) -> list[dict]:
+                    action_result: str | None = None, zh_only: bool = False,
+                    split_reply: bool = False) -> list[dict]:
     """组装 messages（流式 / 非流式共用，避免两条路径的提示词走偏）。
 
     注意：调用方（`main.py::_ask_ai`）**已经把本轮用户消息塞进 `history`** 了
@@ -316,6 +498,8 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
     否则模型会看到同一句话出现两遍，白烧 token 还可能带偏语气。
 
     `zh_only=True`（静音模式）会在用户消息**之前**追加一条 system，要求本轮只出中文。
+    `split_reply=True`（「分段回复」开关开着）再追加一条 system，告诉模型**可以**用换行
+    把这一轮分成 1~3 段（分不分、分几段由模型自己判断，见 `_SPLIT_REPLY_HINT`）。
     """
     hist = list(history)
     already = bool(hist) and hist[-1].get("role") == "user" and hist[-1].get("content") == user_text
@@ -324,6 +508,8 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
     if action_result:
         messages.append({"role": "system",
                          "content": _ACTION_RESULT_HINT.format(result=action_result)})
+    if split_reply:
+        messages.append({"role": "system", "content": _SPLIT_REPLY_HINT})
     if zh_only:
         messages.append({"role": "system", "content": _MUTE_MODE_HINT})
     if not already:
@@ -332,7 +518,8 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
 
 
 def chat_once(api, persona: str, history: list[dict], user_text: str,
-              action_result: str | None = None, zh_only: bool = False) -> dict:
+              action_result: str | None = None, zh_only: bool = False,
+              split_reply: bool = False) -> dict:
     """单次对话，返回 {"zh": 中文, "ja": 日语}。
 
     api 可以是 API 配置 dict（推荐，可指定接口地址与模型）或 api_key 字符串。
@@ -348,7 +535,8 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
     api_key, base_url, model = resolve_endpoint(api)
     client = OpenAI(api_key=api_key, base_url=base_url)
     extra = _thinking_disabled_kwargs(base_url)
-    messages = _build_messages(persona, history, user_text, action_result, zh_only=zh_only)
+    messages = _build_messages(persona, history, user_text, action_result,
+                               zh_only=zh_only, split_reply=split_reply)
 
     zh, ja = "", ""
     content = ""
@@ -414,7 +602,7 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
 
 def chat_stream(api, persona: str, history: list[dict], user_text: str,
                 action_result: str | None = None, on_event=None,
-                zh_only: bool = False) -> dict:
+                zh_only: bool = False, split_reply: bool = False) -> dict:
     """**流式**对话：边生成边把结果交出去，返回 {"zh","ja"}（与 chat_once 一致）。
 
     人设要求「日语在前」，所以**日语段会先吐完** —— 分界符一出现日语就完整了，
@@ -445,7 +633,8 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
     extra = _thinking_disabled_kwargs(base_url)
     # ★流式必须额外要 `include_usage`，否则整条流一帧 `usage` 都没有（见 `_usage_kwargs`）。
     extra.update(_usage_kwargs(base_url))
-    messages = _build_messages(persona, history, user_text, action_result, zh_only=zh_only)
+    messages = _build_messages(persona, history, user_text, action_result,
+                               zh_only=zh_only, split_reply=split_reply)
 
     def emit(kind, payload=None):
         if on_event is None:
@@ -465,13 +654,15 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
         if ja_sent:
             return
         order = detect_order(raw)
-        ja, _zh, closed = _stream_regions(raw, order)
+        ja, _zh, closed = _stream_regions(raw, order, streaming=not final)
         # 日语段「结束」的时刻：日语在前 → 分界符一出现就完整；**或者**整条流已经吐完
         # （模型漏写间隔符时，日语段只能到收尾才认定完整）；中文在前 → 只能等收尾。
         ja_ended = final or (order == "ja_first" and closed)
-        # 别把中文当日语念：整段没有一个假名、段首也没有「日语：」标签 → 不认为是日语
-        # （此时宁可不出声，由调用方改用中文兜底合成）。
-        if ja_ended and ja and (_has_hiragana(ja) or bool(_RE_JA_FIRST.match(raw.lstrip()))):
+        # 别把中文当日语念：只认**文本本身**是日语（`ja_usable`：有平假名，或 ≤4 字豁免）。
+        # ★★`rev65`：原先这里还 **或** 上「段首写着『日语：』」—— 那等于把判据交回给模型自己
+        #   （标签就是它写的），真机上那两句中文正是这样被送进日语 TTS 的（合成出 1.18s 怪音）。
+        #   ★拦下来之后的去处：收尾的补请求（最多两次）→ 仍拿不到就**不出声 + 界面提示**。
+        if ja_ended and ja_usable(ja):
             ja_sent = True
             emit("ja", ja)
 
@@ -516,5 +707,35 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
         # 被长度上限截断：**不**发 done，把决定权交给调用方 ——
         # 它知道此刻有没有已经出声，只有"还没出声"才值得回退重试（否则同一句会念两遍）。
         return {"zh": zh, "ja": ja, "truncated": True}
+    # ★★整条流没有**可用的日语**（模型没按人设输出，或把中文写进了日语那一槽）⇒ 补请求。
+    #   为什么非补不可：没有日语 ⇒ 过去只能用**中文兜底合成**（用户听到的就是「角色用中文
+    #   说话」）。用户口径（`rev65`）：**最多补两次**（加上最初这次流式，共三次输出），
+    #   三次都拿不到合规日语就**不出声**（`ja` 置空，由 `main.py` 给界面提示）。
+    #   为什么复用 `chat_once`：它自带「缺日语 ⇒ 附加格式要求重试」那条保障（真值只有一份，
+    #   别在这里再写第二份重试逻辑）。`chat_once` 出错（网络 / 额度）就**继续下一次**，
+    #   绝不把已经拿到的中文丢掉。
+    #   ★静音模式（`zh_only`）本来就只要中文 ⇒ 不补（否则白烧 API，与 `chat_once` 口径一致）。
+    if not ja_sent and not zh_only and zh:
+        for attempt in range(_JA_RETRY_LIMIT):
+            try:
+                retried = chat_once(api, persona, history, user_text,
+                                    action_result=action_result, split_reply=split_reply)
+            except Exception:  # noqa: BLE001
+                LOG.warning("第 %d 次补请求失败（本轮没有合规日语）", attempt + 1, exc_info=True)
+                continue
+            if not retried:
+                continue
+            _zh2 = (retried.get("zh") or "").strip()
+            _ja2 = retried.get("ja") or ""
+            if ja_usable(_ja2):
+                zh, ja = (_zh2 or zh), _ja2      # 采纳**成对**的结果（中文随之更新）
+                LOG.warning("本轮没有合规日语（模型未按人设输出）⇒ 第 %d 次补请求拿回日语"
+                            "（本轮共输出 %d 次）", attempt + 1, attempt + 2)
+                emit("ja", ja)
+                break
+        else:
+            LOG.warning("三次输出都没有合规日语 ⇒ 本轮不出声（只显示中文）：%r",
+                        (zh or "")[:40])
+            ja = ""
     emit("done", {"zh": zh, "ja": ja})
     return {"zh": zh, "ja": ja, "truncated": False}

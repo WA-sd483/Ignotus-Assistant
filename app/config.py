@@ -50,6 +50,14 @@ DEFAULT_CONFIG = {
         #   沿革与边界见 docs/02 §9.7。
         # ⚠️与下面 patpat_mode 的差别只剩这一条：那一个仍是纯运行时（重启即关）。
         "mute_mode": False,
+        # 分段回复（2026-10-08，第十七批 `rev61`）：**开着 = 允许把一条回复分几次吐出来**
+        # （模型侧按换行分段 + 显示层拆成多条气泡 + 音频按段插停顿）。落地口径见仓库外
+        # `new-proj/角色分次输出方案.md` §13，纯函数在 `app/split_reply.py`。
+        # 开关在「通用设置 → 模式切换」的**第 2 条**（静音模式之后、patpat 之前）。
+        # ★落盘持久化（与 mute_mode / lock_pet 同类）：它是用户的**偏好**，不是运行时状态。
+        # ★关掉 = **完全走改动前的整段路径**（等于这功能不存在）——
+        #   连口癖的「单独显示」也跟着关（用户 2026-10-08 拍板，见方案 §13.1 #4）。
+        "split_reply": False,
         # patpat 模式（2026-09-20）：左键点角色贴图 → 叠一只手做「抬起 → 下压」+ 随机一段摸摸音效。
         # 开关在「通用设置 → 模式切换」与「右键角色贴图的菜单」两处，**与其他模式不冲突**（可直接打开）。
         # ★二十一改：这一档**只管「有没有那只手 + 有没有声音」** —— 关着时单击**照样让贴图形变**。
@@ -458,6 +466,11 @@ def load_config() -> dict:
     #   用的是宽松的 `bool(...)`，那是因为它们的默认值本身就是「安全侧」。
     _mute_disk = general.get("mute_mode", False)
     general["mute_mode"] = _mute_disk if isinstance(_mute_disk, bool) else False
+    # 分段回复（2026-10-08）：**与静音模式同一条口径** —— 落盘的**偏好**，且**只认真正的 bool**
+    # （脏值一律当「关」）。方向与 mute_mode 相同：宁可不分次，也不许磁盘上一个脏值把
+    # 输出节奏改掉。★它**不**登记进 `_RUNTIME_ONLY_GENERAL`（那是「不落盘」的名单）。
+    _split_disk = general.get("split_reply", False)
+    general["split_reply"] = _split_disk if isinstance(_split_disk, bool) else False
     # patpat 模式：★与静音**不同** —— 它仍是**纯运行时状态**，每次启动从「关」开始
     # （磁盘上的值一律忽略；用户 2026-09-20 的口径就是「与其它模式一样，重启即关」）。
     general["patpat_mode"] = False
