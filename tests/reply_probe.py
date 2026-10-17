@@ -498,6 +498,8 @@ check("上一条断言真的匹配到了兜底定时器（防「改了写法后�
 # ---- 兜底窗口必须**按日语字数自适应** ----
 # 固定 20s + 日语不限长 = 70 字（实测最坏 22.58s）就会被误判成「合成卡住」→
 # 主动放弃同步 → 回到「先出字、后出声」。这条把这个数量关系钉死。
+# 探针里的合成是替身（速度远快于真机）⇒ 先清掉 EMA，测「未测速」时的默认口径
+m._SYNTH_SPEED.update({"sec_per_char": 0.0, "samples": 0})
 check("空文本的兜底窗口 = 常量 5s", _orig_fallback_ms("") == 5000,
       str(_orig_fallback_ms("")))
 _n70 = _orig_fallback_ms("あ" * 70)
@@ -507,8 +509,26 @@ check("兜底窗口随字数单调递增",
       _orig_fallback_ms("あ" * 20) < _orig_fallback_ms("あ" * 40) < _n70,
       f"{_orig_fallback_ms('あ' * 20)} / {_orig_fallback_ms('あ' * 40)} / {_n70}")
 check("兜底窗口有上限（极端长回复不干等）",
-      _orig_fallback_ms("あ" * 5000) == 90000,
+      _orig_fallback_ms("あ" * 5000) == 120000,
       str(_orig_fallback_ms("あ" * 5000)))
+
+# ---- ★rev72：窗口按**实测合成速度**自适应（冷启动 0.88s/字 不再误触发）----
+# 真机日志（2026-10-17 19:27:46 送 → 19:28:08 完成）：25 字 22.0s。旧窗口 16.25s
+# 先到 ⇒ 放弃同步 ⇒ 文字比声音早好几秒。现在默认值 + 实测 EMA 都必须盖住它。
+check("rev72：冷启动速度（0.88s/字）下 25 字窗口 > 22s（不会先出字）",
+      _orig_fallback_ms("あ" * 25, sec_per_char=0.88) > 22000,
+      str(_orig_fallback_ms("あ" * 25, sec_per_char=0.88)))
+check("rev72：热机速度（0.45s/字）下 25 字窗口 > 实测 11s（留足抖动余量）",
+      _orig_fallback_ms("あ" * 25, sec_per_char=0.45) > 11000,
+      str(_orig_fallback_ms("あ" * 25, sec_per_char=0.45)))
+m.reply_text_fallback_ms = _orig_fallback_ms      # 后面两条要测真实现
+m._SYNTH_SPEED.update({"sec_per_char": 0.0, "samples": 0})   # 探针前面跑过替身，先清零
+m.note_synth_seconds("あ" * 20, 10.0)             # 0.5 s/字
+check("rev72：成功合成会记进 EMA（0.5s/字 ⇒ 20 字窗口 = 5s + 0.5×1.6×20s）",
+      _orig_fallback_ms("あ" * 20) == 21000, str(_orig_fallback_ms("あ" * 20)))
+m.note_synth_seconds("あ" * 20, 20.0)             # 1.0 s/字，EMA = 0.7
+check("rev72：EMA 追随新样本（第二次 1.0s/字 ⇒ 0.6×0.5 + 0.4×1.0 = 0.7）",
+      _orig_fallback_ms("あ" * 20) == 27400, str(_orig_fallback_ms("あ" * 20)))
 
 # ---- 兜底窗口必须按**实际要合成的文本**算（不只看日语）----
 # ★rev63 真机 bug「开关闭静音后唤醒她，文字先出、声音后到」：本轮没有日语时（模型违规）

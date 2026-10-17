@@ -4764,8 +4764,22 @@ check("本地指令（静音 / 防遮挡开关）**不**收提示：它们 retur
       _oc.index("pet.clear_state_toast()") > _oc.index("POWER_SAVE_OFF_WORDS"))
 check("休眠（go_idle）：常驻提示换成「休眠中」",
       'pet.set_state_toast("休眠中")' in _gi, _gi[:200])
-check("回到聆听（back_to_listening）：常驻提示挂回「待机中」+ 点动画",
-      'pet.set_state_toast("待机中", dots=True)' in _bl, _bl[:200])
+_listen_ui = _src_b[_src_b.index("def apply_listening_ui"):_src_b.index("def on_pet_bubble_done")]
+check("回到聆听：气泡收完后由 apply_listening_ui 挂「待机中」+ 点动画 + 站姿 + 状态栏",
+      'pet.set_state_toast("待机中", dots=True)' in _listen_ui
+      and "pet.set_state(State.LISTENING.value)" in _listen_ui
+      and "win.set_status(State.LISTENING)" in _listen_ui, _listen_ui[:300])
+_pend = _src_b[_src_b.index("def on_pet_bubble_done"):_src_b.index("def back_to_listening")]
+check("★rev72：气泡收完回调只在 pending 时切聆听（预览钉住时不会被误切）",
+      'listen_ui_pending["v"]' in _pend and "apply_listening_ui()" in _pend, _pend[:240])
+check("★rev72：back_to_listening 在气泡仍显示时压住切聆听（桌宠保持说话姿态）",
+      "pet.is_bubble_visible()" in _bl and "pet.is_bubble_preview()" in _bl
+      and 'listen_ui_pending["v"] = True' in _bl and "apply_listening_ui()" in _bl, _bl[:400])
+check("★rev72：睡下 / 新一轮开口 / 气泡收完回调 三处都清掉 pending（不留残余）",
+      _src_b.count('listen_ui_pending["v"] = False') == 3,
+      str(_src_b.count('listen_ui_pending["v"] = False')))
+check("★rev72：气泡淡出结束回调已注册给桌宠",
+      "pet.set_bubble_done_cb(on_pet_bubble_done)" in _src_b)
 check("静音切换（语音那条路）：弹「已进入 / 已退出静音模式」",
       'pet.flash_toast("已进入静音模式" if on else "已退出静音模式")' in _smm, _smm[:200])
 _ps = _src_b[_src_b.index("def on_power_save_changed"):_src_b.index("pet.set_on_power_save")]

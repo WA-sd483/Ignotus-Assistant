@@ -885,6 +885,7 @@ class _PetBubble(QWidget):
         self._page_started_at = 0.0
         self._hide_after_done = False
         self._hide_cap = None
+        self._done_cb = None            # 气泡真正收完（淡出结束）时的回调（`rev72`）
         self._flip_delta = QPointF(0.0, 0.0)
         self._sprite = None
         self._avail = QRect()
@@ -991,6 +992,21 @@ class _PetBubble(QWidget):
     def is_flipping(self) -> bool:
         """翻转的平移动画是否正在进行。"""
         return self._flip_anim is not None
+
+    # ---- 收尾回调（`rev72`）----
+    def set_done_cb(self, cb):
+        """气泡**真正收完**（淡出结束）时回调一次；`None` = 不回调。
+
+        用途：这一轮说完后气泡还要逐页翻 —— main 把「切回聆听」压在
+        `hide_bubble_when_done()` 之后，等这里回调再切，桌宠才不会在气泡还在讲时
+        就变回待机（用户 2026-10-17 报的静音模式分段 bug）。
+        """
+        self._done_cb = cb
+
+    def _notify_done(self):
+        cb = self._done_cb
+        if cb is not None:
+            cb()
 
     def _char_color(self) -> str:
         """气泡文字的字符格式颜色（#334155）—— 冒烟测试用它守住「别退回调色板色」。"""
@@ -1170,6 +1186,8 @@ class _PetBubble(QWidget):
             return
         if self._hide_after_done:
             return
+        if self._fade_anim is not None:
+            return          # 已经在淡出（强制收起 / 收尾）：等它收完，别再排定时器
         self._hide_after_done = True
         if (self._page_i + 1 >= len(self._pages) and self._page_timer is None
                 and self._page_anim is None):
@@ -1295,6 +1313,7 @@ class _PetBubble(QWidget):
     def _on_fade_done(self):
         self._fade_anim = None
         self.hide()
+        self._notify_done()             # 气泡真的收完了 -> main 可以切回「聆听」了
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -4178,6 +4197,10 @@ class PetWindow(QWidget):
     def is_bubble_visible(self) -> bool:
         """气泡是否正在显示（淡出过程中仍算显示）。"""
         return self._bubble.is_shown()
+
+    def set_bubble_done_cb(self, cb):
+        """气泡**真正收完**（淡出结束）时回调 —— main 用它把「切回聆听」延后。"""
+        self._bubble.set_done_cb(cb)
 
     # ---- 状态提示气泡（贴图正上方：待机中… / 休眠中 / 已唤醒 …）----
 

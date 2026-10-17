@@ -1115,6 +1115,16 @@ check("短回复：收尾请求只补这一页的剩余停留（不会整段重�
 b11._stop_anims()
 check("_stop_anims 把收尾请求与上限一起清掉（新一轮 / 强制收起不留残余）",
       b11._hide_cap is None and b11._hide_after_done is False)
+# ★rev72：气泡**真正收完**（淡出结束）要回调一次 —— main 把「切回聆听」压到这之后，
+#   否则静音模式下第一句一翻页，桌宠就变回待机、气泡却还在讲。
+_done72 = []
+pet11.set_bubble_done_cb(lambda: _done72.append(1))
+pet11.show_bubble("你好呀")
+pet11.hide_bubble()
+check("气泡开始淡出时**还没**回调（要等真正收完）", _done72 == [], str(_done72))
+b11._on_fade_done()
+check("★rev72：淡出结束回调恰好一次", _done72 == [1], str(_done72))
+pet11.set_bubble_done_cb(None)
 pet11.hide_bubble()
 pet11.close()
 qapp.processEvents()

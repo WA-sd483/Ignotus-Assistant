@@ -3,6 +3,7 @@ import datetime
 import random
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -358,17 +359,61 @@ class _SplitSegBridge(QObject):
 #   于是长回复必然踩中 → 必须按字数自适应。
 #   本机实测 `t_gsv(N) = 2.70 + 0.2748·N` 秒（N = 日语字数，±20% 抖动，9 个样本点，
 #   见 `devlog/2026-09-16.md` §一），所以取 **0.45 s/字（≈ 斜率的 1.6 倍）+ 5s 常量**。
+#   ★2026-10-17 第二十八批（`rev72`）真机复现：TTS **冷启动后的第一次**合成 25 字要
+#     **22.0s（0.88 s/字，`app.log` 19:27:46 送 → 19:28:08 完成）**，旧窗口 16.25s 先到
+#     ⇒ 每轮都「先出字、几秒后才出声」。改成两层估法：
+#     ① 没测过速时按 **0.9 s/字**（覆盖冷启动最坏值）；
+#     ② 每次**成功**合成把「秒/字」记进 EMA（`note_synth_seconds`），之后按实测 × 1.6
+#        （`REPLY_TEXT_FALLBACK_SLOWDOWN`）估 —— 给负载抖动留余量。
+#     ★只有真的卡住（窗口到点仍无音频）时才走兜底、放弃同步。
 REPLY_TEXT_FALLBACK_BASE_MS = 5000
-REPLY_TEXT_FALLBACK_PER_CHAR_MS = 450
-# 上限：极端长的回复也不至于让用户干等太久（按上式 160 字才 77s，一般不触顶）
-REPLY_TEXT_FALLBACK_MAX_MS = 90000
+REPLY_TEXT_FALLBACK_PER_CHAR_MS = 900
+REPLY_TEXT_FALLBACK_SLOWDOWN = 1.6
+# 上限：极端长的回复也不至于让用户干等太久（按默认 0.9 s/字，约 128 字触顶）
+REPLY_TEXT_FALLBACK_MAX_MS = 120000
 
 
-def reply_text_fallback_ms(ja_text: str) -> int:
-    """兜底窗口（毫秒）：**按日语字数自适应**（标定与理由见上面的注释）。"""
+_SYNTH_SPEED = {"sec_per_char": 0.0, "samples": 0}
+
+
+def note_synth_seconds(text, seconds) -> None:
+    """记一次**成功**合成耗时（秒），供 `reply_text_fallback_ms` 估下一代窗口。
+
+    只记成功且字数 > 0 的样本；EMA 系数 0.4（新样本）。
+    ★跨线程：由 `_ask_ai` 的工作线程写、主线程读；只整赋值单个 float，GIL 足够。
+    """
+    n = len(str(text or "").strip())
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if n <= 0 or seconds <= 0:
+        return
+    per = seconds / n
+    if _SYNTH_SPEED["samples"] <= 0:
+        _SYNTH_SPEED["sec_per_char"] = per
+    else:
+        _SYNTH_SPEED["sec_per_char"] = (0.6 * _SYNTH_SPEED["sec_per_char"]
+                                        + 0.4 * per)
+    _SYNTH_SPEED["samples"] += 1
+
+
+def reply_text_fallback_ms(ja_text: str, *, sec_per_char=None) -> int:
+    """兜底窗口（毫秒）：**按字数 × 实测合成速度**自适应（理由见上面的注释）。
+
+    `sec_per_char`：测试 / 探针可显式注入；不给则用最近成功合成的 EMA。
+    """
     n = len((ja_text or "").strip())
-    return min(REPLY_TEXT_FALLBACK_BASE_MS + REPLY_TEXT_FALLBACK_PER_CHAR_MS * n,
-               REPLY_TEXT_FALLBACK_MAX_MS)
+    if n <= 0:
+        return REPLY_TEXT_FALLBACK_BASE_MS
+    per = (_SYNTH_SPEED["sec_per_char"] if sec_per_char is None
+           else float(sec_per_char or 0.0))
+    if per > 0:
+        ms = REPLY_TEXT_FALLBACK_BASE_MS + int(round(
+            per * REPLY_TEXT_FALLBACK_SLOWDOWN * 1000 * n))
+    else:
+        ms = REPLY_TEXT_FALLBACK_BASE_MS + REPLY_TEXT_FALLBACK_PER_CHAR_MS * n
+    return min(ms, REPLY_TEXT_FALLBACK_MAX_MS)
 
 
 # 「显示聊天气泡」（检验用；★2026-09-28 右键菜单那一行已下架，API 仍可用）的预览文本：
@@ -714,6 +759,9 @@ def main() -> int:
 
     # ---- 语音识别与唤醒（本地离线）----
     listening = {"active": False}
+    # 本轮「回到聆听」的界面切换是否被压着（`rev72`）：气泡还在逐页显示时置 True，
+    # 等气泡淡出结束（`on_pet_bubble_done`）再真正切姿态 / 状态栏。
+    listen_ui_pending = {"v": False}
     # 是否已经「睡下」（待机 / 说了「休息吧」）。**这是聆听的唯一否决票**：
     # 一旦睡下，任何迟到的回复收尾都不许再把聆听接回来（否则用户会看到
     # 「说了休息吧，她还在听、还在答」—— 静音模式下必现，原因见 `go_idle`）。
@@ -783,6 +831,7 @@ def main() -> int:
             pipe.cancel()
         listening["active"] = False
         wake_timer.stop()
+        listen_ui_pending["v"] = False   # 睡下：上一轮压着的「回到聆听」作废
         pet.hide_bubble()          # 睡下之后不许在桌上留一个气泡
         # 常驻提示换成「休眠中」：关掉主界面后光看贴图（尤其防遮挡形态那张不换帧的
         # 扁平图）也能一眼看出她是睡着了，而不是还在等指令。
@@ -820,6 +869,25 @@ def main() -> int:
         listening["active"] = True
         wake_timer.start(WAKE_TIMEOUT_MS)
 
+    def apply_listening_ui():
+        """把界面切回「聆听」：常驻提示「待机中」+ 贴图站姿 + 状态栏。
+
+        ★`rev72`：这一组**不再**在 `back_to_listening()` 里无条件执行 —— 桌宠气泡还在
+        逐页显示时必须保持「说话」姿态（用户报：静音模式下第一句一翻页，她就变回待机，
+        气泡却还在讲）。等气泡真正收完（`on_pet_bubble_done`）再调这里。
+        """
+        pet.set_state_toast("待机中", dots=True)
+        pet.set_state(State.LISTENING.value)
+        win.set_status(State.LISTENING)
+
+    def on_pet_bubble_done():
+        """气泡淡出结束：若之前把「回到聆听」压着了，这一下补上。"""
+        if listen_ui_pending["v"] and not asleep["v"]:
+            listen_ui_pending["v"] = False
+            apply_listening_ui()
+
+    pet.set_bubble_done_cb(on_pet_bubble_done)
+
     def back_to_listening():
         """收到指令并处理完后，回到聆听状态，继续等待下一条指令。"""
         if asleep["v"]:
@@ -837,10 +905,14 @@ def main() -> int:
         # 这一轮说完了 -> **等气泡这一页停够**再淡出（`rev71`：最后一页不许刚露头就消失；
         # 强制收起仍走 `hide_bubble()`，见 `PetWindow.hide_bubble_when_done`）。
         pet.hide_bubble_when_done()
+        if pet.is_bubble_visible() and not pet.is_bubble_preview():
+            # ★`rev72`（静音模式分段 bug）：气泡还在逐页显示 ⇒ 桌宠**保持说话姿态**，
+            #   等它真正收完（`on_pet_bubble_done`）再切「聆听 + 待机中」。
+            #   以前这里直接切，于是第一句一翻页她就变回待机，气泡却还在讲。
+            listen_ui_pending["v"] = True
+            return
         # 又能等指令了：常驻提示挂回「待机中」，点动画（1s 一个点）自己走。
-        pet.set_state_toast("待机中", dots=True)
-        pet.set_state(State.LISTENING.value)
-        win.set_status(State.LISTENING)
+        apply_listening_ui()
 
     # ---- AI 对话（想）----
     ai_history = {}  # {role_key: [{"role", "content"}]}
@@ -1188,6 +1260,7 @@ def main() -> int:
         `show_pet_bubble`）。
         """
         thinking_ui["pending"] = False
+        listen_ui_pending["v"] = False   # 新一轮开口：上一轮压着的「回到聆听」作废
         win.hide_thinking()
         pet.set_state(State.SPEAKING.value)
         win.set_status(State.SPEAKING)
@@ -1355,6 +1428,7 @@ def main() -> int:
             return      # 已经睡下：迟到的回复不冒字（go_idle 也已让 seq 作废）
         if seq != stream_ui["seq"] or stream_ui["bubble"] or not stream_ui["zh"]:
             return
+        LOG.warning("文字兜底触发（seq=%s）：语音迟迟未就绪 ⇒ 先显示文字（本轮放弃同步）", seq)
         key = stream_ui["key"] or cfg["current_role"]
         split_ui["segs"] = _split_segments(stream_ui["zh"])
         # 兜底**已经放弃同步**（文字先出、声音后到）⇒ 后半段直接交给计时器链推进，
@@ -1498,7 +1572,14 @@ def main() -> int:
                 # 静音 / 静音模式：跳过合成（文字照常显示），省掉一次无用的推理
                 if silent:
                     return None
-                return synthesize_with_bang(key, t, text_language=DEFAULT_TEXT_LANGUAGE)
+                # ★`rev72`：记一次**成功**合成的真实速度（兜底窗口据此自适应）——
+                #   旧标定 0.45s/字 在 TTS 冷启动那一轮实测 0.88s/字 ⇒ 兜底先到，
+                #   文字比声音早好几秒（真机复现）。
+                t0 = time.monotonic()
+                path = synthesize_with_bang(key, t, text_language=DEFAULT_TEXT_LANGUAGE)
+                if path is not None:
+                    note_synth_seconds(t, time.monotonic() - t0)
+                return path
 
             def play(path, on_started):
                 # 界面文字挂到「声音真正开始」那一刻：打开音频设备、读文件都在那之前，
