@@ -1054,6 +1054,79 @@ check("整条淡出归零后不再显示", not b8.is_shown())
 pet8.close()
 qapp.processEvents()
 
+# ---- 16z. ★rev71：气泡收尾「等这一页停够」+ 总时长同源（段间停顿摊进各页）----
+_dw71 = [petmod.bubble_page_dwell_ms(p) for p in _pages]
+check("bubble_page_dwells：不给 total_ms ⇒ 逐页与 220ms/字口径逐位一致",
+      petmod.bubble_page_dwells(_pages) == _dw71, str(petmod.bubble_page_dwells(_pages)))
+_tot71 = sum(_dw71) + 2000
+_ds71 = petmod.bubble_page_dwells(_pages, total_ms=_tot71)
+check("bubble_page_dwells：给 total_ms（阅读时长 + 段间停顿）⇒ 总和补到 total_ms，且每页不比阅读节拍短",
+      sum(_ds71) == _tot71 and all(a >= b for a, b in zip(_ds71, _dw71)), str(_ds71))
+check("bubble_page_dwells：total_ms 比阅读时长短（静音路径）⇒ **不压缩**（可读优先，收尾交给 hide_when_done）",
+      petmod.bubble_page_dwells(_pages, total_ms=3000) == _dw71)
+
+pet11 = new_pet(ALICE, at=(620, 320))
+b11 = pet11._bubble
+check("传 total_ms ⇒ 每页停留按字数分摊（总和 = 本轮时长）",
+      pet11.show_bubble(CN_LONG, total_ms=_tot71) is True
+      and sum(b11._page_ms) == _tot71 and len(b11._page_ms) == b11.page_count,
+      str(b11._page_ms))
+b11._stop_anims()
+b11._on_pop_done()
+while b11.page_index < b11.page_count - 1:
+    b11._on_text_out_done()
+    if b11._page_anim is not None:
+        b11._page_anim.stop()
+        b11._page_anim = None
+b11._on_text_in_done()
+check("★最后一页**没有收尾请求**时照旧不排定时器（与四改前逐位一致）",
+      b11._page_timer is None, str(b11.page_index))
+pet11.hide_bubble_when_done()
+check("★hide_when_done：最后一页还没停够 ⇒ **不立刻淡出**，只补「还差的那点时间」",
+      b11._hide_after_done and b11._fade_anim is None and b11._page_timer is not None
+      and 0 < b11._page_timer.interval() <= b11._page_ms[-1],
+      f"{b11._page_timer.interval() if b11._page_timer else None} / {b11._page_ms[-1]}")
+check("★hide_when_done：气泡仍在显示（不是「一叫就没了」）", b11.is_shown())
+check("★hide_when_done 排了安全上限（≤ BUBBLE_HIDE_CAP_MS）",
+      b11._hide_cap is not None and 0 < b11._hide_cap.interval() <= petmod.BUBBLE_HIDE_CAP_MS,
+      str(b11._hide_cap.interval() if b11._hide_cap else None))
+b11._page_timer.setInterval(20)
+b11._page_timer.start()
+_t11 = time.time()
+while b11._fade_anim is None and (time.time() - _t11) < 3.0:
+    qapp.processEvents()
+    time.sleep(0.005)
+check("★补足停留到点 ⇒ **这时才**整条淡出（最后一页不再「刚露头就消失」）",
+      b11._fade_anim is not None, f"{time.time() - _t11:.2f}s")
+if b11._fade_anim is not None:
+    b11._fade_anim.stop()
+    b11._fade_anim = None
+b11._on_fade_done()
+qapp.processEvents()
+
+pet11.show_bubble("你好呀")
+check("短回复（1 页）：没有收尾请求时仍然不排定时器（与四改前一致）",
+      b11.page_count == 1 and b11._page_timer is None)
+pet11.hide_bubble_when_done()
+check("短回复：收尾请求只补这一页的剩余停留（不会整段重等）",
+      b11._hide_after_done and b11._page_timer is not None
+      and 0 < b11._page_timer.interval() <= b11._page_ms[-1],
+      str(b11._page_timer.interval() if b11._page_timer else None))
+b11._stop_anims()
+check("_stop_anims 把收尾请求与上限一起清掉（新一轮 / 强制收起不留残余）",
+      b11._hide_cap is None and b11._hide_after_done is False)
+pet11.hide_bubble()
+pet11.close()
+qapp.processEvents()
+
+_src_main71 = (BASE / "app" / "main.py").read_text(encoding="utf-8")
+check("★结构：`back_to_listening` 改用 `hide_bubble_when_done()`（自然收尾）",
+      "pet.hide_bubble_when_done()" in _src_main71)
+check("★结构：强制收起点仍是 `pet.hide_bubble()`（≥4 处：预览 / 睡下 / 两处重判）",
+      _src_main71.count("pet.hide_bubble()") >= 4, str(_src_main71.count("pet.hide_bubble()")))
+check("★结构：`_enter_speaking_ui` 给气泡传 `total_ms`（总时长同源）",
+      "show_pet_bubble(zh, pages, total_ms=total_ms)" in _src_main71)
+
 print("== 17. 状态提示气泡：贴图正上方（高钉死 30 / 宽随文字 / 深蓝边 + 淡蓝底）==")
 pet9 = new_pet(ALICE, at=(600, 300))
 _t9 = pet9._toast

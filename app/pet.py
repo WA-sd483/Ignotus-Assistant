@@ -111,6 +111,7 @@ BUBBLE_PAGE_BREAK_BACK = 6   # 段边界往回让到最近句读的最大字数�
 BUBBLE_PAGE_BREAK_BACK_LONG = 14  # 切点被标点卡住（带不进本段）时的回让上限：不把「，。」甩到下一段开头
 BUBBLE_PAGE_MIN_TAIL = 12    # 尾段不足这么多字时，把「本段 + 尾巴」对半分（别切出「方。」那样的碎段）
 BUBBLE_FLIP_MS = 500         # 翻转（左右 / 上下让位）的平移动画时长（ms）
+BUBBLE_HIDE_CAP_MS = 20000   # 收尾等待上限（`hide_when_done`）：再长也不把气泡钉在桌上超过 20s
 BUBBLE_FLIP_HYST = 20        # 翻转迟滞（px）：贴边来回拖不许来回翻
 BUBBLE_POP_ANGLE = 15.0      # 起始旋转（视觉**逆时针** 15 度；Qt 正角是顺时针，所以取负）
 BUBBLE_POP_SCALE = 0.30      # 起始缩放
@@ -334,6 +335,31 @@ def bubble_page_dwell_ms(text) -> int:
     """
     n = len(str(text or "").strip())
     return max(BUBBLE_PAGE_MIN_MS, int(round(BUBBLE_PAGE_PER_CHAR_MS * n)))
+
+
+def bubble_page_dwells(pages, total_ms=None) -> list:
+    """把**这一轮的总时长**摊到每一页（ms）。
+
+    `total_ms` = 本轮「阅读时长 + 段间停顿」（由 `main._enter_speaking_ui` 按**同一份**
+    `split_pause_schedule` 算出来，`rev71` 的「节拍同源」）：
+    · 不给 ⇒ 逐页 `bubble_page_dwell_ms`（220ms/字、下限 1.2s，与改动前逐位一致）；
+    · 比逐页总和长（有音频 / 有停顿）⇒ 把多出来的那部分**按字数**摊给各页 ——
+      于是气泡总时长 = 本轮总时长，不会「字还没翻完这一轮就完了」；
+    · 比逐页总和短（静音路径：段间隔 1.0s 比阅读节拍快）⇒ **不压缩**：可读优先，
+      收尾交给 `hide_when_done()` 等它停够（否则 30 字一段只给 1s，越改越看不清）。
+    """
+    base = [bubble_page_dwell_ms(p) for p in pages]
+    if not base or not total_ms:
+        return base
+    extra = int(total_ms) - sum(base)
+    if extra <= 0:
+        return base
+    total_chars = sum(len(str(p).strip()) for p in pages) or 1
+    out = []
+    for p, b in zip(pages, base):
+        n = len(str(p).strip())
+        out.append(b + int(round(extra * n / total_chars)))
+    return out
 
 
 # 段边界往回让时认的句读（中英文 + 收尾括号）：让切点落在**标点之后**，下一段就不会以标点开头
@@ -852,6 +878,13 @@ class _PetBubble(QWidget):
         self._text_op = 1.0
         self._page_timer = None
         self._page_anim = None
+        # ★`rev71`：每页的停留时长（由 `bubble_page_dwells` 算好）/ 这一页从什么时候开始停；
+        #   `_hide_after_done` = 已经收到「这一轮说完了」、等这一页停够再淡出；
+        #   `_hide_cap` = 收尾等待的安全上限（防止极长回复把气泡钉在桌上）。
+        self._page_ms = []
+        self._page_started_at = 0.0
+        self._hide_after_done = False
+        self._hide_cap = None
         self._flip_delta = QPointF(0.0, 0.0)
         self._sprite = None
         self._avail = QRect()
@@ -966,7 +999,7 @@ class _PetBubble(QWidget):
         return cursor.charFormat().foreground().color().name().upper()
 
     # ---- 对外：显示 / 淡出 / 跟随 ----
-    def show_text(self, text, sprite, avail=None, segments=None):
+    def show_text(self, text, sprite, avail=None, segments=None, total_ms=None):
         """把气泡叫出来（文字变了就重算高度与朝向），并**重放**弹出动画。
 
         已经在显示时再叫一次 = 用新文字重放（同一轮里用户抢话 -> 新一轮），不叠加两个气泡。
@@ -980,6 +1013,7 @@ class _PetBubble(QWidget):
         但口癖的单独显示在气泡里也要生效）；不给则与改动前逐位一致（按高度整条分页）。
         """
         self._stop_anims()                 # 上一轮的段定时器 / 淡字动画一律作废，必须**先**停
+        self._hide_after_done = False      # 新一轮：上一轮挂的收尾请求作废
         self._full_text = str(text or "")
         segs = [str(s) for s in (segments or []) if str(s or "").strip()]
         if segs:
@@ -987,6 +1021,7 @@ class _PetBubble(QWidget):
             self._pages = [p for s in segs for p in bubble_pages(s)]
         else:
             self._pages = bubble_pages(self._full_text)
+        self._page_ms = bubble_page_dwells(self._pages, total_ms)
         self._page_i = 0
         self._set_page_text(self._pages[0] if self._pages else self._full_text)
         self._sprite = sprite
@@ -1025,6 +1060,7 @@ class _PetBubble(QWidget):
         if not self.isVisible():
             self._set_frame(0.0, 1.0, 0.0)
             return
+        self._hide_after_done = False      # 强制收起 / 正在收：收尾请求到此为止
         self._stop_anims()
         self._fade_anim = self._run_anim(self._opacity, 0.0, BUBBLE_FADE_MS,
                                          QEasingCurve.Linear,
@@ -1074,22 +1110,101 @@ class _PetBubble(QWidget):
 
     # ---- 内部：分段显示（超长回复，四改）----
     def _schedule_page(self):
-        """排「下一段」的停留定时器 —— **只有多段回复**才会真的排。
+        """排「当前这页」的停留定时器 —— 多页必排；**最后一页只在有收尾请求时才排**。
 
         存 `QTimer` **实例**（不用 `QTimer.singleShot`）：静态方法那个停不掉，而气泡被收起 /
         换新回复时必须能立刻把它掐掉（`_stop_anims`）。
+        ★`rev71`：最后一页也记下「这一页从什么时候开始停」（`_page_started_at`）——
+        收尾时按**还差多少**补足，不能从零重算（那会把最后一页又拖满一整段）。
         """
         if self._page_timer is not None:
             self._page_timer.stop()
             self._page_timer = None
-        if self._page_i + 1 >= len(self._pages):
+        if not self._pages:
+            return
+        self._page_started_at = time.monotonic()
+        last = self._page_i + 1 >= len(self._pages)
+        if last and not self._hide_after_done:
             return
         t = QTimer(self)
         t.setSingleShot(True)
-        t.setInterval(bubble_page_dwell_ms(self._pages[self._page_i]))
-        t.timeout.connect(self._next_page)
+        t.setInterval(self._page_dwell())
+        t.timeout.connect(self._on_page_timeout)
         self._page_timer = t
         t.start()
+
+    def _page_dwell(self) -> int:
+        """当前这页该停多久（`_page_ms` 由 `bubble_page_dwells` 算好；缺省退回逐页 220ms/字）。"""
+        if 0 <= self._page_i < len(self._page_ms):
+            return int(self._page_ms[self._page_i])
+        return bubble_page_dwell_ms(self._pages[self._page_i] if self._pages else "")
+
+    def _page_remain_ms(self) -> float:
+        """当前这页「还差多少才算停够」（ms）。"""
+        if not self._pages:
+            return 0.0
+        elapsed = (time.monotonic() - self._page_started_at) * 1000.0
+        return max(0.0, float(self._page_dwell()) - elapsed)
+
+    def _on_page_timeout(self):
+        """停留到点：还有下一页就翻页；已经是最后一页 ⇒ 这一页停够了，收尾（淡出）。"""
+        self._page_timer = None
+        if self._page_i + 1 >= len(self._pages):
+            self.hide_animated()
+            return
+        self._next_page()
+
+    def hide_when_done(self):
+        """「这一轮说完了」—— **等这一页停够再淡出**，而不是立刻收（用户 2026-10-17 口径）。
+
+        背景：气泡按自己的节拍一页页翻（`bubble_page_dwell_ms`），而「说完」由音频 / 分次计时
+        触发；两者不同源 ⇒ 最后一页常常刚露头就被 `hide_bubble()` 收掉。这里改成：
+        · 还有没翻到的页 ⇒ 记下请求，照常一页页翻，**最后一页停满自己的停留**再淡出；
+        · 已经在最后一页 ⇒ 只补「这一页还差的那点时间」，不重头再等一整段；
+        · **强制收起**（睡下 / 打开主界面 / 新一轮 / 预览关掉）仍走 `hide_animated()`。
+        ★安全上限 `BUBBLE_HIDE_CAP_MS`：再长也不把气泡钉在桌上超过 20s。
+        """
+        if not self.isVisible():
+            self._set_frame(0.0, 1.0, 0.0)
+            self._hide_after_done = False
+            return
+        if self._hide_after_done:
+            return
+        self._hide_after_done = True
+        if (self._page_i + 1 >= len(self._pages) and self._page_timer is None
+                and self._page_anim is None):
+            remain = self._page_remain_ms()
+            if remain > 0:
+                t = QTimer(self)
+                t.setSingleShot(True)
+                t.setInterval(int(remain))
+                t.timeout.connect(self.hide_animated)
+                self._page_timer = t
+                t.start()
+            else:
+                self.hide_animated()
+                return
+        self._arm_hide_cap()
+
+    def _arm_hide_cap(self):
+        """收尾等待的安全上限：剩余停留 + 1.5s，封顶 `BUBBLE_HIDE_CAP_MS`。"""
+        self._cancel_hide_cap()
+        rest = self._page_remain_ms()
+        for j in range(self._page_i + 1, len(self._pages)):
+            dwell = (self._page_ms[j] if j < len(self._page_ms)
+                     else bubble_page_dwell_ms(self._pages[j]))
+            rest += 2 * BUBBLE_TEXT_FADE_MS + dwell
+        t = QTimer(self)
+        t.setSingleShot(True)
+        t.setInterval(int(min(BUBBLE_HIDE_CAP_MS, rest + 1500)))
+        t.timeout.connect(self.hide_animated)
+        self._hide_cap = t
+        t.start()
+
+    def _cancel_hide_cap(self):
+        if self._hide_cap is not None:
+            self._hide_cap.stop()
+            self._hide_cap = None
 
     def _next_page(self):
         """停留到点：先把这段文字淡掉（200ms）—— 换段放在「文字不可见」的那一刻做。"""
@@ -1156,6 +1271,8 @@ class _PetBubble(QWidget):
         if self._page_timer is not None:       # 段定时器不是动画，得单独停
             self._page_timer.stop()
             self._page_timer = None
+        self._cancel_hide_cap()                # 收尾上限也不是动画，同样单独停
+        self._hide_after_done = False          # 「停」= 收尾请求一并作废（`rev71`）
         self._flip_delta = QPointF(0.0, 0.0)
         # 停 = 回到「文字全不透明」的静止态：新一轮回复从头开始时靠这条，
         # 否则会继承上一轮停在半途的淡字透明度（半透明的字）
@@ -4021,18 +4138,32 @@ class PetWindow(QWidget):
 
     # ---- 聊天气泡（出现条件由 main.show_pet_bubble 判定，这里只管画）----
 
-    def show_bubble(self, text, segments=None) -> bool:
+    def show_bubble(self, text, segments=None, total_ms=None) -> bool:
         """在这一轮回复开始时把气泡叫出来，内容是这句中文全文。空文本不显示。
 
-        `segments`：可选的「分次输出」分段（见 `_Bubble.show_text`）——
+        `segments`：可选的「分次输出」分段（见 `_PetBubble.show_text`）——
         给了它，气泡就按这些段分页（口癖会单独占一页）。
+        `total_ms`：本轮总时长（阅读节拍 + 段间停顿，见 `bubble_page_dwells`）——
+        给了它，气泡的**总时长**就与本轮同源（`rev71`）。
         """
         text = str(text or "").strip()
         if not text:
             return False
         self._bubble.show_text(text, self._sprite_rect(), self._avail_rect(),
-                               segments=segments)
+                               segments=segments, total_ms=total_ms)
         return True
+
+    def hide_bubble_when_done(self):
+        """「这一轮说完了」→ 等气泡把**这一页（以及后面没翻到的页）**停够再淡出。
+
+        分工（用户 2026-10-17 口径）：
+        · 这一轮自然说完 ⇒ 用这里（最后一页不许刚露头就消失）；
+        · 强制收起（睡下 / 打开主界面 / 新一轮 / 预览关掉）⇒ 仍用 `hide_bubble()`（立即淡出）。
+        **检验开关开着时同样是空操作**（与 `hide_bubble()` 一致）。
+        """
+        if self._bubble_preview:
+            return
+        self._bubble.hide_when_done()
 
     def hide_bubble(self):
         """淡出气泡（当前没显示时是空操作）。

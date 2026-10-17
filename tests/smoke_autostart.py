@@ -141,6 +141,40 @@ def run_probe(silent: bool, stale: bool = False) -> dict:
     return json.loads(out.read_text(encoding="utf-8"))
 
 
+# ★★上屏顺序（2026-10-16 第二十三批 `rev67`）：探针在方法**入口**打点，这里只比次序。
+def _boot_order(d):
+    """`main()` 的上屏顺序（`win_show` / `startup_notices` / `pet_show` / `pet_repaint` / `exec`）。"""
+    return list(d.get("boot_order") or [])
+
+
+def _notice_before_window(d):
+    """★★提示区必须在 `win.show()` **之前**摆好（如此才与窗口**同一帧**上屏）。
+
+    ★为什么值得钉：`win.show()` 内部就**同步画完第一帧**（真机实测 0.58s 出首帧），
+      `show_startup_notices()` 一旦挪回它之后，用户看到的就是「窗口先出来、提示区晚
+      0.4~1s 才补上」—— 2026-10-16 用户报的原话。
+    """
+    o = _boot_order(d)
+    if "startup_notices" not in o or "win_show" not in o:
+        return False
+    return o.index("startup_notices") < o.index("win_show")
+
+
+def _pet_painted_before_exec(d):
+    """★★桌宠 `show()` 之后、`app.exec()` 之前，必须**同步**画过一帧（`repaint()`）。
+
+    ★判据是「`pet_show` 与 `exec` **之间**出现过 `repaint`」这一条**区间**判断：
+      ①不能写 `o.index("pet_repaint", i)` —— 区间里一次都没有时它**抛 ValueError**，
+        把整套测试炸成 traceback（不是红，是崩）；
+      ②也不能只看 `o.index("pet_repaint")` —— 万一 `repaint()` 被挪到 `show()` **之前**，
+        正序查找会拿那一次当首帧 ⇒ 断言假绿（`rev67` 反向验证的坏变体 3 实测）。
+    """
+    o = _boot_order(d)
+    if "pet_show" not in o or "exec" not in o:
+        return False
+    return any(x == "pet_repaint" for x in o[o.index("pet_show") + 1:o.index("exec")])
+
+
 # --- 3a. 开机自启启动：不显示主界面、桌宠在桌面且休眠 ---
 sil = run_probe(silent=True)
 if "_error" in sil:
@@ -162,6 +196,8 @@ else:
           sil["left_is_role_page_after_tray_click"] is True)
     check("自启启动：叫回来后桌宠仍在待机", sil["pet_state_after_tray_click"] == "idle",
           sil["pet_state_after_tray_click"])
+    check("★★自启启动：桌宠首帧在事件循环**之前**就同步画掉（`repaint()`，不等 exec）",
+          _pet_painted_before_exec(sil), str(sil.get("boot_order")))
 
 # --- 3b. 普通启动：行为不变（照常显示主界面）---
 nrm = run_probe(silent=False)
@@ -173,6 +209,10 @@ else:
     check("普通启动：桌宠也显示", nrm["pet_visible_at_start"] is True)
     check("普通启动：无「已开机自启」提示",
           not any("已开机自启" in m for m in nrm["messages"]), str(nrm["messages"]))
+    check("★★普通启动：提示区排在 `win.show()` **之前**（窗口 / 提示同一帧上屏）",
+          _notice_before_window(nrm), str(nrm.get("boot_order")))
+    check("★★普通启动：桌宠首帧在事件循环**之前**就同步画掉（`repaint()`，不等 exec）",
+          _pet_painted_before_exec(nrm), str(nrm.get("boot_order")))
 
 # --- 3c. 启动项过时：启动时自动改写并告知 ---
 heal = run_probe(silent=False, stale=True)

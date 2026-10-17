@@ -93,11 +93,31 @@ class _SpyWindow(m.MainWindow):
         messages.append(str(text))
         return super().add_system_message(text, *a, **k)
 
+    # ★2026-10-16 第二十三批：记「上屏顺序」—— `main()` 必须**先摆提示区、再 show 窗口**。
+    #   主窗口在 `show()` 内部就同步画完第一帧，提示区排在它之后就只能是"下一帧补上"，
+    #   真机上的表现正是用户报的「窗口先出来、提示晚一秒」。见 docs/02 §43。
+    def show(self):
+        captured.setdefault("order", []).append("win_show")
+        return super().show()
+
+    def show_startup_notices(self):
+        captured.setdefault("order", []).append("startup_notices")
+        return super().show_startup_notices()
+
 
 class _SpyPet(m.PetWindow):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         captured["pet"] = self
+
+    def show(self):
+        captured.setdefault("order", []).append("pet_show")
+        return super().show()
+
+    def repaint(self, *a, **k):
+        # ★桌宠首帧必须**同步**画掉（`repaint()`），不能等事件循环 —— 见 docs/02 §43。
+        captured.setdefault("order", []).append("pet_repaint")
+        return super().repaint(*a, **k)
 
 
 class _FakeTray(QObject):
@@ -130,6 +150,7 @@ class _ShortApp(QApplication):
     """接管 exec()：跑一小段事件循环就返回，让 main() 正常收尾。"""
 
     def exec(self):
+        captured.setdefault("order", []).append("exec")
         loop = QEventLoop()
         QTimer.singleShot(500, loop.quit)
         loop.exec()
@@ -163,6 +184,9 @@ data = {
     "page_index": win._right_stack.currentIndex(),
     "settings_mode": bool(getattr(win, "_settings_mode", False)),
     "messages": list(messages),
+    # ★★上屏顺序（2026-10-16 第二十三批）：`main()` 里「摆提示区 → show 窗口 / 桌宠 →
+    #   桌宠同步画首帧 → 进事件循环」的调用次序；断言在 `smoke_autostart.py` §3。
+    "boot_order": list(captured.get("order", [])),
 }
 
 # 托盘点一下能把主界面叫回来

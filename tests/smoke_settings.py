@@ -3161,12 +3161,38 @@ _src_reset = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_t
 check("启动落位与「重置角色位置」共用同一个 pet_default_pos、且都读 cfg 里那个真值",
       _src_reset.count("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))") == 2,
       str(_src_reset.count("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))")))
-_boot = _src_reset[_src_reset.index("# 先显示窗口和桌宠"):
-                 _src_reset.index("pet.show()")]
+# ★★锚点改成 **AST**（2026-10-16 第二十三批 `rev67`）：原来这句切的是
+#   `_src_reset.index("# 先显示窗口和桌宠")` → `_src_reset.index("pet.show()")` 之间的源码，
+#   而 rev67 给启动段加的注释里也出现了 `pet.show()` 这几个字 ⇒ 右端落到注释上、切片反过来
+#   变空，断言当场假红。这正是 docs/04 §4 那张表里「注释里有同一个词 ⇒ 字符串断言成摆设」
+#   那一格的翻版 —— 认**调用节点**，不认注释里的字。
+_main_fn_node = next(n for n in _ast.walk(_ast.parse(_src_reset))
+                     if isinstance(n, _ast.FunctionDef) and n.name == "main")
+
+
+def _calls_outside_nested_defs(fn_node):
+    """`fn_node` 体内、**不含内层 `def`** 的全部调用。
+
+    ★为什么非要排除内层 def：`main()` 里还有个嵌套的 `reset_pet_pos()`，它调的**同一个**
+      `pet.move(*pet_default_pos(...))` 与启动落位那句一模一样（全项目两处，正是本节的
+      「共用同一处计算」）。不排除的话本断言会数到 2 处、与「启动落位那一处」对不上。
+    """
+    found, stack = [], list(fn_node.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, _ast.Call):
+            found.append(node)
+        stack.extend(_ast.iter_child_nodes(node))
+    return found
+
+
+_move_nodes = [n for n in _calls_outside_nested_defs(_main_fn_node)
+               if _ast.unparse(n) == "pet.move(*pet_default_pos(pet, pet_default_side(cfg)))"]
 check("main.py 启动落位改调 pet_default_pos，不再自己算右下角",
-      "pet.move(*pet_default_pos(pet, pet_default_side(cfg)))" in _boot
-      and "availableGeometry" not in _boot,
-      _boot)
+      len(_move_nodes) == 1 and "availableGeometry" not in _ast.unparse(_main_fn_node),
+      str([n.lineno for n in _move_nodes]))
 check("main.py 把重置动作注入主窗口",
       "win.set_reset_pet_pos(reset_pet_pos)" in _src_reset)
 check("重置走的是**直接落位**（reset_pet_pos 里没有任何动画）",
@@ -4669,7 +4695,8 @@ check("★非流式回退的 on_tts_reveal：走统一入口 + `timed=True` + sl
       "_start_reply_display(key, zh, timed=True)" in _rev
       and "_run_pending_action()" in _rev and "asleep" in _rev, _rev[:200])
 _bl = _src_b[_src_b.index("def back_to_listening"):_src_b.index("# ---- AI 对话")]
-check("这一轮结束（back_to_listening）收气泡", "pet.hide_bubble()" in _bl, _bl[:120])
+check("这一轮结束（back_to_listening）**等这一轮的气泡翻完再收**（hide_bubble_when_done，不是立刻淡出）",
+      "pet.hide_bubble_when_done()" in _bl and "pet.hide_bubble()" not in _bl, _bl[:200])
 _gi = _src_b[_src_b.index("def go_idle"):_src_b.index("wake_timer.timeout.connect")]
 check("睡下（go_idle）收气泡", "pet.hide_bubble()" in _gi, _gi[:120])
 
@@ -4712,8 +4739,10 @@ check("★★顺序：**先**写内存 cfg、**再** save_config（反了就是�
       f"calls={[c.lineno for c in _smm_calls]} writes={_smm_writes}")
 check("★语音那条路的系统消息不再说「本次运行有效 / 重启后自动关闭」（口径已反转）",
       "本次运行有效" not in _smm and "重启后自动关闭" not in _smm, _smm[:400])
-check("收起点至少 5 个（go_idle / back_to_listening / 重判 / show_pet_bubble else / 预览开关）",
-      _src_b.count("pet.hide_bubble()") >= 5, str(_src_b.count("pet.hide_bubble()")))
+check("强制收起点至少 4 个（go_idle / 重判 / show_pet_bubble else / 预览开关）"
+      " + 1 个延后收（back_to_listening 的 hide_bubble_when_done）",
+      _src_b.count("pet.hide_bubble()") >= 4 and _src_b.count("pet.hide_bubble_when_done()") >= 1,
+      f"hide={_src_b.count('pet.hide_bubble()')} deferred={_src_b.count('pet.hide_bubble_when_done()')}")
 
 # ========== 7b. 桌宠状态提示气泡的触发点（main.py / gui.py 源码断言）==========
 # 关掉主界面只剩贴图（防遮挡形态更是一张不换帧的扁平图）时，分不清「等指令 / 睡着 / 静音」
@@ -4749,9 +4778,19 @@ check("防遮挡切换：聊天区落的也是同一句（win.add_system_message
       "win.add_system_message(text)" in _ps, _ps[:420])
 check("静音切换（设置页那条路）：主程序注册了 win.set_mute_mode_cb",
       "win.set_mute_mode_cb(" in _src_b, "没注册回调 → 设置页切静音时桌宠不弹提示")
+# ★★锚点同样改成 **AST**（`rev67`）：原来切的是「`pet.move(...)` 之后 2000 个字」，
+#   而 rev67 把「上屏前的启动消息」（含这句 `pet.set_state`）挪到了 `pet.move()` **前头**
+#   ⇒ 切片里再也找不到它。现在直接取**那个 `if silent_boot:` 语句本身**（含 `pet.set_state(
+#   State.IDLE.value)` 的那一个），顺带把「任何 toast」也一起禁掉（`flash_toast` 同禁）。
+_src_lines_b = _src_b.splitlines()
+_boot_if = next(n for n in _ast.walk(_ast.parse(_src_b))
+                if isinstance(n, _ast.If)
+                and "pet.set_state(State.IDLE.value)" in _ast.unparse(n))
+_boot_region = "\n".join(_src_lines_b[_boot_if.lineno - 1:_boot_if.end_lineno])
 check("冷启动 / 开机自启**不**挂「休眠中」（那是「用户让她睡下」才有的那一刻）",
-      "pet.set_state(State.IDLE.value)" in _src_b[_src_b.rindex("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))"):][:2000]
-      and "set_state_toast" not in _src_b[_src_b.rindex("pet.move(*pet_default_pos(pet, pet_default_side(cfg)))"):][:2000],
+      "pet.set_state(State.IDLE.value)" in _boot_region
+      and "set_state_toast" not in _boot_region
+      and "flash_toast" not in _boot_region,
       "开机就顶一个提示反而吵")
 check("挂常驻提示只有两处（唤醒 / 回到聆听），收常驻提示只有两处（两个「转思考」入口）",
       _src_b.count('pet.set_state_toast("待机中", dots=True)') == 2

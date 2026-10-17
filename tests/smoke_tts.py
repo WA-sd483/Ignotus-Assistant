@@ -516,6 +516,64 @@ check("★rev65：正对照 —— 合规日语照常下发请求（否则上面
       _good8 is True and _good_calls8 == 1, str((_good8, _good_calls8)))
 
 
+# ========== 9. ★rev66：参考音频 ↔ prompt_text 是不是**同一段话**（防「唤醒第一句没语音」） ==========
+# 根因**不在代码而在数据**：`alice_ref.wav` 长 10.00s，而 `prompt_text` 只写到第 8.1s
+# （末尾还有约 1.2s「アリスは先生を…」没人认领）。GPT-SoVITS 把 `prompt_text` 当**对齐锚点**，
+# 锚点与音频错位时会**吞掉目标文本的开头** —— 真机表现就是「每次唤醒的第一句没有语音」，
+# 而且这种坏样本**总长反而更长** ⇒ `_wav_too_short` 那条判据一次都不报（见 docs/02 §42）。
+# 这里只钉**纯函数 + 门槛**（不跑服务、不读音频）：
+#   `extra` / `coverage` 算得对不对 ⇒ 拿**真机 ASR 转写的原字符串**对拍；
+#   门槛是**绝对字面量** ⇒ 钉死 0.10 / 0.80，以后改窄改宽都得在这里同步。
+from tools import check_ref  # noqa: E402
+
+check("★rev66：门槛是绝对字面量 —— OK_EXTRA == 0.10",
+      check_ref.OK_EXTRA == 0.10, str(check_ref.OK_EXTRA))
+check("★rev66：门槛是绝对字面量 —— OK_COVERAGE == 0.80",
+      check_ref.OK_COVERAGE == 0.80, str(check_ref.OK_COVERAGE))
+
+check("rev66：normalize 只留「字」（去标点 / 空白 / 拉丁）",
+      check_ref.normalize("あ、い！ jp.") == "あいjp", check_ref.normalize("あ、い！ jp."))
+
+_P_ALICE = tts.ROLE_REF["alice"]["prompt_text"]
+_P_ELLEN = tts.ROLE_REF["ellen"]["prompt_text"]
+# ★真机实测原字符串（SenseVoice 转写），别改成「理想字符串」—— 对拍的意义就在这里
+_ASR_ALICE_OLD = ("ブルーアーカイブ 勇者よ 光 があなたと 共 にあらん こと を ようこそ先生、"
+                  "アリス は先生を。")
+_ASR_ALICE_NEW = "ブルーアーカイブ 勇者よ 光 があたと 共 にあらん こと は ようこそ先生。"
+_ASR_ELLEN = "走吧，好累，我出门了，嗯，我尾巴该护理。"
+
+_ex_old, _cv_old = check_ref.compare(_P_ALICE, _ASR_ALICE_OLD)
+check("★rev66：**修前**（10.0s 参考）⇒ 判「不一致」，extra ≈ 0.184 / coverage == 1.000",
+      abs(_ex_old - 0.184) < 0.01 and _cv_old == 1.0 and check_ref.judge(_ex_old, _cv_old) is False,
+      str((round(_ex_old, 3), round(_cv_old, 3))))
+_ex_new, _cv_new = check_ref.compare(_P_ALICE, _ASR_ALICE_NEW)
+check("★rev66：**修后**（8.2s 参考）⇒ 判「一致」，extra ≈ 0.033 / coverage ≈ 0.935",
+      abs(_ex_new - 0.033) < 0.01 and abs(_cv_new - 0.935) < 0.01
+      and check_ref.judge(_ex_new, _cv_new) is True,
+      str((round(_ex_new, 3), round(_cv_new, 3))))
+_ex_el, _cv_el = check_ref.compare(_P_ELLEN, _ASR_ELLEN)
+check("rev66：ellen 那一对（中文参考）本来就一致 —— 负对照，门槛别改到连它也拦",
+      check_ref.judge(_ex_el, _cv_el) is True,
+      str((round(_ex_el, 3), round(_cv_el, 3))))
+
+# 门槛边界：**恰好等于**门槛要过（判据是 `<=` / `>=`），越界一点点就不过
+check("rev66：边界 extra == OK_EXTRA ⇒ 一致（判据是 ≤）",
+      check_ref.judge(0.10, 1.0) is True, str(check_ref.judge(0.10, 1.0)))
+check("rev66：边界 extra 略超（0.101）⇒ 不一致",
+      check_ref.judge(0.101, 1.0) is False, str(check_ref.judge(0.101, 1.0)))
+check("rev66：边界 coverage == OK_COVERAGE ⇒ 一致（判据是 ≥）",
+      check_ref.judge(0.0, 0.80) is True, str(check_ref.judge(0.0, 0.80)))
+check("rev66：边界 coverage 略低（0.79）⇒ 不一致",
+      check_ref.judge(0.0, 0.79) is False, str(check_ref.judge(0.0, 0.79)))
+
+check("rev66：任一侧为空 ⇒ (1.0, 0.0) 且判「不一致」（空缺省成危险值，不省略成安全值）",
+      check_ref.compare("", "あ") == (1.0, 0.0) and check_ref.compare("あ", "") == (1.0, 0.0)
+      and check_ref.compare("", "") == (1.0, 0.0)
+      and check_ref.judge(*check_ref.compare("", "あ")) is False,
+      str((check_ref.compare("", "あ"), check_ref.compare("あ", ""))))
+check("rev66：wav_seconds 读不出文件 ⇒ 0.0（不抛异常）",
+      check_ref.wav_seconds(str(Path(__file__).resolve().parent / "_no_such_ref.wav")) == 0.0,
+      str(check_ref.wav_seconds("_no_such_ref.wav")))
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")
 print("FAILED: " + ", ".join(fails) if fails else "ALL_OK")
 sys.exit(1 if fails else 0)

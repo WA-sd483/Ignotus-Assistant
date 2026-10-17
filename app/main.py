@@ -1,4 +1,6 @@
 """入口：组装主窗口、桌宠、系统托盘，并联动状态。"""
+import datetime
+import random
 import sys
 import threading
 from pathlib import Path
@@ -15,7 +17,7 @@ from .config import (SWITCHABLE_ROLES, current_api_name, get_current_api, is_fir
 #   必须带上角色（`current_api_name(cfg, key)`）—— 直接读 `cfg["current_api"]` 拿到的是个 dict，
 #   与 `api_name` 比较会**永远不等** ⇒ 每条回复都被当成「API 被切走了」丢掉（界面：她一声不吭）。
 from .gui import MainWindow
-from .pet import PetWindow
+from .pet import PetWindow, bubble_page_dwell_ms
 from .state import State
 from . import stats
 from . import health          # ★P2（2026-10-02）：诊断内核（提示区 / 自检 共用同一份判据）
@@ -154,33 +156,129 @@ def _pending_action_hint(action) -> str:
     return "[将执行] " + tpl.format(label=label) + "请用你的语气确认你这就去做。"
 
 
-# ---- 唤醒后的「主动打招呼」提示词（2026-09-30，用户报「初次唤醒太单调、老是同一句」）----
+# ---- 唤醒后的「主动打招呼」提示词（2026-09-30 起：轮转换角度 + 回带上次那句，防「每次都同一句」）----
 # ★为什么要**轮流换角度 + 把上次那句回带**：这条 `_ask_ai` 走 `add_user_to_history=False`
 #   （招呼不进历史），所以模型看不见自己上次说了什么 —— 上下文**完全相同**时它会稳定地
 #   给出同一句，于是每次唤醒都听见一样的开场。两个保险叠加：
 #   ① 角度按**轮转**取（不是随机）：相邻两次唤醒**必然**换一个角度；
 #   ② 把上次实际说过的那句回带给它，明确要求换一种说法。
 #   （随机也想过，但随机**允许**连着两次撞同一个角度 —— 用户要的正是"别再重复"。）
-_WAKE_GREET_ANGLES = (
-    "这次请换一个话题开场，别只问好（例如问问老师今天想让你做点什么）。",
-    "这次请用游戏里「接到新任务」那样的精神头打一声招呼。",
-    "这次请顺口提一件你最近在玩 / 在做的事，再问老师。",
-    "这次请先喊一声老师，再问问老师今天过得怎么样。",
-    "这次请带点撒娇的味道，说一句你一直想对老师说的话。",
-    "这次请装作刚睡醒、伸个懒腰的样子跟老师说话。",
+#
+# ★★2026-10-16 第二十五批 `rev69`（用户口径）：这一轮拆成**两档**，差别**只在开场有没有问候语**——
+#   · **问候档**（`greet=True`）：用**当前时段**的问好词开场（早上好 / 上午好 / 中午好 / 下午好 /
+#     晚上好 / 还没睡呀 / 夜深了），并把**真实时间**当事实喂进去。修的是真机现象
+#     「明明不是早上，开口却永远"早上好"」—— 根因是**以前这一轮的提示词里没有任何时间信息**，
+#     模型只能按先验猜。
+#   · **普通档**（`greet=False`）：**禁止**任何问候语（中文 / 日语写法都点名禁掉），
+#     直接用一句自然的话开局。
+#   ★★**两档都要回应**（用户口径：「不要每次都问好」≠「不回话」）：照样走 `_ask_ai`，
+#     双语 / `|||` / 分次输出这些**一个字不改**，差别只在提示词。
+#   ★这一整套**只挂在「只喊了唤醒词」那条唤醒路**（`on_text` 里那个 `else` 分支）——
+#     普通对话（含用户自己说「老师早上好」）完全不受影响。
+#
+# 什么时候走问候档（`wake_flavor`，用户口径 2026-10-17 第二次修订）：
+#   ★**完全 1 : 1 随机** —— 每次唤醒独立抛一次硬币（`_GREET_PROB = 0.5`），
+#     **不再看整点、不再有整点必问候、也没有最小间隔 / 每小时一次**（上一版的 5 分钟窗口与 2 : 7
+#     已按用户要求整体撤掉）。判档与时间无关 ⇒ 同一时刻连喊两次，也可能一次问候、一次普通。
+#
+# 时段表（用户口径 2026-10-16：「用词和时间区间按表内设定的来」）——**这张表是唯一真值**，
+# 文档（docs/01 §4 / docs/02 §44）抄的就是它；改时段只改这里。
+_PERIODS = (
+    # (时段名, 起始小时（含）, 该时段的问候词)
+    ("凌晨", 0, "还没睡呀"),
+    ("早上", 5, "早上好"),
+    ("上午", 9, "上午好"),
+    ("中午", 11, "中午好"),
+    ("下午", 13, "下午好"),
+    ("晚上", 18, "晚上好"),
+    ("深夜", 23, "夜深了"),
 )
 
+_WEEKDAY_CN = "一二三四五六日"
 
-def wake_greeting_prompt(last: str = "", index: int = 0) -> str:
-    """组装「老师把你唤醒了、主动打个招呼」这一轮的提示词（见 `_WAKE_GREET_ANGLES`）。
 
-    `last` = 上一次**实际说过**的招呼（空串 = 第一次唤醒）；`index` = 轮转号（调用方递增）。
+def period_of(now):
+    """本地时间 `now` 落在哪个时段 ⇒ `(时段名, 该时段的问候词)`（按 `_PERIODS` 的起始小时比）。"""
+    cur = _PERIODS[0]
+    for item in _PERIODS:
+        if now.hour >= item[1]:
+            cur = item
+        else:
+            break
+    return (cur[0], cur[2])
+
+
+def time_fact_line(now) -> str:
+    """给模型看的**时间事实**一行（只进问候档的提示词）。
+
+    ★把「现在该说的是『X』」写进**事实本身**：模型手上唯一的时间依据就是这一行，
+    比另写一句"要问候"更稳（同一类教训见 docs/02 §26.4）。
     """
-    angle = _WAKE_GREET_ANGLES[index % len(_WAKE_GREET_ANGLES)]
-    parts = ["（老师刚刚叫了你的名字把你唤醒，请用你的人设和语气主动向老师打个招呼问好。",
-             angle]
+    name, greet = period_of(now)
+    return ("[当前时间] %04d-%02d-%02d 星期%s %02d:%02d（%s，现在该说的是「%s」）"
+            % (now.year, now.month, now.day, _WEEKDAY_CN[now.weekday()],
+               now.hour, now.minute, name, greet))
+
+
+# 角度池：元素 = `(允许的时段元组, 角度文本)`；时段元组为空 = 所有时段都能用。
+# ★分两池（`rev69`）：问候档只从 `_WAKE_GREET_ANGLES` 取、普通档只从 `_WAKE_PLAIN_ANGLES` 取 ——
+#   「装作刚睡醒」那种角度放进普通档会在半夜显得莫名其妙，所以它留在问候档、且**只准早上 / 上午**用。
+_WAKE_GREET_ANGLES = (
+    ((), "这次请先用当前时段的问候语问一声好，再顺口说一句你此刻想对老师说的话。"),
+    ((), "这次请用游戏「接通语音」那样的精神头，先用问候语报告你已待命。"),
+    ((), "这次请先问一声好，再问问老师今天有什么安排、说一句你愿意陪着一起做。"),
+    (("早上", "上午"), "这次请装作刚睡醒、伸个懒腰的样子问一声好（**只准早上 / 上午这样开场**）。"),
+)
+_WAKE_PLAIN_ANGLES = (
+    ((), "这次**不要问好**：直接应一声，问问老师想让你做什么。"),
+    ((), "这次**不要问好**：顺口提一件你最近在玩 / 在做的事，再说你随时能开工。"),
+    ((), "这次**不要问好**：先喊一声老师，问问他刚才在忙什么。"),
+    ((), "这次**不要问好**：带点撒娇的味道，说你一直想对老师说的一句话。"),
+)
+
+# 判档的**唯一**参数（`rev70` 的用户口径：完全 1 : 1 随机）
+_GREET_PROB = 0.5           # 每次唤醒独立抽签：问候档 : 普通档 = 1 : 1
+
+
+def _angles_of(pool, period: str) -> list:
+    """按当前时段筛出可用角度文本；万一全被筛掉就退回整池（**绝不返回空表** —— 空表会让 `% 0` 炸）。"""
+    texts = [text for periods, text in pool if not periods or period in periods]
+    return texts or [text for _periods, text in pool]
+
+
+def wake_flavor(*, rng=random.random, p_greet: float = _GREET_PROB) -> bool:
+    """这一轮唤醒走**问候档**（True）还是**普通档**（False）—— **完全 1 : 1 随机**。
+
+    纯函数 + `rng` 可注入 ⇒ 「概率」这件事也能离线断言（生产用 `random.random`，测试传固定值）。
+    ★**判档与时间 / 历史无关**：每次唤醒独立抛一次硬币（`rng() < 0.5`）⇒
+    不因「是不是整点」而必问候、也不记「这小时问过没有」（用户 2026-10-17 口径）。
+    """
+    return rng() < p_greet
+
+
+def wake_greeting_prompt(last: str = "", index: int = 0, now=None, *, greet: bool = True) -> str:
+    """组装「老师把你唤醒了」这一轮的提示词（两档见本段顶部的说明）。
+
+    `last` = 上一次**实际说过**的开场（空串 = 第一次唤醒）；`index` = 轮转号（调用方递增）；
+    `now` = 这一轮的时间（默认取当前本地时间；**测试必须传固定时刻**）；`greet` = 问候档 / 普通档。
+    """
+    now = now or datetime.datetime.now()
+    period, greet_word = period_of(now)
+    texts = _angles_of(_WAKE_GREET_ANGLES if greet else _WAKE_PLAIN_ANGLES, period)
+    angle = texts[index % len(texts)]
+    if greet:
+        parts = ["（老师刚刚叫了你的名字把你唤醒，请用你的人设和语气**主动问一声好**。",
+                 "★问候语必须与下面这一行的时段一致 —— 现在是「%s」，就用「%s」这一档的说法，"
+                 "**不要用别的时段的问候语**。\n" % (period, greet_word),
+                 time_fact_line(now) + "\n",
+                 angle]
+    else:
+        parts = ["（老师刚刚叫了你的名字把你唤醒，请用你的人设和语气**回应**一声。",
+                 "★这一轮**不要问好**：开头不要出现「早上好」「上午好」「中午好」「下午好」「晚上好」"
+                 "「晚安」「おはよう」这类问候语（换一种语言写也不行），直接说一句自然的话。",
+                 angle]
     if last:
-        parts.append(f"★上一次你是这样打招呼的：「{last[:80]}」—— 这次**换一种完全不同的说法**，"
+        parts.append(f"\n★上一次你是这样开场的：「{last[:80]}」—— 这次**换一种完全不同的说法**，"
                      "不要重复上次那句、也不要只改几个字。")
     parts.append("）")
     return "".join(parts)
@@ -629,10 +727,12 @@ def main() -> int:
     #   ⇒ 有了 `awake`，唤醒流程的成立条件就从「不在聆听」收紧成「**还没醒**」；
     #     醒着时再喊唤醒词 = 一句普通的话，走正常交流（用户 2026-09-27 拍板）。
     awake = {"v": False}
-    # 「唤醒主动打招呼」这一轮的状态（2026-09-30，见 `wake_greeting_prompt`）：
-    #   pending = 当前这一轮回复就是唤醒招呼（`on_reply_done` 据此把它记下来）；
-    #   last    = 上一次**实际说过**的招呼原文（回带给模型，要求换一种说法）；
+    # 「唤醒这一轮」的状态（2026-09-30；`rev70` 起回到三键）：
+    #   pending = 当前这一轮回复就是唤醒那一轮（`on_reply_done` 据此把它记下来）；
+    #   last    = 上一次**实际说过**的开场原文（回带给模型，要求换一种说法）；
     #   index   = 轮转号，每唤醒一次 +1（保证相邻两次换角度）。
+    # ★`rev70` 起判档改成**完全 1 : 1 随机**（与时间 / 历史无关）⇒ 原先那两个「小时键」
+    #   整套撤掉（旧整点口径的死状态不留）。
     # ★只活在内存里、**不落盘**：重启后从"第一次唤醒"重新开始，符合直觉。
     greet_ui = {"pending": False, "last": "", "index": 0}
     listener = None  # 退出时用于停止麦克风监听
@@ -734,7 +834,9 @@ def main() -> int:
                 return
             _flush_split()
         rearm_listening()
-        pet.hide_bubble()          # 这一轮说完了 -> 气泡淡出（就是「对话结束」那个点）
+        # 这一轮说完了 -> **等气泡这一页停够**再淡出（`rev71`：最后一页不许刚露头就消失；
+        # 强制收起仍走 `hide_bubble()`，见 `PetWindow.hide_bubble_when_done`）。
+        pet.hide_bubble_when_done()
         # 又能等指令了：常驻提示挂回「待机中」，点动画（1s 一个点）自己走。
         pet.set_state_toast("待机中", dots=True)
         pet.set_state(State.LISTENING.value)
@@ -1042,7 +1144,7 @@ def main() -> int:
         if not pet_bubble_allowed():
             pet.hide_bubble()
 
-    def show_pet_bubble(zh: str, segments=None) -> None:
+    def show_pet_bubble(zh: str, segments=None, total_ms=None) -> None:
         """桌宠聊天气泡：**出现条件只在这一处判** —— 主界面不在聊天界面（关着 / 停在管理·设置页）。
 
         用户看不到聊天区时，这一轮的回复就只剩声音（静音模式下连声音也没有）—— 气泡把这一轮的
@@ -1056,7 +1158,7 @@ def main() -> int:
         （一次性出来），但口癖那一段会**单独占一页**（方案 §10.2 #11）。
         """
         if zh and pet_bubble_allowed():
-            pet.show_bubble(zh, segments=segments)
+            pet.show_bubble(zh, segments=segments, total_ms=total_ms)
         else:
             pet.hide_bubble()
 
@@ -1089,7 +1191,15 @@ def main() -> int:
         win.hide_thinking()
         pet.set_state(State.SPEAKING.value)
         win.set_status(State.SPEAKING)
-        show_pet_bubble(zh, pages)
+        # ★`rev71`（节拍同源）：气泡的**总时长** = 阅读节拍 + 段间停顿，与这一轮同源 ——
+        #   否则气泡按 220ms/字自己算，最后一页会与「这一轮说完」对不上（用户报的那个 bug）。
+        segs = list(pages or [])
+        total_ms = None
+        if len(segs) >= 2:
+            pauses = split_pause_schedule(segs, mute=mute_mode_on())
+            total_ms = int(round(sum(pauses) * 1000)) + sum(
+                bubble_page_dwell_ms(s) for s in segs)
+        show_pet_bubble(zh, pages, total_ms=total_ms)
         # 危险操作排程中：倒计时弹窗与这一句回复**同刻**亮出来（排在气泡后面，互不相干）
         sync_danger_card()
 
@@ -1732,7 +1842,8 @@ def main() -> int:
             if rest:
                 on_command(text)
             else:
-                # 只喊了唤醒词：角色主动打招呼
+                # 只喊了唤醒词：**一定要回应**，但开场问不问候由 `wake_flavor()` 定
+                # （用户口径 2026-10-16：整点窗口必问候、其余按 2:7 抽 —— **不是每次都问好**）。
                 wake_timer.stop()
                 # （`listening["active"]` 这里要置回 False：她转入思考，不再「等指令」）
                 listening["active"] = False
@@ -1743,14 +1854,18 @@ def main() -> int:
                 gname = cfg["roles"][key]["name"]
                 thinking_ui["pending"] = True
                 QTimer.singleShot(1500, lambda: _show_thinking_delayed(gname))
-                # 唤醒招呼：提示词**轮转换角度 + 回带上次那句**（见 `wake_greeting_prompt`）。
+                # 唤醒这一轮：提示词**轮转换角度 + 回带上次那句**（见 `wake_greeting_prompt`）。
                 # 修的是用户 2026-09-30 报的「初次唤醒太单调、出现重复同一句话」——
                 # 招呼不进历史（`add_user_to_history=False`），所以必须**主动把上次那句喂回去**，
                 # 否则模型在完全相同的上下文里会稳定地给出同一句。
+                # ★`rev70`：先判档（问候档 / 普通档）—— **完全 1 : 1 随机**、与时间无关；
+                #   **两档都要回应**，只是提示词不同。
+                wake_now = datetime.datetime.now()
+                greet = wake_flavor()
                 greet_ui["pending"] = True
                 _ask_ai(
                     key,
-                    wake_greeting_prompt(greet_ui["last"], greet_ui["index"]),
+                    wake_greeting_prompt(greet_ui["last"], greet_ui["index"], wake_now, greet=greet),
                     add_user_to_history=False,
                 )
                 greet_ui["index"] += 1
@@ -1785,6 +1900,56 @@ def main() -> int:
     split_seg_bridge = _SplitSegBridge()
     split_seg_bridge.seg.connect(on_split_boundary)
 
+    # ★★上屏顺序（2026-10-16 第二十三批 `rev67`）：**凡是会改可见性的启动逻辑，一律排在
+    #   `win.show()` / `pet.show()` 之前**。真机实测（本机 Windows、普通启动、单位 s）：
+    #     `win.show()` 0.510 调用 → 0.579 就**画完第一帧**（主窗口是**在 `show()` 内部同步画**
+    #     的），而提示区那时还没摆（`show_startup_notices()` 排在 `main()` 最末）⇒ 用户看到的
+    #     就是「窗口先出来、标题栏下方那条提示晚 0.4~1s 才补上」；桌宠贴图同样晚 0.42s
+    #     （0.605 `show()` → **1.005** 才首次 `paintEvent`，它得等事件循环）。
+    #   ⇒ 顺序固定为「启动消息 → 静音闸门 → 提示区 → 上屏」，三样东西**同一帧**出现。
+    #   ⚠️别把这段挪回 `win.show()` 之后 —— 那不是"少走一步"，是**肉眼可见的错帧**。
+    # **刻意不挂「休眠中」提示**：冷启动 / 开机自启不是「用户让她睡下」，一上来就顶个
+    # 提示反而吵。「休眠中」只在 go_idle()（说了「休息吧」/ 唤醒超时）那一刻弹。
+    # 桌宠进入休眠（待机）状态：只播待机帧，等唤醒词把它叫醒；麦克风仍在监听唤醒词
+    if silent_boot:
+        pet.set_state(State.IDLE.value)
+        win.set_status(State.IDLE)
+        win.add_system_message(
+            "已开机自启：主界面收在托盘里（点托盘图标可打开），"
+            f"喊「{cfg['roles'][role_key]['name']}」唤醒我～"
+        )
+    if healed:
+        win.add_system_message(f"开机自启的启动路径已自动更新为新位置：{healed_cmd}")
+
+    # ---- 音色克隆模型缺失 ⇒ 启动即静音（2026-09-22）----
+    # 与设置页里那条「静音滑块锁死在开」是**同一个规则**（docs/01 F7 / docs/02 §22.5），
+    # 这里只是让它在「从没打开过设置页」的情况下也生效：没有模型时合成必然失败，
+    # 与其让她默默一声不出（用户只会以为软件坏了），不如直接进静音模式 ——
+    # 回复更快，界面上也说得清。模型就位时这一段什么都不做（静音仍按老规则从「关」开始）。
+    def _apply_model_gate():
+        from . import voice_model
+        if voice_model.is_installed(cfg):
+            win.refresh_health()          # 让自检拿到「模型就位」这个事实
+            return
+        cfg.setdefault("general", {})["mute_mode"] = True
+        win.sync_mute_mode(True)
+        win.add_system_message(
+            "没有找到音色克隆模型，已自动进入静音模式（回复只输出中文、不出声）。"
+            "可在「设置 → 通用设置 → 语音模型」里查看状态。"
+        )
+        win.refresh_health()              # 刚被判进静音 ⇒ 自检那条要跟着变
+
+    # ★静音闸门**必须排在提示区之前**（判据在 `tests/smoke_health.py`）：没装模型时这一步会
+    #   就地切进静音，先摆提示的话会摆出一句与现状不符的话（说"静音模式已关闭"）。
+    _apply_model_gate()
+
+    # ★★提示区（2026-10-02 改口径）：白名单那条常显 + 语音那条启动时显示一次（5s 倒计时）。
+    #   ★它与下面那句「未提供API」不冲突：那条走聊天区，这条走标题栏下方，互不覆盖。
+    #   ★★必须摆在 `win.show()` **之前**（见本节抬头）：它内部**第一次** `row.setVisible(True)`
+    #     还要吃一次 Qt 的进程级一次性开销（本机实测 **0.40s**，第二次 0.0002s）——
+    #     放在 show 之后，这 0.4s 就正好变成用户眼里的「提示区迟到」。
+    win.show_startup_notices()
+
     # 先显示窗口和桌宠（不等语音识别初始化，避免启动慢）
     if silent_boot:
         # 开机自启：**不弹主界面**，只把桌宠放到桌面上（托盘点一下才打开窗口）
@@ -1817,19 +1982,12 @@ def main() -> int:
     #   `show()` 已在 showEvent 里兜过一次，这里再补一次（此刻窗户已真在屏上），
     #   剩下的交给 PetWindow 那张看门狗表。
     pet.ensure_topmost_band()
-
-    # **刻意不挂「休眠中」提示**：冷启动 / 开机自启不是「用户让她睡下」，一上来就顶个
-    # 提示反而吵。「休眠中」只在 go_idle()（说了「休息吧」/ 唤醒超时）那一刻弹。
-    # 桌宠进入休眠（待机）状态：只播待机帧，等唤醒词把它叫醒；麦克风仍在监听唤醒词
-    if silent_boot:
-        pet.set_state(State.IDLE.value)
-        win.set_status(State.IDLE)
-        win.add_system_message(
-            "已开机自启：主界面收在托盘里（点托盘图标可打开），"
-            f"喊「{cfg['roles'][role_key]['name']}」唤醒我～"
-        )
-    if healed:
-        win.add_system_message(f"开机自启的启动路径已自动更新为新位置：{healed_cmd}")
+    # ★★桌宠的**第一帧**必须在这里同步画掉（2026-10-16 第二十三批 `rev67`）：
+    #   她是 `WA_TranslucentBackground` 的分层窗，`show()` 只把窗户挂上屏 —— 首帧要等事件
+    #   循环转起来才补（真机实测 0.605 `show()` → **1.005** 首次 `paintEvent`，比主窗口晚
+    #   0.42s）。必须 `repaint()`（**同步**）而不是 `update()`（只投递绘制请求、等下一帧）——
+    #   本批要的正是「三个一起上屏」，那 0.4s 的空窗期用户是看得见的。
+    pet.repaint()
 
     # 后台自动拉起 GPT-SoVITS 语音合成服务（不在则启动，避免手动开 start_api）
     try:
@@ -1914,32 +2072,6 @@ def main() -> int:
     danger_timer.setInterval(1000)
     danger_timer.timeout.connect(_tick_danger)
     danger_timer.start()
-
-    # ---- 音色克隆模型缺失 ⇒ 启动即静音（2026-09-22）----
-    # 与设置页里那条「静音滑块锁死在开」是**同一个规则**（docs/01 F7 / docs/02 §22.5），
-    # 这里只是让它在「从没打开过设置页」的情况下也生效：没有模型时合成必然失败，
-    # 与其让她默默一声不出（用户只会以为软件坏了），不如直接进静音模式 ——
-    # 回复更快，界面上也说得清。模型就位时这一段什么都不做（静音仍按老规则从「关」开始）。
-    def _apply_model_gate():
-        from . import voice_model
-        if voice_model.is_installed(cfg):
-            win.refresh_health()          # 让自检拿到「模型就位」这个事实
-            return
-        cfg.setdefault("general", {})["mute_mode"] = True
-        win.sync_mute_mode(True)
-        win.add_system_message(
-            "没有找到音色克隆模型，已自动进入静音模式（回复只输出中文、不出声）。"
-            "可在「设置 → 通用设置 → 语音模型」里查看状态。"
-        )
-        win.refresh_health()              # 刚被判进静音 ⇒ 自检那条要跟着变
-
-    _apply_model_gate()
-
-    # ★★提示区（2026-10-02 改口径）：白名单那条常显 + 语音那条启动时显示一次（5s 倒计时）。
-    #   位置**必须在 `_apply_model_gate()` 之后** —— 那一步会在"没装模型"时就地把静音打开，
-    #   先摆提示的话会摆出一句与现状不符的话（说"静音模式已关闭"，可她已经被切进静音了）。
-    #   ★它与上面那句「未提供API」不冲突：那条走聊天区，这条走标题栏下方，互不覆盖。
-    win.show_startup_notices()
 
     return app.exec()
 

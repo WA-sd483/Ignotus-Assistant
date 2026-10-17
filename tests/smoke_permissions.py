@@ -479,16 +479,92 @@ check("查不出/未覆盖的类型 ⇒ 空串（不打扰模型，也别给假�
       mainmod._pending_action_hint({"type": "list_dir"}) == ""
       and mainmod._pending_action_hint(None) == "")
 
-_g0 = mainmod.wake_greeting_prompt("", 0)
+# ★★2026-10-16 第二十五批 `rev69`：唤醒那一轮拆**两档**（问候档 / 普通档）+ 时段表 + 整点必问候。
+#   下面所有断言都传**固定时刻**（`_T_*`）—— 时段与概率这两件事，不固定时刻就断言不了。
+import datetime as _datetime   # noqa: E402
+import random as _random       # noqa: E402
+
+_T_0300 = _datetime.datetime(2026, 10, 16, 3, 0)
+_T_0600 = _datetime.datetime(2026, 10, 16, 6, 0)
+_T_0603 = _datetime.datetime(2026, 10, 16, 6, 3)
+_T_0700 = _datetime.datetime(2026, 10, 16, 7, 0)
+_T_1405 = _datetime.datetime(2026, 10, 16, 14, 5)
+_T_2300 = _datetime.datetime(2026, 10, 16, 23, 0)
+
+_g0 = mainmod.wake_greeting_prompt("", 0, _T_0700)
 check("唤醒招呼：换个轮转号就换个角度（『别老同一句』就靠这个）",
-      _g0 != mainmod.wake_greeting_prompt("", 1) and _g0.startswith("（") and _g0.endswith("）"), _g0)
+      _g0 != mainmod.wake_greeting_prompt("", 1, _T_0700)
+      and _g0.startswith("（") and _g0.endswith("）"), _g0)
 check("唤醒招呼：把上次那句回带给模型 + 明确要求换说法（招呼不进历史，只能这样防重复）",
-      "上次那句" in mainmod.wake_greeting_prompt("上次那句", 0))
-check("唤醒招呼：角度池 ≥3 条，且按池长轮转回来",
+      "上次那句" in mainmod.wake_greeting_prompt("上次那句", 0, _T_0700))
+check("唤醒招呼：角度池 ≥3 条，且按（**当段可用的**）池长轮转回来（rev69 起角度带时段白名单）",
       len(mainmod._WAKE_GREET_ANGLES) >= 3
-      and mainmod.wake_greeting_prompt("", 0)
-      == mainmod.wake_greeting_prompt("", len(mainmod._WAKE_GREET_ANGLES)),
+      and mainmod.wake_greeting_prompt("", 0, _T_0700)
+      == mainmod.wake_greeting_prompt("", len(mainmod._WAKE_GREET_ANGLES), _T_0700),
       str(mainmod._WAKE_GREET_ANGLES))
+
+print("== 22b. 唤醒两档：时段表 / 完全 1 : 1 随机判档（rev69 建段，rev70 改判法）==")
+_bad_period = []
+for _h in range(24):
+    _name = mainmod.period_of(_datetime.datetime(2026, 10, 16, _h, 0))[0]
+    _want = ("凌晨" if _h < 5 else "早上" if _h < 9 else "上午" if _h < 11 else "中午" if _h < 13
+             else "下午" if _h < 18 else "晚上" if _h < 23 else "深夜")
+    if _name != _want:
+        _bad_period.append((_h, _name, _want))
+check("时段表：24 个整点的时段名逐点对表（凌晨 / 早上 / 上午 / 中午 / 下午 / 晚上 / 深夜）",
+      not _bad_period, str(_bad_period))
+check("时段表：分钟边界对表（04:59→凌晨、05:00→早上、08:59→早上、09:00→上午、22:59→晚上、23:00→深夜）",
+      [mainmod.period_of(_datetime.datetime(2026, 10, 16, h, m))[0]
+       for h, m in ((4, 59), (5, 0), (8, 59), (9, 0), (22, 59), (23, 0))]
+      == ["凌晨", "早上", "早上", "上午", "晚上", "深夜"])
+check("时段表：问候词一格一格对应（还没睡呀 / 早上好 / 上午好 / 中午好 / 下午好 / 晚上好 / 夜深了）",
+      [mainmod.period_of(_datetime.datetime(2026, 10, 16, h, 0))[1]
+       for h in (0, 6, 9, 11, 14, 18, 23)]
+      == ["还没睡呀", "早上好", "上午好", "中午好", "下午好", "晚上好", "夜深了"])
+_fact = mainmod.time_fact_line(_T_1405)
+check("时间事实行：日期 / 星期 / 时:分 / 时段名 / 当段问候词都在（模型手上唯一的时间依据）",
+      "2026-10-16" in _fact and "星期五" in _fact and "14:05" in _fact
+      and "下午" in _fact and "下午好" in _fact, _fact)
+
+_g_greet = mainmod.wake_greeting_prompt("", 0, _T_1405)
+_g_plain = mainmod.wake_greeting_prompt("", 0, _T_1405, greet=False)
+check("★回归钉（本次 bug）：14:05 的问候档喂了时间事实 + 说的是「下午好」那一档，"
+      "且**不出现「早上好」**",
+      "[当前时间]" in _g_greet and "下午好" in _g_greet and "早上好" not in _g_greet, _g_greet)
+check("普通档：**禁问候语**那句在（中文 / 日文写法都点名）+ **不喂时间事实**（她不需要知道几点）",
+      "不要问好" in _g_plain and "おはよう" in _g_plain and "[当前时间]" not in _g_plain, _g_plain)
+check("两档都保留「回带上一次那句 + 要求换说法」（既有保险不许被拆掉）",
+      "上次那句" in mainmod.wake_greeting_prompt("上次那句", 0, _T_1405)
+      and "上次那句" in mainmod.wake_greeting_prompt("上次那句", 0, _T_1405, greet=False))
+check("问候档换时段就换词：07:00→「早上好」、23:00→「夜深了」、03:00→「还没睡呀」",
+      all(w in mainmod.wake_greeting_prompt("", 0, _t) for _t, w in
+          ((_T_0700, "早上好"), (_T_2300, "夜深了"), (_T_0300, "还没睡呀"))))
+check("角度池按时段筛：『刚睡醒』那条只在早上 / 上午取得到（夜里取不到）",
+      any("刚睡醒" in a for a in mainmod._angles_of(mainmod._WAKE_GREET_ANGLES, "早上"))
+      and not any("刚睡醒" in a for a in mainmod._angles_of(mainmod._WAKE_GREET_ANGLES, "深夜")))
+check("角度池：两池都 ≥3 条、任何时段都**不返回空表**（空表会让 `index % 0` 直接炸）",
+      len(mainmod._WAKE_GREET_ANGLES) >= 3 and len(mainmod._WAKE_PLAIN_ANGLES) >= 3
+      and all(mainmod._angles_of(p, _per)
+              for p in (mainmod._WAKE_GREET_ANGLES, mainmod._WAKE_PLAIN_ANGLES)
+              for _per in ("凌晨", "早上", "上午", "中午", "下午", "晚上", "深夜")))
+
+check("1 : 1 判档：rng=0.49 ⇒ 问候档、rng=0.50 ⇒ 普通档（阈值就在正中间；0.5 是开区间上界）",
+      mainmod.wake_flavor(rng=lambda: 0.49)
+      and not mainmod.wake_flavor(rng=lambda: 0.50))
+check("★判档不再看时间 / 历史：形参里没有 now / last_greet_hour / top_minutes（纯 rng 抽签）",
+      not ({"now", "last_greet_hour", "top_minutes"}
+           & set(mainmod.wake_flavor.__code__.co_varnames)),
+      str(mainmod.wake_flavor.__code__.co_varnames))
+check("★整点不再必问候（上一版「06:00 / 06:04 必定问候」已作废）：rng=0.99 ⇒ 普通档",
+      not mainmod.wake_flavor(rng=lambda: 0.99))
+check("参数字面量：`_GREET_PROB == 0.5`（问候 : 普通 = 1 : 1），旧的 `_GREET_TOP_MINUTES` / `_hour_key` 已删",
+      mainmod._GREET_PROB == 0.5
+      and not hasattr(mainmod, "_GREET_TOP_MINUTES")
+      and not hasattr(mainmod, "_hour_key"))
+_rnd = _random.Random(0)
+_hits = sum(mainmod.wake_flavor(rng=_rnd.random) for _ in range(900))
+check("概率口径实测（固定种子抽 900 次）：问候档占比 ≈ 50%（1 : 1）、不带最小间隔",
+      0.45 <= _hits / 900 <= 0.55, "%d/900 = %.3f" % (_hits, _hits / 900))
 
 # ---- 结构校验：接线必须真的在（AST 按结构查，不按行号 / 字符串 —— 见 docs/02 的假绿口径）----
 _TREE_MAIN = _ast.parse(_src_m)
@@ -553,10 +629,28 @@ check("on_reply_done：把这次**实际说过**的招呼记进 `greet_ui[\"last
 _mn = _func_main("main")
 _ginit = [n for n in _ast.walk(_mn) if isinstance(n, _ast.Assign)
           and getattr(n.targets[0], "id", "") == "greet_ui" and isinstance(n.value, _ast.Dict)]
-check("main()：初始化 greet_ui（pending / last / index 三键）",
+check("main()：初始化 greet_ui（pending / last / index 三键；小时键已随 1 : 1 撤掉）",
       len(_ginit) == 1
       and sorted(k.value for k in _ginit[0].value.keys) == ["index", "last", "pending"],
       str(_ginit))
+_ot_calls = [n for n in _ast.walk(_ot) if isinstance(n, _ast.Call)]
+_wf_calls = [n for n in _ot_calls if getattr(n.func, "id", "") == "wake_flavor"]
+_ask_calls = [n for n in _ot_calls if getattr(n.func, "id", "") == "_ask_ai"]
+check("on_text：判档用 `wake_flavor()`（恰好 1 处、**零实参**）且**排在 `_ask_ai(...)` 之前**（AST 行号比）",
+      len(_wf_calls) == 1 and not _wf_calls[0].args and not _wf_calls[0].keywords
+      and len(_ask_calls) == 1
+      and _wf_calls[0].lineno < _ask_calls[0].lineno,
+      "wf=%s ask=%s" % ([n.lineno for n in _wf_calls], [n.lineno for n in _ask_calls]))
+check("★旧整点口径的名字在 main.py 里**一次都不出现**（`_hour_key` / `_GREET_TOP_MINUTES` / 两个「小时键」）",
+      all(s not in _src_m for s in ("_hour_key", "_GREET_TOP_MINUTES",
+                                    "pending_greet_hour", "last_greet_hour")))
+_rd_gkeys = {n.targets[0].slice.value for n in _ast.walk(_rd)
+             if isinstance(n, _ast.Assign)
+             and isinstance(n.targets[0], _ast.Subscript)
+             and getattr(n.targets[0].value, "id", "") == "greet_ui"
+             and isinstance(n.targets[0].slice, _ast.Constant)}
+check("on_reply_done：只写 `last` / `pending` 两个键（小时键已撤，判档与历史无关）",
+      _rd_gkeys == {"last", "pending"}, str(_rd_gkeys))
 check("main.py：弹窗两个按钮已注册（set_danger_callbacks + 两条回调）",
       "win.set_danger_callbacks(on_danger_run_now, on_danger_cancel)" in _src_m
       and "def on_danger_run_now" in _src_m and "def on_danger_cancel" in _src_m)
