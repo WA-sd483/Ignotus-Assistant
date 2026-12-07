@@ -24,6 +24,8 @@ import urllib.request
 from pathlib import Path
 
 from .config import BASE_DIR, DEFAULT_BASE_URL
+from .config_io import atomic_write_json
+from .web_guard import normalize_base_url
 
 # 累计文件：与 config.json 同一个目录（IgnotusAssistant/）。
 # ★冒烟测试一律**注入自己的 path**，不碰这个真文件。
@@ -63,8 +65,7 @@ def _read(path: Path) -> dict:
 def _write(path: Path, data: dict) -> None:
     try:
         p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(p, data)
     except Exception:  # noqa: BLE001
         # 写不进去（只读盘 / 被占用）不该影响聊天本身 —— 这次只是没记住。
         pass
@@ -168,7 +169,7 @@ def endpoint_of(api):
     """`(api_key, base_url)`；口径与 `ai.resolve_endpoint` 一致（留空即官方默认）。"""
     if isinstance(api, dict):
         key = str(api.get("api_key", "") or "")
-        base = str(api.get("base_url", "") or "").strip() or DEFAULT_BASE_URL
+        base = normalize_base_url(api.get("base_url", ""), DEFAULT_BASE_URL)
         return key, base.rstrip("/")
     return str(api or ""), DEFAULT_BASE_URL
 

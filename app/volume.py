@@ -56,11 +56,24 @@ class VolumeSlider(QSlider):
     （拖动一下自动解除静音的逻辑在调用方，见 `pet` / 通用设置）。
     """
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, wheel_adjust=True):
         super().__init__(Qt.Horizontal, parent)
         self.setRange(0, 100)
         self._muted = False
+        # 设置页那一行要把滚轮留给外层滚动区（2026-10-20 用户口径）：
+        # 鼠标停在音量条上滚一下，不该顺手改音量；桌宠右键菜单里的那条仍保持滚轮微调。
+        self._wheel_adjust = bool(wheel_adjust)
         self.setStyleSheet(slider_qss(False))
+
+    def wheelEvent(self, event):  # noqa: N802 (Qt 命名)
+        if not self._wheel_adjust:
+            event.ignore()           # 交还给 QScrollArea：滚轮只用来翻设置页
+            return
+        super().wheelEvent(event)
+
+    def adjusts_with_wheel(self) -> bool:
+        """滚轮是否会改音量（测试与后续控件复用都读这一个判据）。"""
+        return self._wheel_adjust
 
     def set_muted(self, muted: bool) -> None:
         muted = bool(muted)

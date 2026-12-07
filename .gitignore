@@ -12,6 +12,10 @@ __pycache__/
 # stats.json    Token 用量统计
 # launch_task.log  启动日志
 config.json
+config.json.bak
+config.json.corrupt-*
+tools/_reply_probe_config.json
+tools/_reply_probe_config.json.bak
 stats.json
 launch_task.log
 

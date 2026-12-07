@@ -17,8 +17,9 @@
        子线程异常从来不经过它。只装前者会给出「我加了兜底」的**假安全感**。
     ② **不许**把 `propagate` 改回 `True` —— 那会让 `sherpa_onnx` / `onnxruntime` /
        `PySide6` 的噪音灌进日志文件（几百 MB 级）。
-    ③ **不许**在这里 import 任何本项目其它模块 —— 它必须能被最先导入，
-       否则「导入期就崩」这一类失败仍然抓不到。
+    ③ **模块顶部只许导入标准库** —— 它必须能被最先导入，否则「导入期就崩」
+       这一类失败仍然抓不到。本项目模块只能在函数体内延迟导入（如
+       `_attach_file_handler()` 里的脱敏 formatter），且不得形成循环依赖。
 """
 import logging
 import os
@@ -53,12 +54,16 @@ def get_logger(name: str = "") -> logging.Logger:
 
 
 def _attach_file_handler(logger: logging.Logger, level: int) -> Path:
+    # 延迟导入：logging_setup 必须在任何项目模块之前可导入；privacy 只依赖标准库，
+    # 但放在这里能保证导入顺序的约束不被后续改动破坏。
+    from .privacy import RedactingFormatter
+
     path = log_dir() / "app.log"
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(
         path, maxBytes=_MAX_BYTES, backupCount=_BACKUP_COUNT, encoding="utf-8"
     )
-    handler.setFormatter(logging.Formatter(
+    handler.setFormatter(RedactingFormatter(
         "%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     ))

@@ -5,8 +5,24 @@ import os
 import tempfile
 from pathlib import Path
 
+from .config_io import (backup_path, load_json_object_with_recovery, promote_to_backup,
+                        quarantine_corrupt)
+from .logging_setup import get_logger
+from .web_guard import normalize_base_url
+
+LOG = get_logger("config")
+
 BASE_DIR = Path(__file__).resolve().parent.parent          # IgnotusAssistant/
 CONFIG_PATH = BASE_DIR / "config.json"
+
+# 最近一次 load_config() 的恢复说明。空串 = 主配置正常（或首次运行、文件还不存在）。
+# 界面层按需读取；配置模块自己只负责记录与写日志，不决定怎么展示。
+_last_load_warning = ""
+
+
+def config_load_warning() -> str:
+    """返回最近一次配置加载的恢复/损坏说明（本次进程内有效）。"""
+    return _last_load_warning
 
 # 默认 AI 服务端点（每个 API 条目都可各自覆盖，从而兼容任何 OpenAI 兼容模型）
 # DeepSeek 官方文档：模型名请使用 deepseek-flash（旧名 deepseek-chat / deepseek-v4-flash
@@ -40,6 +56,12 @@ DEFAULT_CONFIG = {
     "general": {
         "auto_start": False,       # 开机自启（写 HKCU\\...\\Run，见 app/autostart.py）
         "close_action": "tray",    # tray=最小化到托盘（默认） | quit=关闭软件
+        # 语音识别热词引擎（2026-10-18，`rev77`）：有 `models/asr_hotword/` 时，
+        # 短指令会用热词模型做第二遍识别；模型缺失时自动回退 SenseVoice。
+        "asr_hotword_enabled": True,
+        "asr_hotword_score": 2.0,
+        # Qwen3-ASR 短指令高精度引擎；有 `models/asr_qwen3/` 时启用，缺失自动回退。
+        "asr_qwen3_enabled": True,
         # 静音模式：AI 只输出中文、不做语音合成与播放 —— 去掉「生成日语 + 合成日语」两段时间，
         # 文字在中文吐完的那一刻立即出现（代价是没有声音）。详见 docs/01 §F3/F4。
         # ★★2026-09-29 改口径：**落盘持久化**（用户要求「完全退出后重开要保留开关状态」）——
@@ -50,14 +72,8 @@ DEFAULT_CONFIG = {
         #   沿革与边界见 docs/02 §9.7。
         # ⚠️与下面 patpat_mode 的差别只剩这一条：那一个仍是纯运行时（重启即关）。
         "mute_mode": False,
-        # 分段回复（2026-10-08，第十七批 `rev61`）：**开着 = 允许把一条回复分几次吐出来**
-        # （模型侧按换行分段 + 显示层拆成多条气泡 + 音频按段插停顿）。落地口径见仓库外
-        # `new-proj/角色分次输出方案.md` §13，纯函数在 `app/split_reply.py`。
-        # 开关在「通用设置 → 模式切换」的**第 2 条**（静音模式之后、patpat 之前）。
-        # ★落盘持久化（与 mute_mode / lock_pet 同类）：它是用户的**偏好**，不是运行时状态。
-        # ★关掉 = **完全走改动前的整段路径**（等于这功能不存在）——
-        #   连口癖的「单独显示」也跟着关（用户 2026-10-08 拍板，见方案 §13.1 #4）。
-        "split_reply": False,
+        # 分段回复：2026-12-04 起固定开启，留键只为兼容旧 config.json（代码不再读它）。
+        "split_reply": True,
         # patpat 模式（2026-09-20）：左键点角色贴图 → 叠一只手做「抬起 → 下压」+ 随机一段摸摸音效。
         # 开关在「通用设置 → 模式切换」与「右键角色贴图的菜单」两处，**与其他模式不冲突**（可直接打开）。
         # ★二十一改：这一档**只管「有没有那只手 + 有没有声音」** —— 关着时单击**照样让贴图形变**。
@@ -264,10 +280,11 @@ def _norm_api_entries(raw) -> list:
         name = str(entry.get("name", "")).strip()
         if not name:
             continue
+        base_url = normalize_base_url(entry.get("base_url", "")) or DEFAULT_BASE_URL
         out.append({
             "name": name,
             "api_key": str(entry.get("api_key", "") or "").strip(),
-            "base_url": str(entry.get("base_url", "") or "").strip() or DEFAULT_BASE_URL,
+            "base_url": base_url,
             "model": str(entry.get("model", "") or "").strip() or DEFAULT_MODEL,
         })
     return out
@@ -387,6 +404,7 @@ def pet_default_side(cfg) -> str:
 
 
 def load_config() -> dict:
+    global _last_load_warning
     # ★★必须 **deepcopy**，不能只 `_deep_merge(DEFAULT_CONFIG, {})`。
     #   `_deep_merge` 是**浅拷贝**：`out = dict(base)`，遇到 dict 递归、遇到 **list 直接沿用同一个
     #   对象** ⇒ 没有配置文件时 `cfg["roles"] is DEFAULT_CONFIG["roles"]`，`cfg["roles"]["alice"]`
@@ -397,12 +415,28 @@ def load_config() -> dict:
     #   之后测试里凡是拿默认配置当基准的断言都在跟一份"被污染过的"数据比。
     #   ★这类 bug 不报错、只让后来的断言莫名其妙（本项目最怕的一种）。
     cfg = copy.deepcopy(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        try:
-            override = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    _last_load_warning = ""
+    # 主文件删除、备份还在时也要尝试恢复；否则用户误删 config.json 就等于
+    # 把上一版配置一起丢掉。`load_json_object_with_recovery` 自己会区分
+    # missing / backup / none。
+    if CONFIG_PATH.exists() or backup_path(CONFIG_PATH).exists():
+        override, source, error = load_json_object_with_recovery(CONFIG_PATH)
+        if override is not None:
             cfg = _deep_merge(cfg, override)
-        except Exception:
-            pass
+        if source == "backup":
+            reason = "config.json 缺失" if not CONFIG_PATH.exists() else "config.json 损坏"
+            _last_load_warning = f"{reason}，已从备份恢复：{error}"
+            LOG.warning(_last_load_warning)
+        elif source == "none":
+            _last_load_warning = f"config.json 与备份都无法读取，已使用默认配置：{error}"
+            LOG.error(_last_load_warning)
+        if source in ("backup", "none"):
+            try:
+                saved = quarantine_corrupt(CONFIG_PATH)
+                if saved is not None:
+                    LOG.warning("损坏配置已保留到 %s", saved)
+            except OSError:
+                LOG.exception("保留损坏配置副本失败（继续启动）")
     # API 段：**每个角色一份独立列表**（2026-10-02）。迁移 + 补齐 + 校验全在下面这个纯函数里。
     cfg["apis"], cfg["current_api"] = _normalize_apis(cfg)
     # 音量：默认 0.5，兼容缺失/类型错误，限制在 0.0~1.0
@@ -459,6 +493,14 @@ def load_config() -> dict:
     action = str(general.get("close_action", "tray")).strip().lower()
     general["close_action"] = action if action in ("tray", "quit") else "tray"
     general["auto_start"] = bool(general.get("auto_start", False))
+    # 热词引擎是可选增强：开关只认真正的 bool；分数限制在 0~5，脏值回退 2.0。
+    general["asr_hotword_enabled"] = bool(general.get("asr_hotword_enabled", True))
+    try:
+        _hw_score = float(general.get("asr_hotword_score", 2.0))
+    except (TypeError, ValueError):
+        _hw_score = 2.0
+    general["asr_hotword_score"] = min(5.0, max(0.0, _hw_score))
+    general["asr_qwen3_enabled"] = bool(general.get("asr_qwen3_enabled", True))
     # 静音模式（2026-09-29 起）：**落盘的偏好** —— 用户口径「完全退出后重开要保留开关状态」。
     # ★**只认真正的 bool**：非 bool 的脏值（`""` / `"yes"` / `1` / `[]`…）一律当「关」。
     #   方向是刻意的 —— 宁可不敢静音，也不能因为磁盘上一个脏值就让软件启动即无声
@@ -466,11 +508,8 @@ def load_config() -> dict:
     #   用的是宽松的 `bool(...)`，那是因为它们的默认值本身就是「安全侧」。
     _mute_disk = general.get("mute_mode", False)
     general["mute_mode"] = _mute_disk if isinstance(_mute_disk, bool) else False
-    # 分段回复（2026-10-08）：**与静音模式同一条口径** —— 落盘的**偏好**，且**只认真正的 bool**
-    # （脏值一律当「关」）。方向与 mute_mode 相同：宁可不分次，也不许磁盘上一个脏值把
-    # 输出节奏改掉。★它**不**登记进 `_RUNTIME_ONLY_GENERAL`（那是「不落盘」的名单）。
-    _split_disk = general.get("split_reply", False)
-    general["split_reply"] = _split_disk if isinstance(_split_disk, bool) else False
+    # 分段回复已固定开启（2026-12-04）：旧 config.json 里的值一律忽略，归一成 True。
+    general["split_reply"] = True
     # patpat 模式：★与静音**不同** —— 它仍是**纯运行时状态**，每次启动从「关」开始
     # （磁盘上的值一律忽略；用户 2026-09-20 的口径就是「与其它模式一样，重启即关」）。
     general["patpat_mode"] = False
@@ -600,6 +639,14 @@ def save_config(cfg: dict) -> None:
     # 行为契约**没变**：成功时 `config.json` 里就是新内容；失败时照旧抛异常
     #   （调用方一行都不用改；2026-10-01 实测 22 处 = `gui.py` 17 + `main.py` 5）。
     #   唯一的区别是**失败时原文件完好无损**。
+    # 先保留上一版**有效**配置。当前文件损坏时 promote_to_backup 会拒绝覆盖旧备份，
+    # 因此「一次坏保存」不会把唯一能救命的副本一起弄坏。
+    # ★备份是 best-effort：磁盘满 / 只读 / 杀毒软件锁文件时，不能因为它而让
+    #   主配置也保存失败。主文件仍是原子写，失败时保持旧内容。
+    try:
+        promote_to_backup(CONFIG_PATH)
+    except OSError:
+        LOG.exception("保留配置备份失败（继续保存主配置）")
     fd, tmp = tempfile.mkstemp(
         prefix="config.", suffix=".tmp", dir=str(CONFIG_PATH.parent)
     )

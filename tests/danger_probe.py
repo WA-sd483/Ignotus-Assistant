@@ -13,6 +13,10 @@
   5. 点左边那个**「立刻执行」按钮** -> 跳过倒计时当场执行；
   6. 危险操作的回复是**固定文案**「任务执行中...」/「ミッション実行中...」（**不经过 AI**）；
   7. 倒计时弹窗**等回复开口**才出现（合成慢一点时，命令刚说完的那一刻还没有弹窗）。
+  8. 倒计时期间说「你好 / 打开记事本 / 不要立刻执行 / 取消静音模式」-> **全部忽略**
+     （不写用户消息、不调 AI、不执行动作，排程照旧）；
+  9. 说「取消」-> 撤排程 + 弹窗转红，且**照常问 AI**（角色要回一句）；
+ 10. 说「立刻执行」-> 当场执行，且**不调 AI**（马上关机 / 重启时回复也看不到）。
 
 探针**不联网、不写真 config、不碰注册表、绝不真的关机**：
     `load_config` / `save_config` / `autostart` / `app.asr` / `app.tts` / `app.ai` 全用替身；
@@ -43,6 +47,7 @@ def _stub(name, **attrs):
 
 FEED = {}          # {"cb": 语音识别回调}
 MSGS = []          # 系统消息
+USERS = []         # 用户消息（倒计时里被忽略的话不该出现在这里）
 ASSISTANT = []     # 助手回复文本（聊天区里真正显示出来的）
 CALLS = {"stream": 0, "once": 0}   # AI 调用次数
 AI_ARGS = []                       # 每次**真去问 AI** 时带上的用户文本（危险操作那几轮里不该出现）
@@ -97,7 +102,8 @@ REPLY_JA = "はい！"
 
 
 def _fake_chat_stream(api, persona, history, user_text, action_result=None,
-                      on_event=None, zh_only=False, split_reply=False):
+                      on_event=None, zh_only=False, split_reply=False,
+                      should_stop=None):
     CALLS["stream"] += 1
     AI_ARGS.append(str(user_text))
     if on_event:
@@ -182,6 +188,10 @@ class _SpyWindow(m.MainWindow):
         ASSISTANT.append(str(text))
         return super().add_assistant_message(role_key, name, text, *a, **k)
 
+    def add_user_message(self, text, *a, **k):
+        USERS.append(str(text))
+        return super().add_user_message(text, *a, **k)
+
     def begin_assistant_message(self, role_key, name, text, *a, **k):
         ASSISTANT.append(str(text))
         return super().begin_assistant_message(role_key, name, text, *a, **k)
@@ -233,6 +243,7 @@ def _snap(tag):
         "dlg_number": (dlg.number_text if dlg is not None else ""),
         "notice": captured["win"]._notice_label.text(),
         "messages": list(MSGS),
+        "pet": str(getattr(captured["pet"], "_state", "")),
     }
 
 
@@ -283,8 +294,15 @@ class _ScriptedApp(QApplication):
             ("dlg", None),                   # 回复开口 -> 弹窗与它同刻出现
             ("snap", "card_appeared"),
             ("listen", None),
-            ("feed", "立刻关机"),            # 有排程 -> 跳过倒计时当场执行
+            # 倒计时窗口：除「取消 / 立刻执行」外一律忽略（不写用户消息、不调 AI、不执行）
+            ("feed", "你好"),
+            ("feed", "打开记事本"),
+            ("feed", "不要立刻执行"),
+            ("feed", "取消静音模式"),
+            ("snap", "ignored"),
+            ("feed", "立刻执行"),            # 有排程 -> 跳过倒计时当场执行
             ("async", lambda: bool(RAN)),
+            ("async", lambda: "立刻执行" not in AI_ARGS),
             ("sleep", 0.7),                  # 等淡出（0.5s）跑完
             ("snap", "run_now"),
             ("listen", None),
@@ -292,7 +310,8 @@ class _ScriptedApp(QApplication):
             ("dlg", None),
             ("snap", "before_cancel"),
             ("feed", "取消"),                # 语音取消 -> 红色取消态
-            ("sleep", 0.3),
+            # 取消后**照常走 AI**（用户口径）：等那句回复真的冒出来再采样
+            ("async", lambda: any("爱丽丝在的哦" in s for s in ASSISTANT)),
             ("snap", "cancelled"),
             ("listen", None),
             ("feed", "关机"),
@@ -318,7 +337,7 @@ class _ScriptedApp(QApplication):
 
         def _pump():
             now = time.monotonic()
-            if idx["i"] >= len(plan) or now - moved["t"] > 15:
+            if idx["i"] >= len(plan) or now - moved["t"] > 25:
                 tick.stop()
                 loop.quit()          # 走完（或某一步卡住超时）-> 收尾
                 return
@@ -376,6 +395,7 @@ OUT.write_text(json.dumps({
     "rc": rc,
     "steps": STATE["steps"],
     "assistant": list(ASSISTANT),
+    "user": list(USERS),
     "ai_calls": dict(CALLS),
     "ai_args": list(AI_ARGS),
     "feed_ready": FEED.get("cb") is not None,

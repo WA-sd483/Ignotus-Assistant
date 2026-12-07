@@ -1,28 +1,38 @@
 """入口：组装主窗口、桌宠、系统托盘，并联动状态。"""
 import datetime
+import json
 import random
 import sys
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from .autostart import is_autostart_launch, refresh_command
 from .config import (SWITCHABLE_ROLES, current_api_name, get_current_api, is_first_launch,
-                     is_role_switchable, load_config, pet_default_side, resolve_persona_text,
-                     save_config)   # ★可切换性真值（docs/02 §24）
+                     config_load_warning, is_role_switchable, load_config, pet_default_side,
+                     resolve_persona_text, save_config)   # ★可切换性真值（docs/02 §24）
 # ★current_api_name：API 自 2026-10-02 起是**每个角色一份独立列表**，问「当前用的是哪个」
 #   必须带上角色（`current_api_name(cfg, key)`）—— 直接读 `cfg["current_api"]` 拿到的是个 dict，
 #   与 `api_name` 比较会**永远不等** ⇒ 每条回复都被当成「API 被切走了」丢掉（界面：她一声不吭）。
 from .gui import MainWindow
 from .pet import PetWindow, bubble_page_dwell_ms
+from .squircle import SquircleMenu
 from .state import State
 from . import stats
 from . import health          # ★P2（2026-10-02）：诊断内核（提示区 / 自检 共用同一份判据）
+from . import danger_commands  # ★2026-10-18（`rev75`）：倒计时窗口的语音意图分类（纯函数）
+from . import command_registry  # ★2026-10-18（`rev76`）：声明式指令注册表（纯逻辑）
+from . import settings_registry  # ★2026-10-20：通用设置的声明式语音注册表
+from . import voice_model        # ★2026-10-20：没有音色克隆模型时，语音关静音要先拦下
+from . import diagnostics        # ★2026-12-07：脱敏诊断导出（托盘入口）
+from .utterance import UtteranceAssembler  # ★`rev76`：VAD 碎片合并 / 去重（纯状态机）
 from . import logging_setup
+from . import __version__ as APP_VERSION
+from .lifecycle import stop_in_background
 from . import winapp          # ★进程身份（AppUserModelID / 应用名）：系统 / 管家类软件认应用的前提
 from .logging_setup import get_logger
 # 「分次输出」的纯函数（触发判据 / 拆显示 / 间隔；2026-10-08 第十七批 `rev61`）。
@@ -30,7 +40,6 @@ from .logging_setup import get_logger
 #   而**主线程与 `_ask_ai` 的工作线程都要用它**，必须两边算出**同一份**分段
 #   （否则音频切点与界面气泡就对不上）。
 from .split_reply import (display_segments as split_display_segments,
-                          enabled as split_reply_enabled,
                           segment_ratios as split_segment_ratios,
                           split_schedule as split_pause_schedule,
                           strip_end_period as split_strip_end_period)
@@ -43,6 +52,7 @@ LOG = get_logger("main")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ICON_PATH = BASE_DIR / "assets" / "icon" / "app_icon.png"
+PERSONA_REPLIES_PATH = BASE_DIR / "app" / "data" / "persona_replies.json"
 
 # 桌宠默认位置：右下角，右侧留出菜单空间、底部稍上移（可调）
 MARGIN_RIGHT = 180
@@ -54,8 +64,12 @@ MARGIN_BOTTOM = 40
 # 唤醒后等待指令的超时时间（毫秒）：1 分钟内没收到指令则回到待机
 WAKE_TIMEOUT_MS = 60_000
 
-# 休眠指令：说出这些词后进入待机（睡吧/休息吧 等）
-SLEEP_WORDS = ("睡吧", "休息吧", "睡觉", "晚安", "去睡", "睡了", "休眠", "我要睡了")
+# ---- 本地控制词表（休眠 / 静音 / 防遮挡）----
+# ★2026-10-18（`rev76`）：唯一真值已搬到 `app/data/commands.json`（用户可用仓库根的
+#   `command_aliases.json` 覆盖）。下面几个只读元组是给既有测试 / 展示用的**派生快照**；
+#   真正的判定请走 `command_registry.match_control()`，不要再用 `w in text` 的子串匹配 ——
+#   子串匹配会把「不要休息吗」这类疑问句误当成指令。
+SLEEP_WORDS = command_registry.control_phrases("sleep")
 
 # 权限被拒时**喂给模型**的那句话（2026-10-02 用户点三）。
 # ★它**不是**给用户看的文案，而是一条「这次发生了什么」的结果说明：要让角色按自己的设定
@@ -70,56 +84,124 @@ PERMISSION_DENIED_HINT = (
     "（「权限拦截」「白名单」「路径」这些是内部说法，不要说出来。）"
 )
 
-# 危险级操作的撤销词：只在「确实有待执行的危险操作」时生效，避免闲聊里出现"取消"被误判
-CANCEL_WORDS = (
-    "取消", "别关", "别关机", "别重启", "不要关", "不要关机", "不要重启",
-    "算了", "停下", "停下来", "停止执行", "不执行", "中止", "撤销",
-)
-
-# 「立刻关机」：**跳过剩余倒计时**当场执行（与弹窗左边那个按钮同一条路）。
-# ⚠️ 与 CANCEL_WORDS 一样**只在确实有排程时**才认 —— 没有排程时说「立刻关机」只当作一次普通
-# 「关机」（排进队列 + 弹窗），**绝不直接关机**（防误触发，与「别关机」不被当成指令同一条思路）。
-RUN_NOW_WORDS = (
-    # 通用说法（与弹窗左边那个「立刻执行」按钮同一个意思）
-    "立刻执行", "马上执行", "立即执行", "现在就执行",
-    # 点名到具体操作的说法也认：对着还剩下的几秒干等，说「立刻关机」的人不该被忽略
-    "立刻关机", "马上关机", "立即关机", "现在就关机",
-    "立刻重启", "马上重启", "立即重启", "现在就重启",
-)
+# ★2026-10-18（`rev75`）：倒计时窗口的语音词表已搬到 `app/danger_commands.py`
+#   （槽位语法 + 数据表）；这里不再保留整句白名单，避免两套判据漂移。
 
 # 危险级操作排程后的**固定回复**（中文, 日语）：这一轮**不经过 AI**。
 # ① 「任务执行中…」是状态通报，不是闲聊，让模型自由发挥只会把语义改掉（甚至和倒计时对不上）；
 # ② 短句合成快 —— 静音模式关着时，用户不必等一长句语音念完才能开口说「取消」。
 DANGER_REPLY = ("任务执行中...", "ミッション実行中...")
 
+# 没有音色克隆模型时，语音请求「关闭静音模式」要**由角色本人解释**，不能回「没听清」。
+# 这句只喂给模型当结果说明；对外措辞由人设决定（爱丽丝 / 艾莲各说各的）。
+MUTE_LOCKED_HINT = (
+    "操作结果：老师想关闭静音模式，但本机还没有音色克隆模型，"
+    "关掉以后就一点声音也发不出来，所以现在没有关闭。"
+    "请用你自己的语气告诉老师：要先到「设置 → 通用设置 → 语音模型」下载音色克隆模型，"
+    "下载好以后再来关静音。"
+    "（不要说自己没听清，也不要提程序、系统、权限这类内部说法。）"
+)
+
+# 「没听清」改为角色台词（中文, 日语）：不经过 AI、不消耗 token，但走同一条角色回复 / 语音流水线。
+# ★爱丽丝不使用「邦邦卡邦」：人设限定它只用于接到任务或获得物品，听不清不是新任务。
+NOT_HEARD_REPLY = {
+    "command": {
+        "alice": (
+            "那个……爱丽丝没听清，老师能再说一遍吗？",
+            "あの……アリスはよく聞こえなかったの。先生、もう一度言ってくれる？",
+        ),
+        "ellen": (
+            "哈啊……没听清，再说一遍。",
+            "ふぁ……よく聞こえなかった。もう一回言って。",
+        ),
+    },
+    "action": {
+        "alice": (
+            "那个……爱丽丝没听清老师要打开什么，能再说一遍吗？",
+            "あの……先生が何を開きたいのか、アリスはよく聞こえなかったの。もう一度言ってくれる？",
+        ),
+        "ellen": (
+            "哈啊……要开什么？再说一遍。",
+            "ふぁ……何を開くの？もう一回言って。",
+        ),
+    },
+}
+
+
+# 同名 / 近似候选：不执行、不交给 AI 自由选择，只用角色台词反问。
+AMBIGUOUS_REPLY = {
+    "alice": (
+        "老师，是要打开{labels}吗？请说清楚是哪一个。",
+        "先生、{labels}のどれを開くの？もう少しはっきり言って。",
+    ),
+    "ellen": (
+        "哈啊……{labels}，到底要开哪个？说清楚一点。",
+        "ふぁ……{labels}、どれを開くの？はっきり言って。",
+    ),
+}
+
+
+PERSONA_FALLBACKS = {
+    "mute_locked": (
+        "现在还没有音色克隆模型，静音模式暂时关不掉。"
+        "请先到「设置 → 通用设置 → 语音模型」里下载模型。",
+        "まだ音声クローンのモデルがないので、サイレントモードは今はオフにできません。"
+        "「設定 → 一般設定 → 音声モデル」からモデルをダウンロードしてください。",
+    ),
+    "setting_changed": (
+        "老师，{feedback}。",
+        "先生、設定を変更したよ。",
+    ),
+}
+
+
+def _persona_reply(kind: str, role_key: str) -> tuple[str, str]:
+    """读取按角色分流的固定台词（无 API 时用），返回 `(中文, 日语)`。
+
+    文件缺失 / 角色没配置时回落到爱丽丝；再不行才用一句中性的兜底。
+    数据放在 `app/data/persona_replies.json`，新增角色只要加一个角色键，不用改控制链。
+    """
+    fallback = PERSONA_FALLBACKS.get(kind) or ("设置已经改好了。", "設定を変更したよ。")
+    try:
+        data = json.loads(PERSONA_REPLIES_PATH.read_text(encoding="utf-8"))
+        table = (data or {}).get(kind) or {}
+        item = table.get(role_key) or table.get("alice") or {}
+        zh = str(item.get("zh") or "").strip()
+        ja = str(item.get("ja") or "").strip()
+        if zh and ja:
+            return zh, ja
+    except Exception:  # noqa: BLE001 —— 文案文件坏了也不能让桌宠崩
+        pass
+    return fallback
+
+
+def _setting_reply(role_key: str, feedback: str) -> tuple[str, str]:
+    """把通用设置的命令回执包成角色台词（中文带具体结果，日语按角色口吻）。"""
+    zh, ja = _persona_reply("setting_changed", role_key)
+    return zh.replace("{feedback}", str(feedback or "").strip()), ja
+
+# 这些动作已经带明确目标，不能再被「疑似控制指令」截走。
+STRONG_ACTION_TYPES = frozenset({
+    "open_app", "open_url", "open_path", "list_dir", "query_info", "run_command",
+})
+
+
+def _is_strong_action(action) -> bool:
+    return bool(action) and str(action.get("type") or "") in STRONG_ACTION_TYPES
+
 # 静音模式的语音开关（本地识别，**不经过 AI、也不合成语音**）。
 # 必须在 `detect_action` 之前拦下：「打开静音模式」会被当成"打开某样东西"，
 # 走本地搜索 → Bing 搜索兜底，闹出把「静音模式」当软件名去搜的笑话。
 # 只认这些完整说法（不认光秃秃的「静音」二字），避免闲聊里误切。
-MUTE_ON_WORDS = (
-    "开启静音模式", "打开静音模式", "启动静音模式", "进入静音模式",
-    "静音模式打开", "静音模式开启", "静音模式开",
-    "把静音模式打开", "把静音打开", "开启静音", "打开静音",
-)
-MUTE_OFF_WORDS = (
-    "关闭静音模式", "退出静音模式", "关掉静音模式", "取消静音模式",
-    "静音模式关闭", "静音模式关掉", "静音模式关",
-    "把静音模式关掉", "把静音关掉", "关闭静音", "退出静音", "取消静音",
-)
+MUTE_ON_WORDS = command_registry.control_phrases("mute_on")
+MUTE_OFF_WORDS = command_registry.control_phrases("mute_off")
 
 # 防遮挡形态（桌宠压扁成扁平待机形态，免得挡住别的软件）的语音开关。
 # 同样**必须早于 `detect_action`**：否则「进入防遮挡模式」会被当成「打开某样东西」去搜索兜底。
-# 与静音模式不同的一点：这两个判断**只在状态真的需要切换时**才认（见 `on_command`）——
-# 「退出」那组里有「恢复正常」这种很泛的说法，只在她确实处于防遮挡态时才允许命中，免得闲聊误切。
-POWER_SAVE_ON_WORDS = (
-    "进入防遮挡模式", "开启防遮挡模式", "打开防遮挡模式", "启动防遮挡模式", "防遮挡模式打开",
-    "防遮挡模式开启", "把防遮挡模式打开", "进入防遮挡", "开启防遮挡", "打开防遮挡",
-)
-POWER_SAVE_OFF_WORDS = (
-    "退出防遮挡模式", "关闭防遮挡模式", "关掉防遮挡模式", "取消防遮挡模式", "防遮挡模式关闭",
-    "防遮挡模式关掉", "把防遮挡模式关掉", "退出防遮挡", "关闭防遮挡", "退出防遮挡形态",
-    "恢复正常模式", "恢复正常形态", "恢复正常", "恢复原样",
-)
+# 与静音模式不同的一点：真正的切换只在她**确实处于相反状态**时发生；同状态重复命令本地吞掉，
+# 不再落到搜索兜底。「恢复正常」这类泛词由注册表的疑问句闸门挡住（「你恢复正常了吗」不会被切）。
+POWER_SAVE_ON_WORDS = command_registry.control_phrases("power_save_on")
+POWER_SAVE_OFF_WORDS = command_registry.control_phrases("power_save_off")
 
 # ---- 「打开类」动作：交给 AI 的系统提示（2026-09-30，用户报「说『不清楚』却照样执行」）----
 # 背景：`open_path` / `open_url` / `open_app` / `search` 这四类**不在生成回复前执行** ——
@@ -147,6 +229,13 @@ def _pending_action_hint(action) -> str:
     atype = str((action or {}).get("type") or "")
     if atype == "search":
         kw = str((action or {}).get("keyword") or "").strip()
+        if action.get("file_requested"):
+            status = str(action.get("status") or "")
+            if status == "ambiguous":
+                return (f"[将执行] 本机找到多个与「{kw}」有关的本地文件，系统不会擅自打开其中一个。"
+                        "请如实告诉老师找到多个，让老师说得更具体。")
+            return (f"[将执行] 本机没有找到与「{kw}」匹配的本地文件，系统不会改去浏览器搜索。"
+                    "请如实告诉老师没有找到这个文件。")
         return (f"[将执行] 系统在本地和收藏夹里都没有找到「{kw}」这个软件 / 文件夹 / 网址，"
                 f"马上会在浏览器里搜索「{kw}」，与你这句话同时进行。"
                 "请如实告诉老师你没有找到，并说你会帮老师在浏览器里搜索。")
@@ -278,6 +367,10 @@ def wake_greeting_prompt(last: str = "", index: int = 0, now=None, *, greet: boo
                  "★这一轮**不要问好**：开头不要出现「早上好」「上午好」「中午好」「下午好」「晚上好」"
                  "「晚安」「おはよう」这类问候语（换一种语言写也不行），直接说一句自然的话。",
                  angle]
+    # ★★2026-11-16：招呼轮也必须显式带双语格式。只靠人设时，模型偶尔会只回中文；
+    #   `chat_stream` 随后会为了补日语串行追加请求（最坏 1 + 2×3 次），首唤醒就会长时间无字。
+    parts.append("\n★回复必须严格按人设规定的双语格式输出：`日语：<日语回复>|||中文：<中文回复>`；"
+                 "日语在前、中文在后，**不要只写中文**。")
     if last:
         parts.append(f"\n★上一次你是这样开场的：「{last[:80]}」—— 这次**换一种完全不同的说法**，"
                      "不要重复上次那句、也不要只改几个字。")
@@ -289,35 +382,65 @@ class _TextBridge(QObject):
     text_ready = Signal(str)
 
 
+class _AsrStateBridge(QObject):
+    """ASR 初始化结果回主线程：True = 基础引擎就绪，False = 初始化失败。"""
+
+    changed = Signal(bool)
+
+
+class _AsrInbox(QObject):
+    """ASR 文本的「主线程收件箱」。
+
+    ★启动时语音识别线程会比 UI 处理器先跑起来：`on_asr_chunk` 还没定义前识别到的
+    唤醒词不能丢。`push` 是 QObject 槽（跨线程自动排到主线程），处理器未就绪时先
+    攒在 `_pending`；`set_handler()` 后按原顺序补投。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._handler = None
+        self._pending: list[str] = []
+        self._lock = threading.Lock()
+
+    @Slot(str)
+    def push(self, text: str) -> None:
+        text = str(text)
+        with self._lock:
+            handler = self._handler
+            if handler is None:
+                self._pending.append(text)
+                return
+        handler(text)
+
+    def set_handler(self, handler) -> None:
+        with self._lock:
+            self._handler = handler
+            pending, self._pending = self._pending, []
+        for text in pending:
+            handler(text)
+
+
 class _ReplyBridge(QObject):
     """AI 回复回传（线程安全）。
 
-    ⚠️ 参数个数必须与 `emit(...)` / `on_ai_reply(...)` 完全一致：
-       4 个 str = (role_key, 中文, 日语, 发起请求时的 API 名称)。
-       少一个就会在 worker 线程里抛 `TypeError: only accepts 3 argument(s), 4 given`，
-       线程直接死掉 → 聊天界面不出中文、也没有日语可合成（AI 像"没回复"）。
+    `seq` = 发起请求时的轮次号；主线程用它丢弃迟到回复（取消 / 立即执行 / 新指令）。
     """
-    reply_ready = Signal(str, str, str, str)  # (role_key, 中文, 日语, API 名称)
+    reply_ready = Signal(int, str, str, str, str)  # (seq, role_key, 中文, 日语, API 名称)
 
 
 class _TtsDoneBridge(QObject):
     """TTS 播放完成回传（线程安全），用于切回主线程回到聆听状态。"""
-    done = Signal()
+    done = Signal(int)  # (seq)
 
 
 class _TtsReadyBridge(QObject):
     """TTS 合成完成回传（线程安全），携带音频路径，用于「文字显示 + 声音播放」同步。"""
-    ready = Signal(str, str, str, str)  # (role_key, 中文, 日语, 音频临时路径)
+    ready = Signal(int, str, str, str, str)  # (seq, role_key, 中文, 日语, 音频临时路径)
 
 
 class _SpeakStartBridge(QObject):
-    """整段语音即将出声（线程安全）：文字与声音**同刻**出现的那一刻。
-
-    回复在「日语整段合成完」+「中文吐完」两者都就绪时才开场，所以气泡要在这一刻
-    才建、并且**一次性**写入完整中文 —— 这样「界面出现文字」与「听到声音」是同一
-    时刻（项目里的既有不变式）。信号只带 str（跨线程只能传基本类型）。
-    """
-    started = Signal(str, str)  # (role_key, 完整中文)
+    """整段语音即将出声（线程安全）：文字与声音**同刻**出现的那一刻。"""
+    started = Signal(int, str, str)  # (seq, role_key, 完整中文)
 
 
 class _TtsRevealBridge(QObject):
@@ -333,11 +456,8 @@ class _TtsRevealBridge(QObject):
 
 
 class _ReplyDoneBridge(QObject):
-    """整段回复已完整（线程安全）：写聊天记录，并放行播放（中文吐完是开场的条件之一）。
-
-    ⚠️ 参数个数必须与 `emit(...)` 一致，理由同 `_ReplyBridge`。
-    """
-    done = Signal(str, str, str, str)  # (role_key, 中文, 日语, API 名称)
+    """整段回复已完整（线程安全）：写聊天记录，并放行播放（中文吐完是开场的条件之一）。"""
+    done = Signal(int, str, str, str, str)  # (seq, role_key, 中文, 日语, API 名称)
 
 
 class _SplitSegBridge(QObject):
@@ -416,6 +536,31 @@ def reply_text_fallback_ms(ja_text: str, *, sec_per_char=None) -> int:
     return min(ms, REPLY_TEXT_FALLBACK_MAX_MS)
 
 
+# 文字兜底已经出现、但语音仍未开口时，再给它多久。到点就放弃这一轮语音并恢复待机：
+# 否则 TTS 服务冷启动 / 卡住时，桌宠会一直停在「说话中」（2026-10-21 真机事故）。
+REPLY_AUDIO_ABANDON_MS = 12000
+
+
+def should_abandon_late_audio(seq: int, current_seq: int, asleep: bool,
+                              audio_started: bool) -> bool:
+    """这一轮文字已经先出、语音迟迟未开口时，是否该放弃语音并回收说话态。
+
+    只认**当前轮**、**还没睡下**、且**流水线确实还没开口**。任一条不满足都不许动，
+    免得把正常播放中的声音掐掉、或把新一轮误伤。
+    """
+    return bool(seq == current_seq and not asleep and not audio_started)
+
+
+def should_ignore_wake_repeat(awake: bool, greeting_awaiting_visible: bool,
+                              reply_visible: bool) -> bool:
+    """首次唤醒的招呼还没变成可见回复时，重复的**纯唤醒词**是否该忽略。
+
+    这不是推翻 2026-09-27 的「醒着再喊名字 = 普通交流」：那条只在**第一句已经可见**
+    （或招呼已结束）之后成立。等待期内再喊一次名字只是在催同一个回复，不能再开一轮 AI。
+    """
+    return bool(awake and greeting_awaiting_visible and not reply_visible)
+
+
 # 「显示聊天气泡」（检验用；★2026-09-28 右键菜单那一行已下架，API 仍可用）的预览文本：
 # 故意写**长**（够切三段以上）—— 开一下就能看清
 # 圆角 / 2px 深蓝边 / 尾巴 a·b / 「高度随文字量变化」，以及**四改的分段换字**（看完全程要十几秒，
@@ -446,6 +591,31 @@ def pet_default_pos(pet, side="right") -> tuple:
     return (x, geo.y() + geo.height() - pet.height() - MARGIN_BOTTOM)
 
 
+def _refresh_pet_bubble_state(active, allowed, shown, preview, hide, show):
+    """一次「重判」对桌宠气泡做什么；返回刷新后的 `bubble_ui["shown"]`。
+
+    ★2026-11-16 用户口径：**聊天区可见时不新建气泡，但已经显示的这一次输出不收回**。
+    否则「先冒气泡 → 打开聊天界面」会让同一句话在聊天区和桌宠两边重复、又突然消失；
+    它应当留在桌上，等本轮自然收尾（`hide_bubble_when_done`）再淡出。
+
+    `hide` / `show` 是动作回调（生产里是 `pet.hide_bubble()` / `pet.show_bubble(...)`），
+    拆成纯判据是为了让冒烟能直接断言三条分支，而不必真起 `main()` 的麦克风与 AI。
+    """
+    if not active:
+        if preview or shown:
+            # 预览开关把气泡钉住；`shown` 为真 = 本轮刚结束、气泡还在停最后一页
+            # （`hide_bubble_when_done` 会按自己的停留收尾）⇒ 重判不许把它提前掐掉。
+            return shown
+        hide()
+        return False
+    if not allowed:
+        return shown              # 聊天区现在可见：只禁止新弹，不收起已显示的
+    if not shown:
+        show()
+        return True
+    return shown
+
+
 def main() -> int:
     # ★第一件事（2026-10-01 第五批）：把日志与「未捕获异常」钩子装上。
     #   放在 QApplication 之前 —— 之后任何一步崩了都留痕；幂等，重复调用是空操作。
@@ -464,6 +634,10 @@ def main() -> int:
     # ★应用名 = **所有没显式设标题的顶层窗**的标题兜底（桌宠 / 聊天气泡 / 状态提示 /
     #   思考气泡 / 手图原本都顶着解释器名 `python`，真机实测）。同上。
     app.setApplicationName(winapp.APP_TITLE)
+    # ★2026-10-17 第三十批（`rev74`）：**任务栏图标 = 托盘同一个文件**
+    #   （`assets/icon/app_icon.png`）。主窗口 / 桌宠等顶层窗都没有自己的 `setWindowIcon`，
+    #   这一条是唯一来源；★必须排在窗口创建之前 —— QWidget 构造时把当时的应用图标记下来。
+    app.setWindowIcon(QIcon(str(ICON_PATH)))
     app.setFont(QFont("Microsoft YaHei UI", 10))  # 统一字体，消除 QFont 点大小告警
     # 全局 tooltip 样式：黑色文字 + 白底 + 灰边框（避免默认黑背景闪烁）
     app.setStyleSheet(
@@ -476,6 +650,9 @@ def main() -> int:
     first_launch = is_first_launch()
 
     cfg = load_config()
+    config_warning = config_load_warning()
+    if config_warning:
+        LOG.warning("配置恢复：%s", config_warning)
     role_key = cfg.get("current_role", "alice")
     # ★角色不可切换时兜底（2026-09-28；docs/02 §24）：历史 config 可能把 `current_role`
     #   留在艾莲（用户此前切过去过）⇒ 否则会「开局就停在一个不可切换的角色上」（虽然还能靠
@@ -504,39 +681,162 @@ def main() -> int:
         """
         return bool((cfg.get("general") or {}).get("mute_mode", False))
 
-    # ★P2：语音识别是在**后台线程**里初始化的（见下面的 init_asr），而「一键自检」
+    # ★P2：语音识别是在**后台线程**里初始化的（见上方 init_asr），而「一键自检」
     #   随时可能来问「起来了没」。用一个普通 dict 当跨线程信箱 —— 只存 True / False / None
     #   （初始 None = 还不知道，自检那时会说「正在后台初始化」而不是诬赖它坏了）。
     asr_state = {"ok": None}
 
+    # ★★2026-11-16：语音识别线程**必须早于主窗口构造**启动。用户看到窗口上方的
+    #   启动提示（5s 倒计时）时，如果麦克风还没打开，这几秒里喊唤醒词会直接丢掉。
+    #   现在顺序是：先建好 MicListener 打开麦克风 → 后台载 SenseVoice → 再建主窗口。
+    #   识别引擎没就绪时，VAD 切出来的语音段先进 pending 队列，就绪后按序补识别。
+    listener = None
+    danger_wake_words = tuple(
+        str(w) for role in cfg["roles"].values()
+        for w in role.get("wake_words", []) if str(w).strip()
+    )
+    bridge = _TextBridge()
+    asr_inbox = _AsrInbox()
+    bridge.text_ready.connect(asr_inbox.push)
+    asr_state_bridge = _AsrStateBridge()
+
+    def _report_asr_state(ok: bool):
+        """ASR 初始化结果落到界面（由主线程信号触发，确保 QWidget 调用在主线程）。"""
+        if ok:
+            win.add_startup_status("语音识别已就绪")
+        else:
+            LOG.warning("语音识别初始化失败（聊天区不再显示灰色系统提示）")
+        win.refresh_health()
+
+    asr_state_bridge.changed.connect(_report_asr_state)
+
+    def init_asr():
+        from .asr import MicListener, Recognizer  # 延迟导入 sherpa_onnx
+        from .tools import asr_hotword_terms
+        nonlocal listener
+        try:
+            t_asr = time.monotonic()
+            general = cfg.get("general") or {}
+            recognizer = Recognizer(
+                hotword_enabled=bool(general.get("asr_hotword_enabled", True)),
+                hotword_score=float(general.get("asr_hotword_score", 2.0) or 2.0),
+                hotword_terms=lambda: asr_hotword_terms(danger_wake_words),
+                qwen3_enabled=bool(general.get("asr_qwen3_enabled", True)),
+                # 基础 SenseVoice 与增强引擎都延后：先把麦克风开起来，再在后台加载。
+                defer_primary=True,
+                defer_optional=True,
+            )
+            mic = MicListener(recognizer, on_text=bridge.text_ready.emit)
+            mic.start()
+            listener = mic
+            LOG.info("麦克风已开始监听（基础识别引擎加载中）")
+
+            load_primary = getattr(recognizer, "load_primary", None)
+            if callable(load_primary):
+                load_primary()
+            asr_state["ok"] = True
+            LOG.info("语音识别基础引擎已就绪（%.2fs），麦克风持续监听",
+                     time.monotonic() - t_asr)
+            # ★工作线程没有 Qt 事件循环：`QTimer.singleShot(0, ...)` 在这里**不会触发**。
+            #   `_AsrStateBridge` 在主线程创建，跨线程 emit 会排进主线程队列。
+            asr_state_bridge.changed.emit(True)
+
+            def _load_optional_asr():
+                t_opt = time.monotonic()
+                try:
+                    loader = getattr(recognizer, "load_optional_engines", None)
+                    if callable(loader):
+                        loader()
+                    LOG.info("语音识别增强引擎加载完成（%.2fs）",
+                             time.monotonic() - t_opt)
+                except Exception:  # noqa: BLE001
+                    LOG.exception("语音识别增强引擎加载失败（基础识别不受影响）")
+
+            threading.Thread(target=_load_optional_asr, daemon=True,
+                             name="asr-optional").start()
+        except Exception:  # noqa: BLE001
+            LOG.exception("语音识别初始化失败")
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            listener = None
+            asr_state["ok"] = False
+            asr_state_bridge.changed.emit(False)
+
+    threading.Thread(target=init_asr, daemon=True).start()
+
     win = MainWindow(cfg)
     # ★P2（2026-10-02）：把「外部事实」的取值回调交给主窗口。
-    #   **只有这里知道麦克风 / 语音识别到底起没起来**（它在后台线程里初始化，见下方 init_asr），
+    #   **只有这里知道麦克风 / 语音识别到底起没起来**（它在后台线程里初始化，见上方 init_asr），
     #   所以「一键自检」得从这里拿 —— 别让它自己去猜。
     #   `asr_state` 是个普通 dict：跨线程只传 bool/None（本项目铁律）。
     win.set_health_facts_provider(lambda: health.collect_facts(cfg, asr_ok=asr_state["ok"]))
     win.refresh_health()
     pet = PetWindow(BASE_DIR / cfg["roles"][role_key]["pet_dir"])
 
+    # TTS 冷启动完成 → 主线程显示启动状态（只在非静音时提示「语音模型已就绪」）。
+    tts_ready_bridge = _TtsReadyBridge()
+
+    def _report_tts_ready():
+        if not mute_mode_on():
+            win.add_startup_status("语音模型已就绪")
+
+    tts_ready_bridge.ready.connect(_report_tts_ready)
+
     # 把主窗口带到最前面（托盘点击 / 桌宠右键菜单时调用）
     def show_main_window():
         # 主界面一露头就**重判**桌宠气泡（**必须排在 bring_to_front() 之后**：isVisible() 是那一刻
-        # 才变 True 的，顺序反了会把「开到聊天页该收」判成「还关着 → 允许」）：落到聊天页就收掉
-        # （那句话已经在聊天区里了），停在管理 / 设置页则留着（用户仍然看不到聊天区）。
+        # 才变 True 的，顺序反了会把「开到聊天页」判成「还关着 → 允许补弹」）：落到聊天页只
+        # **不再新建**气泡（已经显示的这一轮保留），停在管理 / 设置页则照旧按条件补弹。
         win.bring_to_front()
         refresh_pet_bubble()
 
     # 系统托盘
     tray = QSystemTrayIcon(QIcon(str(ICON_PATH)), app)
     tray.setToolTip("Ignotus Assistant")
-    tray_menu = QMenu()
-    tray_menu.addAction("打开主界面", show_main_window)
+    tray_menu = SquircleMenu()
+    # ★2026-10-17 第二十九批（`rev73`）：托盘菜单**始终浅色**。Windows 深色模式下系统会把
+    #   原生菜单画成深底，而软件其余界面都是固定浅色 —— 这里用与「铅笔菜单」同一套浅色 QSS
+    #   钉死（★别改用 `setPalette()`：`gui.py` 里那条实测写明会被样式表吃掉）。
+    tray_menu.setStyleSheet(
+        "QMenu{background:#FFFFFF; color:#334155; border:1px solid #E6F1FB; padding:4px;}"
+        "QMenu::item{padding:8px 20px; color:#334155;}"
+        "QMenu::item:selected{background:#E6F1FB; color:#0C447C;}"
+        "QMenu::item:disabled{color:#94A3B8;}"
+        "QMenu::separator{height:1px; background:#E6F1FB; margin:4px 8px;}"
+    )
+    # 「打开主界面」= **聊天界面**（与桌宠右键菜单的「主界面」同一条路：切页 + 前置 + 重判气泡）
+    tray_menu.addAction("打开主界面", lambda: open_pet_nav(0))
     # ★P2（2026-10-02）：托盘里也能拿到「使用引导 / 一键自检 / 检查更新」——
     #   这三件正是「感觉它不太对劲」时最先想找的东西，只藏在设置页里没人想得到。
     tray_menu.addSeparator()
     tray_menu.addAction("使用引导", lambda: win.show_first_run())
     tray_menu.addAction("一键自检", lambda: win.self_check())
     tray_menu.addAction("检查更新", lambda: win.check_update())
+
+    def export_diagnostics():
+        """把当前状态写成脱敏文本，方便用户直接反馈问题。"""
+        try:
+            facts = health.collect_facts(cfg, asr_ok=asr_state["ok"])
+            checks = health.check_all(cfg, tts_installed=facts.get("tts_installed"),
+                                      asr_ok=asr_state["ok"])
+            path = diagnostics.write_report(
+                cfg,
+                checks=checks,
+                version=APP_VERSION,
+                asr_ok=asr_state["ok"],
+                tts_installed=facts.get("tts_installed"),
+                log_path=logging_setup.log_dir() / "app.log",
+            )
+            LOG.info("诊断报告已导出：%s", path)
+            tray.showMessage("Ignotus Assistant", f"诊断报告已导出到：{path}")
+        except Exception:  # noqa: BLE001
+            LOG.exception("导出诊断报告失败")
+            tray.showMessage("Ignotus Assistant", "诊断报告导出失败，详情见日志。")
+
+    tray_menu.addAction("导出诊断", export_diagnostics)
     tray_menu.addSeparator()
 
     # 彻底退出：停麦克风、放行关闭拦截、收起桌宠与托盘、重置当前角色、退出
@@ -544,8 +844,6 @@ def main() -> int:
         # 先标记「正在退出」：此后 closeEvent 一律放行，避免 app.quit() 关闭窗口时
         # 再次走到「关闭软件」分支造成死循环（详见 MainWindow.closeEvent 注释）。
         win.mark_quitting()
-        if listener is not None:
-            listener.stop()
         win.set_hide_to_tray(None)
         try:
             pet.close()
@@ -553,9 +851,21 @@ def main() -> int:
             pass
         tray.hide()
         cfg["current_role"] = "alice"
-        save_config(cfg)
+        try:
+            save_config(cfg)
+        except Exception:  # noqa: BLE001
+            LOG.exception("退出前保存配置失败（继续退出）")
+        # PortAudio 的 stop/close 没有超时参数：先隐藏界面、保存配置，再把停止动作
+        # 放到 daemon 线程里；主线程最多等 150ms，绝不把「关不掉」留给用户。
+        stop_in_background(listener, name="microphone", wait=0.15)
+        try:
+            danger_timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
         QTimer.singleShot(0, app.quit)
 
+    # 退出上方放「设置」（与桌宠右键菜单的「设置」同一条路：落到通用设置页）
+    tray_menu.addAction("设置", lambda: open_pet_nav(2))
     tray_menu.addAction("退出", quit_app)
     tray.setContextMenu(tray_menu)
 
@@ -587,7 +897,7 @@ def main() -> int:
     pet.set_on_switch(switch_role)
     # 桌宠右键菜单：主界面 → 聊天界面；设置 → 设置界面（都同时把主窗口带到最前面）
     def open_pet_nav(index: int):
-        """桌宠右键菜单的跳转：**跳完再按新页面重判气泡**（到聊天页就收、到设置页就留着）。
+        """桌宠右键菜单的跳转：**跳完再按新页面重判气泡**（到聊天页不新弹、已显示保留；到设置页照旧补弹）。
 
         这里必须自己重判一次：跳转目标就是当前页时 `_switch_right_panel()` 会早返回、
         不发换页回调（「主界面」= 聊天页，正好是最常见的那种）。
@@ -663,7 +973,8 @@ def main() -> int:
 
     win.set_role_change_cb(on_role_changed)
 
-    # 右栏换页（进管理 / 设置页、切回聊天页）之后重判桌宠气泡：切回聊天页时收掉，其余情况留着。
+    # 右栏换页（进管理 / 设置页、切回聊天页）之后重判桌宠气泡：切回聊天页只禁止新弹，
+    # 已经显示的这一轮保留到自然收尾；其余情况照旧按条件补弹。
     win.set_page_change_cb(lambda: refresh_pet_bubble())
 
     # 关闭主窗口 → 隐藏到托盘
@@ -776,14 +1087,14 @@ def main() -> int:
     #     醒着时再喊唤醒词 = 一句普通的话，走正常交流（用户 2026-09-27 拍板）。
     awake = {"v": False}
     # 「唤醒这一轮」的状态（2026-09-30；`rev70` 起回到三键）：
-    #   pending = 当前这一轮回复就是唤醒那一轮（`on_reply_done` 据此把它记下来）；
-    #   last    = 上一次**实际说过**的开场原文（回带给模型，要求换一种说法）；
-    #   index   = 轮转号，每唤醒一次 +1（保证相邻两次换角度）。
+    #   pending         = 当前这一轮回复就是唤醒那一轮（据此记下 `last`）；
+    #   awaiting_visible = 招呼已发起、但第一段文字还没上屏（重复纯唤醒词去重用）；
+    #   last            = 上一次**实际说过**的开场原文（回带给模型，要求换一种说法）；
+    #   index           = 轮转号，每唤醒一次 +1（保证相邻两次换角度）。
     # ★`rev70` 起判档改成**完全 1 : 1 随机**（与时间 / 历史无关）⇒ 原先那两个「小时键」
     #   整套撤掉（旧整点口径的死状态不留）。
     # ★只活在内存里、**不落盘**：重启后从"第一次唤醒"重新开始，符合直觉。
-    greet_ui = {"pending": False, "last": "", "index": 0}
-    listener = None  # 退出时用于停止麦克风监听
+    greet_ui = {"pending": False, "awaiting_visible": False, "last": "", "index": 0}
 
     def strip_punct(text: str) -> str:
         """去掉标点与空白，只保留文字，用于判断是否真的有指令内容。"""
@@ -812,6 +1123,10 @@ def main() -> int:
         #   `_interruptible_sleep` 里没走完，走完就把聆听接回来了（现象：说了休息吧，
         #   她还在听、还在答）。
         asleep["v"] = True
+        # 睡下时取消「首次招呼尚未可见」的去重状态：下一轮唤醒必须重新走完整流程，
+        # 不能被上一轮遗留的 awaiting_visible 卡住。
+        greet_ui["pending"] = False
+        greet_ui["awaiting_visible"] = False
         # ★睡下**同时**清掉「已经醒着」：唤醒流程的成立条件是「还没醒」，所以
         #   `awake` 必须跟着 `asleep` 一起翻 —— 否则她睡下之后再喊唤醒词会被
         #   「醒着」那条守卫拦住，变成「叫也叫不醒」（`smoke_sleep` 那条
@@ -832,6 +1147,8 @@ def main() -> int:
         listening["active"] = False
         wake_timer.stop()
         listen_ui_pending["v"] = False   # 睡下：上一轮压着的「回到聆听」作废
+        bubble_ui["active"] = False
+        bubble_ui["shown"] = False
         pet.hide_bubble()          # 睡下之后不许在桌上留一个气泡
         # 常驻提示换成「休眠中」：关掉主界面后光看贴图（尤其防遮挡形态那张不换帧的
         # 扁平图）也能一眼看出她是睡着了，而不是还在等指令。
@@ -844,8 +1161,9 @@ def main() -> int:
     wake_timer.timeout.connect(lambda: go_idle("已超过 1 分钟未收到指令，进入待机"))
 
     def is_sleep_word(text: str) -> bool:
-        clean = strip_punct(text)
-        return any(strip_punct(w) in clean for w in SLEEP_WORDS)
+        """兼容旧调用点：休眠判定已统一到注册表（含疑问句闸门与阈值）。"""
+        match = command_registry.match_control(text, danger_wake_words)
+        return bool(match and match.intent == "sleep")
 
     def rearm_listening():
         """只把「继续聆听」接回来，**不动桌宠姿态**。
@@ -901,6 +1219,7 @@ def main() -> int:
             if reply_silent["v"]:
                 return
             _flush_split()
+        bubble_ui["active"] = False
         rearm_listening()
         # 这一轮说完了 -> **等气泡这一页停够**再淡出（`rev71`：最后一页不许刚露头就消失；
         # 强制收起仍走 `hide_bubble()`，见 `PetWindow.hide_bubble_when_done`）。
@@ -950,12 +1269,36 @@ def main() -> int:
     win.set_danger_callbacks(on_danger_run_now, on_danger_cancel)
     # 正在跑的那条回复流水线（工作线程里创建；主线程只用它 cancel）
     pipeline_state = {"pipe": None}
+    # 在途回复的作废开关（给 `chat_stream(should_stop=...)` 用；UI 迟到回调另由 seq 守卫）
+    reply_state = {"abort": None}
+
+    def _abort_reply_inflight() -> None:
+        """取消 / 立即执行时把在途回复作废：停流、停回调、清掉旧气泡。"""
+        ev = reply_state.get("abort")
+        if ev is not None:
+            ev.set()
+        pipe = pipeline_state.get("pipe")
+        if pipe is not None:
+            pipe.cancel()
+        # 已排队的旧回调（`on_reply_done` / 固定回复 / 兜底定时器）也一并作废：
+        # seq 是主线程这边唯一的「轮次判据」，不增号它们还会照常落历史、冒气泡。
+        stream_ui["seq"] += 1
+        _reset_split()
+        thinking_ui["pending"] = False
+        win.hide_thinking()
+        bubble_ui["active"] = False
+        bubble_ui["shown"] = False
+        pet.hide_bubble()
     # 回复的界面状态（**只在主线程读写**）：
     #   bubble 气泡是否已建；saved 聊天记录是否已落；zh 已到的完整中文；key 角色；
     #   seq 请求序号（过期的兜底定时器靠它丢弃）
     #   allow_split = 本轮**是否参与**分次（开关关着 / 危险固定回复 ⇒ False；★唤醒招呼也参与）
     stream_ui = {"bubble": False, "saved": False, "zh": "", "key": "", "seq": 0,
                  "allow_split": False}
+    # 本轮桌宠聊天气泡的载荷与显示状态。**前后台变化要能重判**：主窗口被打开软件 /
+    # 浏览器盖住时，开场那一刻可能还是前台，抢焦点发生在动作执行之后。
+    bubble_ui = {"active": False, "shown": False, "zh": "", "segments": None,
+                 "total_ms": None}
     # 这一轮是不是「没有音频」（静音 / 静音模式 / 合成失败）：文字显示后要立刻恢复聆听 ——
     # 因为此时并没有声音在播，把「继续聆听」一起拖住是凭空降低响应性。
     reply_silent = {"v": False}
@@ -1040,16 +1383,30 @@ def main() -> int:
             pass
         win.add_system_message("（本条的日语没生成成功，这一句就不出声了）")
 
-    def on_ai_reply(key: str, zh: str, ja: str, api_name: str = ""):
+    def on_ai_reply(seq: int, key: str, zh: str, ja: str, api_name: str = ""):
+        # 迟到的上一轮回复（取消 / 立即执行 / 新指令已经开了下一轮）→ 丢弃。
+        if seq and seq != stream_ui["seq"]:
+            return
+        # 非流式回退也可能承接「首次唤醒招呼」。这里和 `on_reply_done` 同一口径：
+        # 先记下实际说出的招呼，再清 `pending`；`awaiting_visible` 要留到文字真正出现，
+        # 否则等待语音的这段时间里，重复唤醒词仍会另开一轮。
+        if greet_ui["pending"]:
+            greet_ui["pending"] = False
+            if zh:
+                greet_ui["last"] = zh
+            else:
+                greet_ui["awaiting_visible"] = False
         # 回复回来后若当前 API 已经换人，直接丢弃这条回复：
         # 保证同一时刻只有「当前 API」在参与对话，被换下去的 API 立即停止使用，
         # 不会出现旧 API 的回复和新 API 的回复同时冒出来的情况。
         if api_name and api_name != current_api_name(cfg, key):
+            greet_ui["awaiting_visible"] = False
             thinking_ui["pending"] = False
             win.hide_thinking()
             back_to_listening()
             return
         if not zh and not ja:
+            greet_ui["awaiting_visible"] = False
             thinking_ui["pending"] = False
             win.hide_thinking()
             win.add_system_message("（AI 回复失败，请检查 API 配置或网络）")
@@ -1079,7 +1436,7 @@ def main() -> int:
             def synth_worker():
                 # 静音（点击喇叭 / 音量=0）或「静音模式」时跳过合成，加快回复速度；否则一定走合成
                 if mute_mode_on() or is_muted() or float(cfg.get("volume", 0.5)) <= 0.0:
-                    tts_ready_bridge.ready.emit(key, zh, ja, "")
+                    tts_ready_bridge.ready.emit(seq, key, zh, ja, "")
                     return
                 if ja:
                     # ★主语言取自 `tts.DEFAULT_TEXT_LANGUAGE`（= 「回复语言」的唯一真值），
@@ -1092,11 +1449,11 @@ def main() -> int:
                     LOG.warning("本轮没有可用的日语（模型未按人设输出）⇒ 不出声，只显示中文：%r",
                                 zh[:40])
                     tmp = ""
-                tts_ready_bridge.ready.emit(key, zh, ja, tmp or "")
+                tts_ready_bridge.ready.emit(seq, key, zh, ja, tmp or "")
 
             threading.Thread(target=synth_worker, daemon=True).start()
         except Exception:
-            tts_ready_bridge.ready.emit(key, zh, ja, "")
+            tts_ready_bridge.ready.emit(seq, key, zh, ja, "")
 
     def _run_pending_action():
         """待执行的「打开类」动作：与语音播放同步执行（先出字 / 先出声两条路都调它）。
@@ -1118,7 +1475,16 @@ def main() -> int:
 
         threading.Thread(target=exec_worker, daemon=True).start()
 
-    def on_tts_ready(key: str, zh: str, ja: str, tmp: str):
+    def on_tts_ready(seq: int, key: str, zh: str, ja: str, tmp: str):
+        # 上一轮的合成结果迟到了（取消 / 立即执行 / 新指令）→ 不再显示、不再播放。
+        if seq and seq != stream_ui["seq"]:
+            if tmp:
+                try:
+                    import os as _os
+                    _os.remove(tmp)
+                except OSError:
+                    pass
+            return
         # 已经睡下（说了「休息吧」/ 待机超时）：这是一条**迟到的回复**，别再出声、别再冒字。
         # 不拦的话，她「休息」之后还会在聊天区冒出一句回复（用户报的就是这类现象）。
         if asleep["v"]:
@@ -1138,7 +1504,7 @@ def main() -> int:
         stream_ui["bubble"] = False
         reply_silent["v"] = not tmp     # 没音频 ⇒ 分次走完才算这一轮说完（`_finish_split`）
         # 本轮序号**按值**抓下来：下面要跨线程回传（到点才读会读到下一轮的号，守卫形同虚设）
-        seq_now = stream_ui["seq"]
+        seq_now = seq or stream_ui["seq"]
         if not tmp:
             _notice_no_voice(key, zh, ja)
             # 没有音频可播（静音 / 静音模式 / 合成失败）：连「声音开始」那一刻都没有 ⇒
@@ -1155,7 +1521,7 @@ def main() -> int:
             hold = silent_hold_seconds(ja or zh) + sum(
                 split_pause_schedule(split_ui["segs"], mute=mute_mode_on()))
             QTimer.singleShot(int(hold * 1000),
-                              tts_done_bridge.done.emit)
+                              lambda: tts_done_bridge.done.emit(seq_now))
             return
         # ★★有音频：文字必须挂在「**声音真正开始**」那一刻（2026-10-08 第十九批 `rev63`，
         #   真机 bug「先出字、后出声」）。以前这里是**先 `_start_reply_display` 出字、
@@ -1184,7 +1550,7 @@ def main() -> int:
                     os.remove(tmp)
                 except OSError:
                     pass
-                tts_done_bridge.done.emit()
+                tts_done_bridge.done.emit(seq_now)
 
         threading.Thread(target=play_worker, daemon=True).start()
 
@@ -1202,37 +1568,50 @@ def main() -> int:
 
         ① 主界面关着（关闭到托盘 / 开机自启的静默启动）；② 主界面开着但当前不是聊天页
         （停在各管理页 / 设置页）；③ 停在聊天页但**最小化到任务栏**（`isVisible()` 仍是 True，
-        可聊天区同样在屏幕上看不见）。三种情况下这一轮的回复就只剩声音 —— 静音模式下连声音也没有。
+        可聊天区同样在屏幕上看不见）；④ 停在聊天页、没最小化，但**主窗口已不是前台**
+        （打开软件 / 浏览器把它盖住了）。这些情况下这一轮的回复就只剩声音 —— 静音模式下连声音也没有。
         **静音模式不参与判定**（2026-09-18 起），见 docs/01 F6、design.md 4.16。
         """
         return not win.is_chat_visible()
 
     def refresh_pet_bubble() -> None:
-        """条件变了（换页 / 主界面显示 / 菜单跳转）之后重判一次：**不满足就立刻收起**。
+        """条件变了（换页 / 主界面显示 / 前台变化）之后重判一次。
 
-        **不做「补弹」** —— 出现只在回复开场那一刻判（`_enter_speaking_ui`）：主界面停在管理 / 设置页
-        时切页不会把上一轮的气泡补出来；反过来，条件变得不成立一定立刻收掉。
+        用户看不到聊天区时要能**补弹**：`打开 XXX` / `搜索 XXX` 会抢走前台，但动作是在
+        回复开场之后才执行的；只在开场判一次会漏掉这种「主窗口明明开着、却被别的软件盖住」。
+        只用**本轮仍有效**的载荷，回复结束后 `bubble_ui["active"]` 已置假，不会把旧回复翻出来。
+
+        ★2026-11-16：聊天区重新可见时只**阻止新建**，已经显示的气泡不在这里收掉 ——
+        用户要求「从关闭 / 设置页转到聊天界面时保持该次输出」；自然收尾仍由
+        `back_to_listening()` 的 `hide_bubble_when_done()` 负责。
         """
-        if not pet_bubble_allowed():
-            pet.hide_bubble()
+        bubble_ui["shown"] = _refresh_pet_bubble_state(
+            bool(bubble_ui["active"]),
+            pet_bubble_allowed(),
+            bool(bubble_ui["shown"]),
+            pet.is_bubble_preview(),
+            lambda: pet.hide_bubble(),
+            lambda: pet.show_bubble(bubble_ui["zh"], segments=bubble_ui["segments"],
+                                    total_ms=bubble_ui["total_ms"]),
+        )
 
     def show_pet_bubble(zh: str, segments=None, total_ms=None) -> None:
-        """桌宠聊天气泡：**出现条件只在这一处判** —— 主界面不在聊天界面（关着 / 停在管理·设置页）。
+        """桌宠聊天气泡：记录本轮载荷，再交给 `refresh_pet_bubble()` 按统一条件判。
 
         用户看不到聊天区时，这一轮的回复就只剩声音（静音模式下连声音也没有）—— 气泡把这一轮的
         中文回复搬到贴图旁边（见 docs/01 F6 小节、design.md 4.16）。
 
-        条件不满足时是**主动收起**（不是「只是不弹」）：否则「先冒气泡、后打开主界面」会在桌上
-        留一个孤儿气泡。收起点：`back_to_listening` / `go_idle` / 兜底那一处，以及
-        `show_main_window()` / `open_pet_nav()` / 换页回调这三条**重判**路径（`refresh_pet_bubble()`）。
+        条件不满足时**只禁止新建**（2026-11-16），不再主动收起已经显示的气泡 ——
+        从关闭 / 设置页转到聊天界面时，用户要求保留这一次输出。强制收起点仍是
+        `back_to_listening`（本轮自然结束）/ `go_idle` / 新一轮作废 / 预览关闭；
+        `show_main_window()` / `open_pet_nav()` / 换页回调 / 前后台切换只负责重判「要不要新建」。
 
         `segments`（2026-10-08）：分次输出时把**这几段**交给气泡分页 —— 气泡本身**不分次**
         （一次性出来），但口癖那一段会**单独占一页**（方案 §10.2 #11）。
         """
-        if zh and pet_bubble_allowed():
-            pet.show_bubble(zh, segments=segments, total_ms=total_ms)
-        else:
-            pet.hide_bubble()
+        bubble_ui.update(active=bool(zh), shown=False, zh=zh or "",
+                         segments=segments, total_ms=total_ms)
+        refresh_pet_bubble()
 
     def sync_danger_card() -> None:
         """危险操作排程中 -> 把**屏幕正中央**的倒计时弹窗亮出来（回复开口的那一刻调）。
@@ -1247,7 +1626,7 @@ def main() -> int:
             return
         danger_ui["label"] = pd["label"]
         danger_ui["card"] = True
-        win.set_notice(f"{pd['label']}将在 {pd['remaining']} 秒后执行 · 说「取消」可中止")
+        win.set_notice(f"{pd['label']}将在 {pd['remaining']} 秒后执行 · 仅可回复「取消」或「立刻执行」")
         win.show_danger_countdown(pd["label"], pd["remaining"])
 
     def _enter_speaking_ui(zh: str = "", pages=None):
@@ -1276,7 +1655,9 @@ def main() -> int:
         # 危险操作排程中：倒计时弹窗与这一句回复**同刻**亮出来（排在气泡后面，互不相干）
         sync_danger_card()
 
-    def on_speak_started(key: str, zh: str):
+    def on_speak_started(seq: int, key: str, zh: str):
+        if seq and seq != stream_ui["seq"]:
+            return
         """这一轮语音要出声了：切说话态、把**第 1 段**文字冒出来。
 
         这一刻就是「文字与声音同刻出现」的时刻 —— 中文已经吐完（闸门才放行），
@@ -1331,6 +1712,8 @@ def main() -> int:
         """
         if split_ui["shown"] > 0:
             return                      # 已经出过字（兜底先跑过了）：一个都不许再建
+        # 第一段文字已经要上屏 ⇒ 「首次招呼尚未可见」这段等待期结束。
+        greet_ui["awaiting_visible"] = False
         segs = split_ui["segs"] or _split_segments(zh)
         split_ui["segs"] = segs
         split_ui["shown"] = 1
@@ -1415,6 +1798,21 @@ def main() -> int:
             split_ui["shown"] += 1
         split_ui["split"] = False
 
+    def _abandon_late_audio(seq: int):
+        """文字兜底后语音仍未开口 ⇒ 到点放弃本轮语音，别让贴图永久停在说话态。"""
+        pipe = pipeline_state.get("pipe")
+        if pipe is None:
+            return
+        if not should_abandon_late_audio(seq, stream_ui["seq"], asleep["v"],
+                                         bool(pipe.has_started)):
+            return
+        LOG.warning("文字兜底后语音仍迟迟未开口（seq=%s）⇒ 放弃本轮语音并恢复待机", seq)
+        try:
+            pipe.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        back_to_listening()
+
     def _reply_text_fallback(seq: int):
         """最后兜底：中文已到、但语音迟迟不就绪（合成线程卡住）时，先把文字显示出来。
 
@@ -1435,8 +1833,13 @@ def main() -> int:
         # 不再等那个迟迟不来的音频段边界（真等不到时由 `back_to_listening` 的
         # `_flush_split()` 兜底补齐，不会永久卡在「分次中」）。
         _start_reply_display(key, stream_ui["zh"], timed=True)
+        if not reply_silent["v"]:
+            QTimer.singleShot(REPLY_AUDIO_ABANDON_MS,
+                              lambda: _abandon_late_audio(seq))
 
-    def on_reply_done(key: str, zh: str, ja: str, api_name: str = ""):
+    def on_reply_done(seq: int, key: str, zh: str, ja: str, api_name: str = ""):
+        if seq and seq != stream_ui["seq"]:
+            return
         """整段回复已完整：存下完整中文、写 API 历史。**不建气泡** —— 气泡留给
         `on_speak_started`（文字要与声音同刻出现）；这里只备好文字，并挂一道兜底。"""
         # 这一轮若是「唤醒打招呼」：把**实际说出**的话记下来（供下次唤醒避免重复）。
@@ -1446,13 +1849,17 @@ def main() -> int:
             greet_ui["pending"] = False
             if zh:
                 greet_ui["last"] = zh
+            else:
+                greet_ui["awaiting_visible"] = False
         # 回复回来后若当前 API 已经换人，直接丢弃这条回复（同一时刻只有「当前 API」参与对话）
         if api_name and api_name != current_api_name(cfg, key):
+            greet_ui["awaiting_visible"] = False
             thinking_ui["pending"] = False
             win.hide_thinking()
             back_to_listening()
             return
         if not zh:
+            greet_ui["awaiting_visible"] = False
             # 只有日语、没有中文 → 界面只显示中文，这条就没得显示（别把日语摆上去）
             win.add_system_message("（本次回复缺少中文版本，已跳过文字显示）")
             return
@@ -1480,12 +1887,18 @@ def main() -> int:
                           lambda: _reply_text_fallback(seq_now))
 
     def _ask_ai(key: str, text: str, add_user_to_history: bool = True,
-                action_result: str | None = None, canned: tuple[str, str] | None = None):
+                action_result: str | None = None, canned: tuple[str, str] | None = None,
+                is_greeting: bool = False):
         """开一轮回复。
 
         `canned=(中文, 日语)` = **不经过 AI**：直接把这两句丢进同一条流水线（危险操作排程用，
         见 `DANGER_REPLY`）。所以这一条**不需要 API Key**，也不受「API 被切走」那条守卫影响。
         """
+        prev_abort = reply_state.get("abort")
+        if prev_abort is not None:
+            prev_abort.set()
+        abort = threading.Event()
+        reply_state["abort"] = abort
         from .ai import chat_once, chat_stream, set_usage_sink  # 延迟导入 openai
         # 把「一次对话用掉多少 token」接到本地累计上（落 `stats.json`）。
         # ★读的是响应里**本来就会返回**的 usage，不发新请求、不额外耗 token；
@@ -1494,10 +1907,19 @@ def main() -> int:
         #   但**这条接线刻意保留** —— 底层累计照旧在跑（要彻底停掉统计需另行拍板；`stats.py` 没动）。
         set_usage_sink(stats.record_tokens)
         api = get_current_api(cfg)
+        # ★★2026-11-16：招呼轮由这里统一置位；任何非招呼轮立即清掉。
+        #   `awaiting_visible` 与 `pending` 不同：它一直留到**第一段文字真正出现**，
+        #   因为「AI 已返回中文、但语音 / 兜底还没让文字上屏」这段时间仍在等待期内，
+        #   重复唤醒词同样不能再开一轮（2026-10-21 真机事故）。
+        greeting = bool(is_greeting and canned is None)
+        greet_ui["pending"] = greeting
+        greet_ui["awaiting_visible"] = greeting
         if canned is None and (not api or not api.get("api_key")):
             # ★2026-10-02 用户点一：没配 API 时**只**靠这一条灰字提示（不再往顶部提示区塞）。
             #   文案按用户逐字给的来（引号换成项目惯用的「」，其余一字不改）。
             win.add_system_message("当前未提供API，请在「管理API」界面中添加新的API KEY")
+            greet_ui["pending"] = False
+            greet_ui["awaiting_visible"] = False
             back_to_listening()
             return
         # ★人设在这里**不再读文件**（2026-09-30 晚，「设定卡」可切换）：取值统一走
@@ -1522,7 +1944,7 @@ def main() -> int:
         #   输出内容没有被分次输出而是一次全输出的，需要改为分次输出」）—— 原先那句
         #   `and not greet_ui["pending"]` 的例外**已删**；招呼只有一句时本来就只会有一段
         #   （`should_split` 判否），多句时现在也会按节奏分次吐出来。
-        split_on = split_reply_enabled(cfg) and canned is None
+        split_on = canned is None
 
         # 发起新一轮回复：重置界面状态。兜底定时器到 `on_reply_done`（拿到中文）时才挂 ——
         # 在那之前没有可显示的文字，挂了也无事可做。
@@ -1614,10 +2036,14 @@ def main() -> int:
                 return not (api_name and api_name != current_api_name(cfg, key))
 
             def on_started():
-                speak_start_bridge.started.emit(key, zh_holder["zh"])
+                if abort.is_set():
+                    return
+                speak_start_bridge.started.emit(seq_at, key, zh_holder["zh"])
 
             def on_finished():
-                tts_done_bridge.done.emit()
+                if abort.is_set():
+                    return
+                tts_done_bridge.done.emit(seq_at)
 
             pipe = SpeakPipeline(synth=synth, play=play, remove=remove,
                                  on_started=on_started, on_finished=on_finished,
@@ -1625,18 +2051,23 @@ def main() -> int:
             pipeline_state["pipe"] = pipe
 
             if canned is not None:
+                if abort.is_set():
+                    return
                 # 固定回复：不进 AI、不等模型。走**同一条流水线**（`speak` 起合成线程、
                 # `release_text_gate` 放行开场）—— 于是「文字与声音同刻出现」这条既有保证原样成立，
                 # 而屏幕正中央那张倒计时弹窗就挂在这一刻亮起来（见 `_enter_speaking_ui`）。
                 zh_canned, ja_canned = canned
                 zh_holder["zh"] = zh_canned
-                reply_done_bridge.done.emit(key, zh_canned, ja_canned, api_name)
+                reply_done_bridge.done.emit(seq_at, key, zh_canned, ja_canned, api_name)
                 pipe.speak(ja_canned)
                 pipe.release_text_gate()
                 return
 
             def on_event(kind, payload):
                 """AI 流式线程的回调：日语整段一到就送去合成；中文吐完才放行开场。"""
+                # 取消 / 立即执行 / 新指令已经让这一轮作废：迟到的「日语」绝不能再进 TTS。
+                if abort.is_set():
+                    return
                 if kind == "ja":
                     # 分界符出现 → 日语已完整。整段**一次**提交：合成与「中文段的生成」并行，
                     # 于是既无缝、又不比逐句慢多少。
@@ -1651,23 +2082,34 @@ def main() -> int:
                                  ja_issued["text"][:60])
                         pipe.speak(payload)
                 elif kind == "done":
+                    if abort.is_set():
+                        return
                     payload = payload or {}
                     zh_holder["zh"] = (payload.get("zh") or zh_holder["zh"]).strip()
                     done_seen["v"] = True
-                    reply_done_bridge.done.emit(key, payload.get("zh", ""),
+                    reply_done_bridge.done.emit(seq_at, key, payload.get("zh", ""),
                                                 payload.get("ja", ""), api_name)
                     # 中文吐完 → 放行开场（合成若也已就绪，文字与声音此刻同时出现）
                     pipe.release_text_gate()
 
             failure = False
             reply = None
+            t_start = time.monotonic()
             try:
                 # 直接把整个 API 条目交给 chat_stream：其中含 base_url / model，
                 # 每个 API 可以用不同的服务与模型（兼容任意 OpenAI 兼容接口）
                 reply = chat_stream(api, persona, history, text,
                                     action_result=action_result, on_event=on_event,
-                                    zh_only=zh_only, split_reply=split_on)
+                                    zh_only=zh_only, split_reply=split_on,
+                                    should_stop=abort.is_set,
+                                    ja_retry_limit=0 if greeting else None)
+                if abort.is_set():
+                    return
                 failure = bool(reply.get("truncated"))
+                LOG.info("回复生成完成 seq=%d key=%s 用时=%.1fs（中文 %d 字 / 日语 %d 字）",
+                         seq_at, key, time.monotonic() - t_start,
+                         len((reply.get("zh") or "").strip()),
+                         len((reply.get("ja") or "").strip()))
             except Exception:  # noqa: BLE001
                 # ★2026-10-01：这里以前是**光秃秃的 `failure = True`** —— 整个 API 异常
                 #   零痕迹地消失，用户看到的就是「AI 不回复」。现在留完整调用栈。
@@ -1678,6 +2120,8 @@ def main() -> int:
             if failure and not pipe.has_started:
                 # **还没开场**才值得回退：回退到非流式路径（带"被截断 / 缺日语"的重试保障）。
                 # 已经开场就不能重来，否则同一段会被念两遍。
+                if abort.is_set():
+                    return
                 pipe.cancel()
                 try:
                     reply = chat_once(api, persona, history, text,
@@ -1687,11 +2131,13 @@ def main() -> int:
                     # ★同上的第二处：非流式回退也失败 ⇒ 这条回复变成空字符串。
                     LOG.exception("非流式回退也失败（api=%s）⇒ 本条回复为空", api_name)
                     reply = {"zh": "", "ja": ""}
-                reply_bridge.reply_ready.emit(key, reply["zh"], reply["ja"], api_name)
+                if abort.is_set():
+                    return
+                reply_bridge.reply_ready.emit(seq_at, key, reply["zh"], reply["ja"], api_name)
                 return      # 余下交给非流式路径（on_ai_reply → on_tts_ready）
             if not done_seen["v"]:
                 # 没走到 done（流式中断）→ 用手上最好的结果收尾
-                reply_done_bridge.done.emit(key, (reply or {}).get("zh") or zh_holder["zh"],
+                reply_done_bridge.done.emit(seq_at, key, (reply or {}).get("zh") or zh_holder["zh"],
                                             (reply or {}).get("ja", ""), api_name)
             # 整条流都没拿到日语（模型没按人设输出）→ 现在补一次：
             # 有日语就合成日语；没有就用**中文兜底合成**，保证「一定有声音」（沿用原行为）。
@@ -1727,7 +2173,23 @@ def main() -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def set_mute_mode(on: bool) -> None:
+    def _announce_setting(feedback: str, system_text: str | None = None) -> None:
+        """语音改完设置后的统一回执：系统消息 + 角色本人回复。
+
+        只在语音入口调用；设置页自己的底部回执不受影响。角色回复走 `canned` 固定文案，
+        不额外消耗 token，也不重复把用户原话写进 AI 历史（`on_command` 已写过聊天区）。
+        """
+        message = str(feedback or "").strip()
+        system = str(system_text if system_text is not None else message).strip()
+        if system:
+            win.add_system_message(system)
+        if not message:
+            return
+        role_key = str(cfg.get("current_role") or "alice")
+        zh, ja = _setting_reply(role_key, message)
+        _ask_ai(role_key, "", add_user_to_history=False, canned=(zh, ja))
+
+    def set_mute_mode(on: bool, *, from_voice: bool = False, text: str = "") -> None:
         """切换静音模式（通用设置里的滑块与语音开关共用这条落地逻辑）。
 
         ★★2026-09-29 起静音模式是**落盘的偏好**（用户口径「完全退出后重开要保留开关状态」）：
@@ -1735,8 +2197,15 @@ def main() -> int:
         （`gui._toggle_mute_mode`）自己会存；**语音这条路**以前只改内存（因为当时 `save_config`
         会把它剔掉），本次一并补上。只补一边的话会变成「用语音开的静音重启就丢、用滑块开的
         就记得住」—— 同一个开关两种记性，是最难查的那类不一致。
+
+        `from_voice=True` 时多一道**模型门禁**：没有音色克隆模型就关静音，等于让她彻底失声。
+        这时不写 cfg、不动设置页，直接让角色按人设解释「为什么现在关不了、要去哪里下载模型」
+        （2026-10-20 用户口径：不能只回一句「没听清」）。
         """
         on = bool(on)
+        if from_voice and not on and not voice_model.is_installed(cfg):
+            _reply_mute_locked(text)
+            return
         cfg.setdefault("general", {})["mute_mode"] = on
         save_config(cfg)          # ★★ 两条路都落盘（唯一真值仍是 cfg["general"]["mute_mode"]）
         win.sync_mute_mode(on)    # 通用设置里那一行跟着动（只同步这一行，不整页重建）
@@ -1745,43 +2214,171 @@ def main() -> int:
         pet.flash_toast("已进入静音模式" if on else "已退出静音模式")
         # 注意：这里**不再**收聊天气泡 —— 2026-09-18 起出现条件里没有静音模式了
         # （只看「主界面在不在聊天界面」），关掉静音不会让正在显示的气泡失去理由。
-        win.add_system_message(
+        detail = (
             "已开启静音模式：之后的回复只输出中文、不再合成语音，速度会快很多。"
             "（已记住该设置，重启后仍是开启）"
             if on else
             "已关闭静音模式：恢复日语语音。（已记住该设置）"
         )
+        if from_voice:
+            mute_spec = settings_registry.get_setting("mute_mode")
+            if mute_spec is not None:
+                # 详细说明走 `system_text`，避免系统灰字出现两遍；角色回执只留一句。
+                _announce_setting(settings_registry.feedback_text(mute_spec, on),
+                                  system_text=detail)
+            else:
+                win.add_system_message(detail)
+        else:
+            win.add_system_message(detail)
 
-    def on_command(text: str):
-        # 静音模式的语音开关：本地识别、直接切换（不经过 AI、也不合成语音 ——
-        # 否则「开启静音模式」还得先合成一句日语说出来，本末倒置）。
-        # **必须早于 `detect_action`**：见 MUTE_ON_WORDS 的注释。
-        clean_cmd = strip_punct(text)
-        if any(w in clean_cmd for w in MUTE_ON_WORDS):
-            win.add_user_message(text)
-            set_mute_mode(True)
-            wake_timer.start(WAKE_TIMEOUT_MS)  # 保持聆听，接着还能继续下指令
+    def _reply_mute_locked(text: str) -> None:
+        """没有音色克隆模型时，用角色本人的话解释静音为什么关不掉。
+
+        有 API ⇒ 把「操作结果 + 去哪里下载」交给模型，按当前人设组织回答；
+        没有 API ⇒ 读 `persona_replies.json` 的固定台词，仍走同一条角色回复 / 语音流水线。
+        两条都不写系统灰字、不回答「没听清」，也不改 cfg。
+        """
+        role_key = str(cfg.get("current_role") or "alice")
+        prompt = (text or "关闭静音模式").strip()
+        api = get_current_api(cfg)
+        if api and api.get("api_key"):
+            _ask_ai(role_key, prompt, add_user_to_history=False,
+                    action_result=MUTE_LOCKED_HINT)
             return
-        if any(w in clean_cmd for w in MUTE_OFF_WORDS):
-            win.add_user_message(text)
-            set_mute_mode(False)
-            wake_timer.start(WAKE_TIMEOUT_MS)
+        _ask_ai(role_key, "", add_user_to_history=False,
+                canned=_persona_reply("mute_locked", role_key))
+
+    def _reply_not_heard(kind: str, text: str) -> None:
+        """用角色自己的固定台词回应“没听清”，不写系统提示、不调用 AI。"""
+        role_key = str(cfg.get("current_role") or "alice")
+        table = NOT_HEARD_REPLY.get(kind) or NOT_HEARD_REPLY["command"]
+        reply = table.get(role_key) or table["alice"]
+        wake_timer.stop()
+        listening["active"] = False
+        pet.clear_state_toast()
+        # 聊天区要留下「她实际听到的那句话」：低置信 / 截断指令同样是一次用户输入，
+        # 只显示角色回应会让人看不出她为什么没听懂。
+        win.add_user_message(text)
+        _ask_ai(role_key, "", add_user_to_history=False, canned=reply)
+
+    def _reply_ambiguous(action, text: str) -> None:
+        """同名 / 近似候选时让角色反问；绝不执行其中任意一个。"""
+        role_key = str(cfg.get("current_role") or "alice")
+        labels = []
+        for item in (action or {}).get("candidates") or ():
+            label = str((item or {}).get("label") or "").strip()
+            if label and label not in labels:
+                labels.append(label)
+        if not labels:
+            _reply_not_heard("action", text)
             return
-        # 防遮挡形态的语音开关：同样本地识别、直接切换（不经 AI）。与静音模式的区别是
-        # **只在状态真的需要变时才认** —— 「退出」那组含「恢复正常」这类很泛的词，
-        # 只有她确实处于防遮挡态时才允许命中，免得闲聊里一句「恢复正常了吗」把模式切了。
-        ps_on = pet.is_power_save()
-        if not ps_on and any(w in clean_cmd for w in POWER_SAVE_ON_WORDS):
-            win.add_user_message(text)
-            pet.set_power_save(True)          # 提示由 pet 的切换回调统一落
-            wake_timer.start(WAKE_TIMEOUT_MS)
-            return
-        if ps_on and any(w in clean_cmd for w in POWER_SAVE_OFF_WORDS):
-            win.add_user_message(text)
-            pet.set_power_save(False)
-            wake_timer.start(WAKE_TIMEOUT_MS)
-            return
-        # 撤销窗口优先：仅当确实有排程中的危险操作时，「取消」类词才被当作中止指令
+        labels = labels[:3]
+        quoted = [f"「{label}」" for label in labels]
+        if len(quoted) == 1:
+            phrase = quoted[0]
+        elif len(quoted) == 2:
+            phrase = quoted[0] + "还是" + quoted[1]
+        else:
+            phrase = "、".join(quoted[:-1]) + "还是" + quoted[-1]
+        table = AMBIGUOUS_REPLY.get(role_key) or AMBIGUOUS_REPLY["alice"]
+        reply = (table[0].format(labels=phrase), table[1].format(labels=phrase))
+        wake_timer.stop()
+        listening["active"] = False
+        pet.clear_state_toast()
+        win.add_user_message(text)
+        _ask_ai(role_key, "", add_user_to_history=False, canned=reply)
+
+    def _apply_setting_intent(intent, raw_text: str = "") -> bool:
+        """把一条通用设置语音意图落地。
+
+        普通开关 / 选项 / 数值走 `settings_registry.generic_value()` + `win.sync_setting()`，
+        **不需要**在 `on_command` 里为每一项写 if/elif；只有确实有副作用的项才按
+        `handler_key` 分发（自启、静音、patpat、桌宠固定、音量、侧别、重置）。
+        以后新增普通设置：注册表加一条、设置页行加同一个 `setting_key`，就自动接通语音与同步。
+        """
+        spec = settings_registry.get_setting(intent.key)
+        if spec is None or not spec.voice:
+            _announce_setting("这条设置暂时还不能用语音改")
+            return False
+        handler = spec.handler_key
+
+        if handler == "mute":
+            set_mute_mode(bool(intent.value), from_voice=True,
+                          text=raw_text or intent.text)
+            return True
+
+        if handler == "autostart":
+            from .autostart import disable, enable, is_enabled
+            want = bool(intent.value)
+            ok, msg = enable() if want else disable()
+            actual = is_enabled()
+            cfg.setdefault("general", {})["auto_start"] = actual
+            save_config(cfg)
+            win.sync_setting("auto_start", actual)
+            if ok and actual == want:
+                _announce_setting(settings_registry.feedback_text(spec, actual), msg)
+            else:
+                _announce_setting(f"这次没能改好「{spec.title}」", msg or "开机自启没有改成")
+            return bool(ok)
+
+        if handler == "patpat":
+            value = bool(intent.value)
+            pet.set_patpat(value)
+            win.sync_setting("patpat_mode", value)
+            _announce_setting(settings_registry.feedback_text(spec, value))
+            return True
+
+        if handler == "pet_lock":
+            value = bool(intent.value)
+            pet.set_locked(value)       # 切换回调负责弹提示 / 写 cfg / 同步设置页
+            cfg.setdefault("general", {})["lock_pet"] = value
+            win.sync_setting("lock_pet", value)
+            _announce_setting(settings_registry.feedback_text(spec, value))
+            return True
+
+        if handler == "volume":
+            value = settings_registry.generic_value(cfg, spec, intent)
+            if value is None:
+                _announce_setting(f"这次没能改好「{spec.title}」")
+                return False
+            on_volume_changed(value)    # 落盘 + TTS 增益 + 桌宠菜单 / 设置页两处同步
+            _announce_setting(settings_registry.feedback_text(
+                spec, cfg.get("volume", value)))
+            return True
+
+        if handler == "pet_side":
+            value = settings_registry.generic_value(cfg, spec, intent)
+            if value is None:
+                _announce_setting(f"这次没能改好「{spec.title}」")
+                return False
+            save_config(cfg)
+            win.sync_setting("pet_default_side", value)
+            on_pet_side_changed(value)  # 与设置页同一个落地回调：立刻挪过去
+            _announce_setting(settings_registry.feedback_text(spec, value))
+            return True
+
+        if handler == "pet_reset":
+            reset_pet_pos()
+            _announce_setting(settings_registry.feedback_text(spec, None))
+            return True
+
+        if handler:
+            LOG.warning("设置「%s」声明了未注册的 handler_key=%r，语音未落地",
+                        spec.key, handler)
+            _announce_setting(f"这次没能改好「{spec.title}」")
+            return False
+
+        # 普通项：没有副作用，统一改 cfg / 写盘 / 同步那一行 / 给一句反馈。
+        value = settings_registry.generic_value(cfg, spec, intent)
+        if value is None:
+            _announce_setting(f"这次没能改好「{spec.title}」")
+            return False
+        save_config(cfg)
+        win.sync_setting(spec.key, value)
+        _announce_setting(settings_registry.feedback_text(spec, value))
+        return True
+
+    def on_command(text: str, danger_intent: str | None = None):
         from .tools import (
             cancel_pending_danger,
             check_permission,
@@ -1789,36 +2386,145 @@ def main() -> int:
             execute_action,
             is_danger,
             pending_danger,
+            uncertain_action,
         )
 
-        cancelled = None
-        canned = None
         pd = pending_danger()
-        # 「立刻关机」优先：**有排程**才跳过倒计时当场执行（与弹窗左边那个按钮同一条路）。
-        # 没有排程时这里什么都不做 —— 让它落进下面的普通「关机」分支（检测 → 排程 → 弹窗），
-        # 这正是「没进倒计时时说立刻关机，只跳出弹窗、不直接关机」。
-        if pd and any(w in clean_cmd for w in RUN_NOW_WORDS):
+        if pd:
+            # 倒计时窗口：只认「取消 / 立即执行」。`on_text` 已经在最前面挡过一次；
+            # 这里再判一次，防止 on_command 被其它入口直接调用时绕过闸门。
+            intent = danger_intent or danger_commands.classify_danger_command(
+                text, danger_wake_words)
+            if intent is None:
+                return
+        else:
+            intent = danger_intent
+
+        if intent == danger_commands.RUN_NOW:
             from .tools import run_pending_danger_now
-            label = run_pending_danger_now() or pd["label"]
-            danger_ui["label"] = None   # 防止 tick 的「已执行」收尾提示误报
+            label = run_pending_danger_now()
+            if not label:
+                # 定时器已经到点执行 / 排程被别处撤掉：不误报「已立刻执行」。
+                danger_ui["label"] = None
+                win.set_notice("")
+                win.hide_danger_countdown()
+                rearm_listening()
+                return
+            _abort_reply_inflight()
+            danger_ui["label"] = None
             win.set_notice("")
-            win.hide_danger_countdown()  # 当场淡出（不等下一秒 tick）
+            win.hide_danger_countdown()
             win.add_user_message(text)
             win.add_system_message(f"已立刻执行「{label}」，不再等待倒计时。")
             wake_timer.start(WAKE_TIMEOUT_MS)
             return
-        if pd and any(w in text for w in CANCEL_WORDS):
-            cancelled = pd["label"]
-            cancel_pending_danger()
+
+        action = None
+        if not pd:
+            # 静音 / 防遮挡 / 休眠这类本地控制只在「没有危险排程」时认；倒计时期间其他话一律忽略。
+            # ★`rev76`：判定走注册表（动词 + 同义词 + 阈值），不再用 `w in text` 的子串匹配。
+            #   必须早于 `detect_action`：否则「打开静音模式」会被当成打开某样东西去搜索兜底。
+            control = command_registry.match_control(text, danger_wake_words)
+            if control is not None:
+                if control.intent == "sleep":
+                    go_idle("好的，我先休息了～")
+                    return
+                if control.intent == "mute_on":
+                    win.add_user_message(text)
+                    set_mute_mode(True, from_voice=True, text=text)
+                    wake_timer.start(WAKE_TIMEOUT_MS)  # 保持聆听，接着还能继续下指令
+                    return
+                if control.intent == "mute_off":
+                    win.add_user_message(text)
+                    set_mute_mode(False, from_voice=True, text=text)
+                    wake_timer.start(WAKE_TIMEOUT_MS)
+                    return
+                # 防遮挡：只在状态真的需要切换时才动（「恢复正常」这类泛词已在注册表里配了
+                # 疑问句闸门；同状态重复命令本地吞掉，不落到搜索兜底）。
+                if control.intent == "power_save_on":
+                    win.add_user_message(text)
+                    if pet.is_power_save():
+                        _announce_setting("防遮挡模式已经开着了", system_text="")
+                    elif pet.set_power_save(True):
+                        # 系统提示已由 pet 的切换回调落下；这里只补角色回执。
+                        _announce_setting("已进入防遮挡模式", system_text="")
+                    else:
+                        _announce_setting("这个角色暂时没有防遮挡形态")
+                    wake_timer.start(WAKE_TIMEOUT_MS)
+                    return
+                if control.intent == "power_save_off":
+                    win.add_user_message(text)
+                    if not pet.is_power_save():
+                        _announce_setting("防遮挡模式已经关着了", system_text="")
+                    elif pet.set_power_save(False):
+                        _announce_setting("已退出防遮挡模式", system_text="")
+                    else:
+                        _announce_setting("这次没能退出防遮挡模式")
+                    wake_timer.start(WAKE_TIMEOUT_MS)
+                    return
+            # 通用设置（分段回复、patpat、桌宠固定、音量、侧别、重置……）：声明式注册表。
+            # ★必须早于 `detect_action`：「打开分段回复」否则会被当成「打开某样东西」去搜索。
+            # 普通项不需要在这里逐项写分支 —— 注册表给出意图，`_apply_setting_intent` 统一落地。
+            setting_intent = settings_registry.match_setting_command(
+                text, danger_wake_words)
+            if setting_intent is not None:
+                win.add_user_message(text)
+                _apply_setting_intent(setting_intent, text)
+                wake_timer.start(WAKE_TIMEOUT_MS)
+                return
+            try:
+                action = detect_action(text, danger_wake_words)
+            except Exception:  # noqa: BLE001
+                LOG.exception("动作识别失败（按无动作继续）")
+                action = None
+            # 同名 / 近似候选：让角色反问，不执行、不交给 AI 自己挑一个。
+            # 必须早于「疑似指令」判定：歧义是明确解析结果，不是没听清。
+            if action and action.get("type") == "ambiguous":
+                LOG.info("动作存在歧义，已让角色反问：%r -> %s", text,
+                         [c.get("label") for c in action.get("candidates") or ()])
+                _reply_ambiguous(action, text)
+                return
+            # 有明确目标的动作优先；只有没有动作或退化成通用搜索时，才判“疑似指令”。
+            if not _is_strong_action(action):
+                uncertain_ctl = command_registry.uncertain_control(
+                    text, danger_wake_words, resolved_action=action)
+                if uncertain_ctl is not None:
+                    LOG.info("疑似本地控制指令但置信不足，已用角色台词回应：%r（%s %.2f）",
+                             text, uncertain_ctl.intent, uncertain_ctl.score)
+                    _reply_not_heard("command", text)
+                    return
+                uncertain_setting = settings_registry.uncertain_setting_command(
+                    text, danger_wake_words)
+                if uncertain_setting is not None:
+                    LOG.info("疑似设置指令但置信不足，已用角色台词回应：%r（%s）",
+                             text, uncertain_setting.key)
+                    _reply_not_heard("command", text)
+                    return
+                if uncertain_action(text, danger_wake_words):
+                    LOG.info("疑似打开指令但置信不足，已用角色台词回应：%r", text)
+                    _reply_not_heard("action", text)
+                    return
+
+        cancelled = None
+        canned = None
+        if intent == danger_commands.CANCEL:
+            label = cancel_pending_danger()
+            if not label:
+                # 定时器已经到点 / 排程已消失：不误报「已取消」。
+                danger_ui["label"] = None
+                win.set_notice("")
+                win.hide_danger_countdown()
+                rearm_listening()
+                return
+            _abort_reply_inflight()
+            cancelled = label
             danger_ui["label"] = None  # 防止 tick 的「已执行」收尾提示误报
             win.set_notice("")
             win.cancel_danger_countdown()  # 弹窗转**红色取消态**（保持 1.5s 再自己淡出）
             win.hide_danger_countdown()    # 红色态下是空操作：别让下面这行把它当场收掉
             win.add_system_message(f"已中止「{cancelled}」，没有执行。")
-        # 休眠指令：睡吧/休息吧 等 → 进入待机
-        elif is_sleep_word(text):
-            go_idle("好的，我先休息了～")
-            return
+            # ★用户 2026-10-18 口径：「取消」要照常让角色回一句 ⇒ 这里**不 return**，
+            #   继续走下面的普通 AI 分支（action_result 会带 [已取消]）。
         # 普通指令：进入思考，异步调用 DeepSeek
         wake_timer.stop()
         listening["active"] = False
@@ -1838,7 +2544,6 @@ def main() -> int:
                     f"[已取消] 老师要求中止，原定要执行的「{cancelled}」已撤销、没有执行。"
                 )
             else:
-                action = detect_action(text)
                 if action:
                     ok, reason = check_permission(action, text)
                     if not ok:
@@ -1888,6 +2593,16 @@ def main() -> int:
     def on_text(text: str):
         text = (text or "").strip()
         if not text:
+            return
+        # ★2026-10-18（`rev75`）：危险操作倒计时期间是**危险指令独占窗口** ——
+        #   只认「取消 / 立即执行」，其余识别结果在这里就丢掉（不写用户消息、不进历史、
+        #   不调 AI、不执行动作）。必须放在 `_split_speaking()` 和唤醒词判断**之前**：
+        #   否则她正在说话 / 不在聆听态时，用户说的「取消」会被后面两道门挡掉。
+        from .tools import pending_danger
+        if pending_danger():
+            intent = danger_commands.classify_danger_command(text, danger_wake_words)
+            if intent is not None:
+                on_command(text, danger_intent=intent)
             return
         # ★★分次输出期间**一律不处理**（含唤醒词）—— 方案 §9.2 的「完全禁死」。
         #   麦克风是**常开**的（`listening["active"]` 只是「这一刻在不在等指令」的标记），
@@ -1943,14 +2658,23 @@ def main() -> int:
                 #   **两档都要回应**，只是提示词不同。
                 wake_now = datetime.datetime.now()
                 greet = wake_flavor()
-                greet_ui["pending"] = True
                 _ask_ai(
                     key,
                     wake_greeting_prompt(greet_ui["last"], greet_ui["index"], wake_now, greet=greet),
                     add_user_to_history=False,
+                    is_greeting=True,
                 )
                 greet_ui["index"] += 1
             return
+        # ★★2026-11-16：首次唤醒招呼已经发起、但还没有任何可见回复时，**纯唤醒词**
+        #   只是在催同一个回复，不能再开一轮 AI（否则会 abort 第一轮、多写一条用户消息，
+        #   并触发多次回复）。第一段文字出现后这条守卫自动失效。
+        if key and should_ignore_wake_repeat(
+                awake["v"], greet_ui["awaiting_visible"], stream_ui["bubble"]):
+            clean = strip_punct(text)
+            if not clean.replace(strip_punct(word), ""):
+                LOG.info("首次招呼尚未出现，忽略重复唤醒词：%r", text)
+                return
         # 已唤醒（聆听中）：唤醒词**不再有特殊含义**，一律当普通说话。
         # ★两条路都走 `on_command`，但**进入条件不同**，别图省事合并成只看 `awake`：
         #   · 在聆听（`listening["active"]`）：**任何**话都当普通说话 —— 含只喊唤醒词。
@@ -1961,14 +2685,36 @@ def main() -> int:
         if listening["active"] or key:
             on_command(text)
 
-    bridge = _TextBridge()
-    bridge.text_ready.connect(on_text)
+    def on_tts_done(seq: int = 0):
+        if seq and seq != stream_ui["seq"]:
+            return
+        back_to_listening()
+
+    # ★`rev76`：麦克风回调在**后台线程**，这里先经 Qt 信号切回主线程，再把碎片喂给
+    #   `UtteranceAssembler`（它没有锁，只能在主线程用）。100ms 的 flush 定时器负责把
+    #   「等够 merge_window 仍没有后半句」的缓存派发出去，避免一句话永远卡在 pending。
+    assembler = UtteranceAssembler(merge_window=0.6)
+
+    def on_asr_chunk(chunk: str):
+        for line in assembler.feed(chunk):
+            on_text(line)
+
+    def flush_asr():
+        for line in assembler.flush():
+            on_text(line)
+
+    # 早期识别到的文本由收件箱先攒着；处理器一就绪就按序补投（启动期唤醒词不丢）。
+    asr_inbox.set_handler(on_asr_chunk)
+    asr_flush_timer = QTimer()
+    asr_flush_timer.setInterval(100)
+    asr_flush_timer.timeout.connect(flush_asr)
+    asr_flush_timer.start()
     reply_bridge = _ReplyBridge()
     reply_bridge.reply_ready.connect(on_ai_reply)
     tts_ready_bridge = _TtsReadyBridge()
     tts_ready_bridge.ready.connect(on_tts_ready)
     tts_done_bridge = _TtsDoneBridge()
-    tts_done_bridge.done.connect(back_to_listening)
+    tts_done_bridge.done.connect(on_tts_done)
     # 整段回复（流水线）两条回传：开场（文字与声音同刻出现）+ 整段就绪（写历史）
     speak_start_bridge = _SpeakStartBridge()
     speak_start_bridge.started.connect(on_speak_started)
@@ -2074,48 +2820,13 @@ def main() -> int:
     try:
         from .tts import start_in_background as start_tts, set_volume as set_tts_volume
         set_tts_volume(float(cfg.get("volume", 0.5)))
-        start_tts()
+        start_tts(role_key, on_ready=tts_ready_bridge.ready.emit)
     except Exception:
         # ★「没声音」的第一现场：以前这里是 `pass`，真因完全无从查起。
         LOG.exception("后台拉起语音合成服务失败（不影响窗口显示）")
 
-    # 语音识别初始化放到后台线程（加载模型约 1s+，不阻塞窗口显示）
-    def init_asr():
-        from .asr import MicListener, Recognizer  # 延迟导入 sherpa_onnx
-        nonlocal listener
-        try:
-            recognizer = Recognizer()
-            mic = MicListener(recognizer, on_text=bridge.text_ready.emit)
-            mic.start()
-            listener = mic
-            asr_state["ok"] = True
-
-            def _report_asr_ok():
-                win.add_system_message("语音识别已就绪，喊「爱丽丝」或「艾莲」试试")
-                # ★P2：这里仍要重探一次事实（「一键自检」的语音识别那条跟着变）。
-                #   ★这个回调跑在**主线程**（QTimer），碰 Qt 是安全的。
-                win.refresh_health()
-
-            QTimer.singleShot(0, _report_asr_ok)
-        except Exception:  # noqa: BLE001
-            # ★完整的调用栈（含 `str(e)`）进日志；**界面只说人话** —— 第四点口径：
-            #   原始异常（常常就一句 `[Errno 2] No such file or directory`）不进界面。
-            #   用户看的和你看的，从此是两份东西（照 `main.py:1429` 那条既有范例）。
-            LOG.exception("语音识别初始化失败")
-            listener = None
-            asr_state["ok"] = False
-
-            # ★这里**不再**把原因取成局部变量：界面文案已是固定的人话。
-            #   （曾经的坑：`except ... as e` 在块末会 `del e`（连闭包 cell 一起清空）⇒
-            #    这个稍后才被 QTimer 调用的内层函数抛 NameError，又被 devnull 吞掉 ⇒ 静默。
-            #    2026-10-02 ruff 的 F821 抓出来的 —— 见 TECH-GOTCHAS §二十三。）
-            def _report_asr_fail():
-                win.add_system_message("未识别到麦克风")
-                win.refresh_health()      # 自检里「语音识别」那条跟着变
-
-            QTimer.singleShot(0, _report_asr_fail)
-
-    threading.Thread(target=init_asr, daemon=True).start()
+    # 语音识别线程已在主窗口构造前启动（见上方 `asr_state` 之后那一段）：
+    # 麦克风先开、模型后载，启动提示区还在的 5 秒里喊唤醒词也能收进 pending 队列。
 
     # 危险级操作倒计时：左栏提示 + **屏幕正中央的倒计时弹窗**，到点执行后补一条「已执行」提示
     def _danger_elapsed(pd) -> int:
@@ -2131,7 +2842,7 @@ def main() -> int:
         pd = pending_danger()
         if pd:
             danger_ui["label"] = pd["label"]
-            win.set_notice(f"{pd['label']}将在 {pd['remaining']} 秒后执行 · 说「取消」可中止")
+            win.set_notice(f"{pd['label']}将在 {pd['remaining']} 秒后执行 · 仅可回复「取消」或「立刻执行」")
             # **弹窗与回复同刻出现**：回复还没开口就先不弹（`sync_danger_card` 会在开口那一刻弹）。
             # 兜底：万一那一轮回复没开成（合成线程挂了 / 流水线被掐掉），排程过了 2 秒也把弹窗放出来 ——
             # 宁可晚一点，也不能让「倒计时正在跑」这件事没有界面。

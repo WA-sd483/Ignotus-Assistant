@@ -62,6 +62,17 @@ def wait_until(pred, timeout=3.0, step=0.01):
 
 
 from app.pipeline import SpeakPipeline  # noqa: E402
+from app import main as mainmod  # noqa: E402
+
+# ---- ★2026-11-16：首唤醒「文字已出但语音迟到」的回收判据 ----
+check("★语音迟到看门狗：固定再等 12 秒（绝对值）",
+      mainmod.REPLY_AUDIO_ABANDON_MS == 12000, str(mainmod.REPLY_AUDIO_ABANDON_MS))
+check("★语音迟到看门狗：当前轮 + 未睡下 + 尚未开口 ⇒ 放弃",
+      mainmod.should_abandon_late_audio(3, 3, False, False) is True)
+check("★语音迟到看门狗：已经开口 / 过期轮次 / 已睡下 ⇒ 都不许动",
+      mainmod.should_abandon_late_audio(3, 3, False, True) is False
+      and mainmod.should_abandon_late_audio(2, 3, False, False) is False
+      and mainmod.should_abandon_late_audio(3, 3, True, False) is False)
 
 
 class Recorder:
@@ -327,7 +338,9 @@ qapp = QApplication.instance() or QApplication(sys.argv)
 
 win = gui.MainWindow(cfg)
 win.show()
+win.activateWindow()
 qapp.processEvents()
+check("测试前置：主窗口停在聊天页且处于前台", win.is_chat_visible() is True)
 role = cfg.get("current_role", "alice")
 
 FULL = "今天天气不错，要不要一起出去走走？"
@@ -339,6 +352,122 @@ check("气泡里一次就是完整文本（不再逐段回填）",
       bool(bubbles) and bubbles[-1]._lbl.text() == FULL, [b._lbl.text() for b in bubbles][-1:])
 check("气泡已按完整文本撑开（不是半截高度）", bool(bubbles) and bubbles[-1].height() > 20,
       str(bubbles[-1].height() if bubbles else None))
+
+# ---- 2026-11-21：聊天区角色气泡的逐字水墨显影 ----
+print("== 8b. 聊天角色气泡逐字水墨显影 ==")
+check("相邻字的显影间隔 = 30ms",
+      gui.INK_STAGGER_MS == 30, str(gui.INK_STAGGER_MS))
+check("单字高斯模糊 → 清晰 = 150ms",
+      gui.INK_FOCUS_MS == 150, str(gui.INK_FOCUS_MS))
+check("总时长 = (字数-1)×30 + 150", gui._ink_total_ms(3) == 210
+      and gui._ink_total_ms(0) == 0, str(gui._ink_total_ms(3)))
+check("角色气泡用的是 _InkLabel，且实时消息开启水墨",
+      bool(bubbles) and isinstance(bubbles[-1]._lbl, gui._InkLabel)
+      and bubbles[-1]._lbl.ink_enabled,
+      type(bubbles[-1]._lbl).__name__ if bubbles else "None")
+_lay0 = gui._ink_layers_at(0, 30)
+_lay1 = gui._ink_layers_at(1, 30)
+check("★相邻字错开：第 0 字 30ms 已开始对焦，第 1 字此刻还没显影",
+      _lay0[1] > 0 and _lay1[1] == 0 and _lay1[0] == 0,
+      f"g0={_lay0} g1={_lay1}")
+check("★晕染先出现再收束：中段有晕染层，结束时只剩清晰层",
+      gui._ink_layers_at(0, 75)[0] > 0
+      and gui._ink_layers_at(0, 75)[2] > 0
+      and gui._ink_layers_at(0, 150) == (0.0, 1.0, 0.0),
+      f"mid={gui._ink_layers_at(0, 75)} end={gui._ink_layers_at(0, 150)}")
+_ink_lbl = bubbles[-1]._lbl
+_ink_glyphs = _ink_lbl._ink_layout()
+_ink_img, _ink_blur_pad = _ink_lbl._ink_art(_ink_glyphs[0])
+_ink_corner = _ink_img.pixelColor(0, 0).alpha()
+_ink_mid = max(_ink_img.pixelColor(_x, _y).alpha()
+               for _y in range(_ink_img.height()) for _x in range(_ink_img.width()))
+check("★高斯晕染位图：保留透明边，中心有墨色像素（不是简单放大文字）",
+      len(_ink_glyphs) >= 5 and _ink_corner == 0 and _ink_mid > 0
+      and _ink_img.width() > int(_ink_glyphs[0]["adv"]) + 2 * gui._InkLabel.PAD,
+      f"glyphs={len(_ink_glyphs)} corner={_ink_corner} mid={_ink_mid} w={_ink_img.width()}")
+check("★水平基线：_InkLabel 显式 indent=0（不再带 QLabel 默认隐式缩进）",
+      _ink_lbl.indent() == 0, str(_ink_lbl.indent()))
+
+# 同一条文字：自绘全清晰帧 vs 动画结束后的 QLabel 原生帧，边界必须重合
+_shift_lbl = gui._InkLabel("对齐测试 ABC 123", ink=True)
+_shift_lbl.setStyleSheet("padding:10px 14px; color:#334155; background:transparent;")
+_shift_lbl.setWordWrap(True)
+_shift_lbl.setFixedWidth(180)
+_shift_lbl.show()
+qapp.processEvents()
+_shift_lbl._ink_layout()
+_orig_layers = gui._ink_layers_at
+try:
+    gui._ink_layers_at = lambda _i, _t: (0.0, 1.0, 0.0)
+    _shift_lbl._ink_done = False
+    _shift_lbl._ink_clock.restart()
+    _shift_lbl.update()
+    qapp.processEvents()
+    _custom_img = _shift_lbl.grab().toImage().convertToFormat(gui.QImage.Format_ARGB32)
+    _shift_lbl.finish_ink()
+    qapp.processEvents()
+    _native_img = _shift_lbl.grab().toImage().convertToFormat(gui.QImage.Format_ARGB32)
+finally:
+    gui._ink_layers_at = _orig_layers
+    _shift_lbl.hide()
+
+def _alpha_bbox(_img):
+    _xs, _ys = [], []
+    for _py in range(_img.height()):
+        for _px in range(_img.width()):
+            if ((_img.pixel(_px, _py) >> 24) & 255) > 8:
+                _xs.append(_px)
+                _ys.append(_py)
+    return (min(_xs), min(_ys), max(_xs), max(_ys)) if _xs else None
+
+_shift_a = _alpha_bbox(_custom_img)
+_shift_b = _alpha_bbox(_native_img)
+check("★动画结束切回原生绘制不跳位：自绘清晰帧与 QLabel 原生帧边界完全一致",
+      _shift_a is not None and _shift_a == _shift_b, f"custom={_shift_a} native={_shift_b}")
+check("历史重建 / 用户消息可显式关闭水墨（不重放旧消息动画）",
+      not gui._Bubble("旧消息", "assistant", ink=False)._lbl.ink_enabled)
+check("★低层气泡默认关闭水墨，必须由实时可见路径显式开启",
+      not gui._Bubble("默认静态", "assistant")._lbl.ink_enabled
+      and not gui._Bubble("默认静态", "user")._lbl.ink_enabled)
+
+# ---- 2026-12-04：只有聊天页可见且跟随时才播；晚到的首次绘制不补播 ----
+_late_lbl = gui._InkLabel("迟到绘制", ink=True)
+_late_lbl.resize(200, 60)
+check("★水墨时钟从控件创建时开始走（不等到第一次 paintEvent）",
+      _late_lbl._ink_clock.isValid())
+time.sleep(0.3)
+_late_lbl.show()
+qapp.processEvents()
+check("★创建后很久才首次显示：直接呈现完成态，不再补播一轮水墨",
+      _late_lbl.ink_done is True and _late_lbl._ink_timer.isActive() is False)
+_late_lbl.hide()
+
+win._switch_right_panel(win.PAGE_API, animate=False)
+qapp.processEvents()
+win.begin_assistant_message(role, "爱丽丝", "设置在别的页面时的实时回复。")
+qapp.processEvents()
+_other_page_bubble = win._chat_view._container.findChildren(gui._Bubble)[-1]
+check("★停在管理 / 设置页时创建的回复不启用水墨",
+      not _other_page_bubble._lbl.ink_enabled
+      and _other_page_bubble._lbl.ink_done is True)
+win._switch_right_panel(win.PAGE_CHAT, animate=False)
+qapp.processEvents()
+check("★事后切回聊天页也不补播该条回复的水墨",
+      not _other_page_bubble._lbl.ink_enabled
+      and _other_page_bubble._lbl.ink_done is True)
+
+win.hide()
+qapp.processEvents()
+win.begin_assistant_message(role, "爱丽丝", "窗口隐藏时的实时回复。")
+qapp.processEvents()
+_hidden_bubble = win._chat_view._container.findChildren(gui._Bubble)[-1]
+check("★主窗口隐藏 / 最小化期间创建的回复不启用水墨",
+      not _hidden_bubble._lbl.ink_enabled and _hidden_bubble._lbl.ink_done is True)
+win.show()
+win.activateWindow()
+qapp.processEvents()
+check("★重新显示并回到聊天页后，旧回复仍保持静态",
+      not _hidden_bubble._lbl.ink_enabled and _hidden_bubble._lbl.ink_done is True)
 
 before = len(win._chat_history.get(role, []))
 win.finish_assistant_message(role, FULL)
@@ -382,15 +511,23 @@ check("角色侧上限再扣掉头像占位（36+10），两侧气泡内边缘�
 
 b_us = cv.add_bubble("user", "你", SHORT_TXT)
 b_ul = cv.add_bubble("user", "你", LONG_TXT)
-b_as = cv.add_bubble("assistant", "爱丽丝", SHORT_TXT, role_key=role)
-b_al = cv.add_bubble("assistant", "爱丽丝", LONG_TXT, role_key=role)
+b_as = cv.add_bubble("assistant", "爱丽丝", SHORT_TXT, role_key=role, ink=True)
+b_al = cv.add_bubble("assistant", "爱丽丝", LONG_TXT, role_key=role, ink=True)
 for _ in range(3):
     qapp.processEvents()
+
+_ink_ys = [g["y"] for g in b_al._lbl._ink_layout()]
+check("★多行角色气泡：逐字坐标按累计行高下移，不会把第二行叠在第一行",
+      len(set(round(y, 3) for y in _ink_ys)) >= 2 and min(_ink_ys) == 0.0,
+      str(sorted(set(round(y, 2) for y in _ink_ys))))
 
 check("短文本：气泡宽度 = 单行自然宽（紧贴文字，没被撑到上限）",
       b_us.fit_width_value == cv._natural_width(SHORT_TXT)
       and b_us.fit_width_value < cv.bubble_max_width("user"),
       f"{b_us.fit_width_value} / nat {cv._natural_width(SHORT_TXT)} / max {cv.bubble_max_width('user')}")
+check("★聊天区只给角色消息加水墨；用户消息立即显示",
+      isinstance(b_us._lbl, gui._InkLabel) and not b_us._lbl.ink_enabled
+      and isinstance(b_as._lbl, gui._InkLabel) and b_as._lbl.ink_enabled)
 check("短文本：真的渲染成一行（高度 < 长文本气泡）",
       b_us._lbl.height() < b_ul._lbl.height(),
       f"{b_us._lbl.height()} vs {b_ul._lbl.height()}")
@@ -696,12 +833,12 @@ check("单段 / 空 ⇒ 没有切点（调用方据此不插静音）",
 check("空段按 1 字兜底（占比不许出现 0 长度段）",
       sr.segment_ratios(["", "ab"]) == (1 / 3,), str(sr.segment_ratios(["", "ab"])))
 
-# ---- 11.8 开关读法：只认真正的 True（脏值一律当关）----
-check("`enabled()` 只认 `general.split_reply` 为真 bool",
+# ---- 11.8 分段回复固定开启：配置里的值不再影响输出 ----
+check("`enabled()` 恒为 True（分段回复开关已删除）",
       sr.enabled({"general": {"split_reply": True}}) is True
-      and sr.enabled({"general": {"split_reply": False}}) is False
-      and sr.enabled({"general": {"split_reply": "yes"}}) is False
-      and sr.enabled({}) is False and sr.enabled(None) is False)
+      and sr.enabled({"general": {"split_reply": False}}) is True
+      and sr.enabled({"general": {"split_reply": "yes"}}) is True
+      and sr.enabled({}) is True and sr.enabled(None) is True)
 
 # ========== 12. 分次输出：第十八批 `rev62` 四条修订（静音间隔 / 唤醒分次 / 组布局）==========
 # 用户 2026-10-08 四条口径：①唤醒招呼也要分次；②静音模式间隔**全部 1.0s**；
@@ -733,9 +870,8 @@ _main_src = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_te
 _split_on_vals = [ast.unparse(n.value) for n in ast.walk(ast.parse(_main_src))
                   if isinstance(n, ast.Assign)
                   and any(isinstance(t, ast.Name) and t.id == "split_on" for t in n.targets)]
-check("★唤醒招呼也参与分次：`split_on` 里**不再**有 `greet_ui` 例外（只留「开关 + 非兜底」）",
-      len(_split_on_vals) == 1 and "greet_ui" not in _split_on_vals[0]
-      and "split_reply_enabled" in _split_on_vals[0] and "canned" in _split_on_vals[0],
+check("★唤醒招呼也参与分次：`split_on` 固定为「非兜底」",
+      _split_on_vals == ["canned is None"],
       str(_split_on_vals))
 _pause_calls = [ln.strip() for ln in _main_src.splitlines() if "split_pause_schedule(" in ln]
 # 界面计时器链那两处（`split_ui` / `_schedule_next_segment`）⇒ 必须带 `mute=`；
@@ -842,8 +978,8 @@ check("组不在时 `add_segment` **退化**成另起一组（新组的第 1 段
       and _row_avatars(cv._reply_group["col"]) == [1])
 
 # ---- 12.4 历史重建：切页 / 换角色后长得**一模一样**（同一个纯函数 + 同一个头像判据）----
-win.cfg.setdefault("general", {})["split_reply"] = True
-check("★开关就位后 `win.display_segments` 真的按 3 条拆（读的是**活的**配置）",
+win.cfg.setdefault("general", {})["split_reply"] = False
+check("★即使配置里残留 False，`win.display_segments` 仍按 3 条拆（固定分段）",
       win.display_segments(_FULL2) == _segs, str(win.display_segments(_FULL2)))
 win._save_chat_message(role, "assistant", _FULL2)
 win._load_chat_history()
@@ -859,6 +995,38 @@ check("★重建出来的组：x 全部对齐、头像仍是 1 / 0 / 1、组内 
       and abs(_gap(_rebuilt[-2], _rebuilt[-1]) - cv._avatar_row_gap()) <= 1,
       f"{[_gx(b) for b in _rebuilt[-3:]]} / {_row_avatars(cv._reply_group['col'])}"
       f" / {_gap(_rebuilt[-3], _rebuilt[-2])} / {_gap(_rebuilt[-2], _rebuilt[-1])}")
+
+# ---- 12.5 聊天区灰字：只保留两条启动状态，其余系统消息一律不显示 / 不入历史 ----
+_hist_before = list(win._chat_history.get(role, []))
+cv.clear()
+win.add_system_message("这条普通系统灰字不应出现")
+check("★普通 add_system_message 不再显示、也不写历史",
+      not any(lb.text() == "这条普通系统灰字不应出现"
+              for lb in cv._container.findChildren(gui.QLabel))
+      and win._chat_history.get(role, []) == _hist_before)
+win.add_startup_status("语音识别已就绪")
+check("★启动状态「语音识别已就绪」显示并写入历史",
+      any(lb.text() == "语音识别已就绪"
+          for lb in cv._container.findChildren(gui.QLabel))
+      and win._chat_history[role][-1] == {"role": "system", "text": "语音识别已就绪"})
+_startup_n = len(win._chat_history[role])
+win.add_startup_status("语音识别已就绪")
+check("★同一条启动状态不重复追加", len(win._chat_history[role]) == _startup_n)
+win.add_startup_status("随便一条其他提示")
+check("★add_startup_status 只接受两条白名单文案",
+      len(win._chat_history[role]) == _startup_n)
+win.add_startup_status("语音模型已就绪")
+win._save_chat_message(role, "system", "旧版遗留灰字")
+win._load_chat_history()
+_sys_texts = [lb.text() for lb in cv._container.findChildren(gui.QLabel)
+              if lb.text() in ("语音识别已就绪", "语音模型已就绪", "旧版遗留灰字")]
+check("★历史重建只恢复两条启动状态，旧系统灰字被跳过",
+      _sys_texts.count("语音识别已就绪") == 1
+      and _sys_texts.count("语音模型已就绪") == 1
+      and "旧版遗留灰字" not in _sys_texts,
+      str(_sys_texts))
+win._chat_history[role] = _hist_before
+win._load_chat_history()
 
 print()
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")

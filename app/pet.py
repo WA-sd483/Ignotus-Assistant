@@ -36,6 +36,7 @@ from .patpat import (
     patpat_squash_drop,
     patpat_squash_size,
 )
+from .squircle import continuous_rect_path, draw_continuous_rect
 # ⚠️ 这里**不**导入 thinking 的 `SIDE_*` / `FACE_*`：pet.py 自己那份常量（下面几行）就是同一个
 #    口径，两边是同一组字符串；各留一份、互不覆盖，免得出现「谁盖了谁」的困惑。
 from .thinking import (
@@ -69,6 +70,9 @@ from .thinking import (
 from . import stats
 from .config import is_role_switchable    # ★角色的「可切换性」唯一真值（docs/02 §24）
 from .volume import VolumeSlider
+from .logging_setup import get_logger
+
+LOG = get_logger("pet")
 
 STATES = ("idle", "listening", "thinking", "speaking", "working")
 DISPLAY_HEIGHT = 250  # 桌宠固定显示高度（px），宽度按原图比例缩放
@@ -209,24 +213,32 @@ def _is_visible_window(hwnd) -> bool:
         return False
 
 
-def _first_window_above(hwnd):
-    """沿**真实 z 链**往上找，返回第一个**可见的**外来窗口句柄；到顶返回 `None`。
+def _windows_above(hwnd, limit: int = 64):
+    """沿**完整 z 链**往上逐窗产出可见窗口句柄（从最近到最远）。
 
     ⚠️ 只认 `GW_HWNDPREV`：`EnumWindows` 的顺序把隐藏窗口也排进去，在「带」的边界上不可靠。
     ⚠️ 必须跳过隐藏窗：隐藏窗（`Default IME` / `_q_titlebar` / 各种 message window）的
        z 位置是**残留**的，不代表视觉层级。
+    ★`limit` 是防死循环的保险：正常情况下 z 链很快到顶；带里可能有任务栏 / 输入法候选 /
+      其他置顶窗，必须**继续往上扫**，不能只看第一个可见窗。
     """
     w = int(hwnd)
-    for _ in range(12):
+    seen = set()
+    for _ in range(max(1, int(limit))):
         try:
             w = int(_u32.GetWindow(wintypes.HWND(w), GW_HWNDPREV) or 0)
         except Exception:                    # noqa: BLE001
-            return None
-        if not w:
-            return None
+            return
+        if not w or w in seen:
+            return
+        seen.add(w)
         if _is_visible_window(w):
-            return w
-    return None
+            yield w
+
+
+def _first_window_above(hwnd):
+    """沿真实 z 链往上返回**第一个可见窗口**；到顶返回 `None`（兼容既有探针）。"""
+    return next(_windows_above(hwnd), None)
 
 
 def _win_set_topmost(hwnd) -> bool:
@@ -245,43 +257,88 @@ def _win_set_topmost(hwnd) -> bool:
         return False
 
 
-def _band_verdict(first_above) -> bool:
+def _band_verdict(first_above, self_hwnds=()) -> bool:
     """置顶带判据的**纯函数**部分（好单测）：
 
-    `first_above` 是「往上第一个**可见**窗口」的三元组/四元组
-    `(hwnd, exstyle, is_self_…, …)` —— 这里只吃前两项，None 表示「到顶了」。
+    `first_above` 是 `(hwnd, exstyle)`；None 表示「到顶了」。
 
     返回「桌宠是否掉带」：
       - 到顶 / 没有可见的上方窗 → **没掉**（比所有窗口都高）；
-      - 上方窗带 `WS_EX_TOOLWINDOW` → **没掉**（那是我们自己的手 / 气泡 / 提示，设计就该在上面）；
+      - 该 HWND 在 `self_hwnds`（我们自己的气泡 / 手 / 提示 / 菜单）→ **没掉**；
       - 上方窗**不是**置顶的 → **掉了**；
       - 上方窗是置顶的（任务栏 / 输入法候选 / SAO Utils…）→ **没掉**。
+
+    ★2026-10-20：**不再**用 `WS_EX_TOOLWINDOW` 当「自己人」判据 —— 别的软件也有工具窗，
+      它若排在桌宠上面且不置顶，桌宠就是被盖住了（防遮挡态尤其明显）。自己人必须按**明确
+      HWND 集合**跳过，这个集合由 `PetWindow._self_window_hwnds()` 收集。
     """
     if not first_above:
         return False
     try:
+        hwnd = int(first_above[0])
         ex = int(first_above[1])
     except (TypeError, ValueError, IndexError):
         return False
-    if ex & WS_EX_TOOLWINDOW:
+    try:
+        own = {int(x) for x in self_hwnds if x}
+    except (TypeError, ValueError):
+        own = set()
+    if hwnd and hwnd in own:
         return False
     return not bool(ex & WS_EX_TOPMOST)
 
 
-def topmost_out_of_band(hwnd) -> bool:
+def _window_diagnostic(hwnd) -> str:
+    """失败日志用：HWND / 标题 / 类名 / exstyle（取不到的那部分留空）。"""
+    hwnd = int(hwnd)
+    ex = 0
+    title = ""
+    cls = ""
+    try:
+        ex = int(_u32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE))
+    except Exception:                        # noqa: BLE001
+        pass
+    for attr, out_name, size in (("GetWindowTextW", "title", 256),
+                                 ("GetClassNameW", "cls", 256)):
+        fn = getattr(_u32, attr, None)
+        if fn is None:
+            continue
+        buf = ctypes.create_unicode_buffer(size)
+        try:
+            fn(wintypes.HWND(hwnd), buf, size)
+        except Exception:                    # noqa: BLE001
+            continue
+        if out_name == "title":
+            title = buf.value
+        else:
+            cls = buf.value
+    return (f"hwnd=0x{hwnd:X} exstyle=0x{ex:X} "
+            f"title={title!r} class={cls!r}")
+
+
+def topmost_out_of_band(hwnd, self_hwnds=()) -> bool:
     """桌宠是否**掉出了置顶带** —— 本模块唯一需要的置顶判据。
 
     ⚠️ 别改成「查 `WS_EX_TOPMOST` 位」：那位**全程为真**，查它永远查不出这个 bug
     （2026-09-21 实测，见本模块顶部注释）。
+
+    ★2026-10-20：扫**整条** z 链（不是只看第一个可见窗）。自己的气泡 / 手 / 提示 / 菜单
+      按明确 HWND 集合跳过；其余窗口只要**非置顶**地排在桌宠上方，就判掉带。
     """
-    b = _first_window_above(hwnd)
-    if not b:
-        return False                         # 到顶了（比所有窗口都高）→ 必然在带上
     try:
-        ex = int(_u32.GetWindowLongW(b, GWL_EXSTYLE))
-    except Exception:                        # noqa: BLE001
-        return False
-    return _band_verdict((b, ex))
+        own = {int(x) for x in self_hwnds if x}
+    except (TypeError, ValueError):
+        own = set()
+    for above in _windows_above(hwnd):
+        if int(above) in own:
+            continue
+        try:
+            ex = int(_u32.GetWindowLongW(wintypes.HWND(int(above)), GWL_EXSTYLE))
+        except Exception:                    # noqa: BLE001
+            continue
+        if _band_verdict((above, ex), own):
+            return True
+    return False
 
 
 def bubble_text_width() -> int:
@@ -727,16 +784,19 @@ class _VolumeIcon(QWidget):
     def paintEvent(self, e):
         pm = self._pix[self._muted]
         p = QPainter(self)
-        if pm is None or pm.isNull():
-            self._paint_fallback(p)
-            return
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        side = self.ICON
-        p.drawPixmap(
-            (self.width() - side) // 2,
-            (self.height() - side) // 2,
-            pm.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation),
-        )
+        try:
+            if pm is None or pm.isNull():
+                self._paint_fallback(p)
+                return
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            side = self.ICON
+            p.drawPixmap(
+                (self.width() - side) // 2,
+                (self.height() - side) // 2,
+                pm.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation),
+            )
+        finally:
+            p.end()
 
     def _paint_fallback(self, p):
         """贴图缺失时的兜底：手绘喇叭（按 18px 原稿等比放大到图标框）。"""
@@ -1177,7 +1237,7 @@ class _PetBubble(QWidget):
         触发；两者不同源 ⇒ 最后一页常常刚露头就被 `hide_bubble()` 收掉。这里改成：
         · 还有没翻到的页 ⇒ 记下请求，照常一页页翻，**最后一页停满自己的停留**再淡出；
         · 已经在最后一页 ⇒ 只补「这一页还差的那点时间」，不重头再等一整段；
-        · **强制收起**（睡下 / 打开主界面 / 新一轮 / 预览关掉）仍走 `hide_animated()`。
+        · **强制收起**（睡下 / 新一轮 / 预览关掉）仍走 `hide_animated()`。
         ★安全上限 `BUBBLE_HIDE_CAP_MS`：再长也不把气泡钉在桌上超过 20s。
         """
         if not self.isVisible():
@@ -1331,13 +1391,11 @@ class _PetBubble(QWidget):
                       Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.setBrush(QColor(BUBBLE_COLOR_FILL))
         p.drawPath(self._tail_path)
-        # 本体：深蓝边框 + 淡蓝底。笔宽是**居中**描边 -> 内缩半个笔宽，
-        # 否则一半落在控件外，看起来只有一半粗
-        half = BUBBLE_BORDER / 2.0
-        p.setPen(QPen(QColor(BUBBLE_COLOR_BORDER), BUBBLE_BORDER))
-        p.setBrush(QColor(BUBBLE_COLOR_FILL))
-        p.drawRoundedRect(self._body_rect.adjusted(half, half, -half, -half),
-                          BUBBLE_RADIUS, BUBBLE_RADIUS)
+        # 本体：深蓝边框 + 淡蓝底，圆角走连续曲率（描边居中由 helper 自己内缩）。
+        draw_continuous_rect(
+            p, self._body_rect, BUBBLE_RADIUS,
+            BUBBLE_COLOR_FILL, BUBBLE_COLOR_BORDER, BUBBLE_BORDER,
+        )
         # 文字：同一个 doc 量高 + 绘制（drawContents 会跟着 painter 的透明度一起淡；
         # 颜色在 _set_page_text 里写进了字符格式，这里不靠 p.setPen）。
         # **分段换字只动 `_text_op`**（本体与尾巴仍用整条的 `_opacity`）—— 所以这里是乘法
@@ -1747,11 +1805,11 @@ class _PetToast(QWidget):
         p.translate(cx, base + self._dy)
         p.scale(self._scale, self._scale)
         p.translate(-cx, -base)
-        half = TOAST_BORDER / 2.0            # 笔宽居中 -> 内缩半个笔宽，外沿才与几何线齐
-        body = QRectF(0, TOAST_POP_DY, self._body_w, TOAST_H).adjusted(half, half, -half, -half)
-        p.setPen(QPen(QColor(BUBBLE_COLOR_BORDER), TOAST_BORDER))
-        p.setBrush(QColor(BUBBLE_COLOR_FILL))
-        p.drawRoundedRect(body, TOAST_RADIUS, TOAST_RADIUS)
+        body = QRectF(0, TOAST_POP_DY, self._body_w, TOAST_H)
+        draw_continuous_rect(
+            p, body, TOAST_RADIUS,
+            BUBBLE_COLOR_FILL, BUBBLE_COLOR_BORDER, TOAST_BORDER,
+        )
         p.setPen(QColor(BUBBLE_COLOR_TEXT))
         p.drawText(QRectF(0, TOAST_POP_DY, self._body_w, TOAST_H), Qt.AlignCenter, text)
         p.end()
@@ -3012,8 +3070,9 @@ class _MenuPopup(QWidget):
             return
         self._mask_key = key
         radius = MENU_RADIUS + pad
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(-pad, -pad, w + 2 * pad, h + 2 * pad), radius, radius)
+        path = continuous_rect_path(
+            QRectF(-pad, -pad, w + 2 * pad, h + 2 * pad), radius
+        )
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def hideEvent(self, e):  # noqa: N802 (Qt 命名)
@@ -3050,13 +3109,14 @@ class _MenuPopup(QWidget):
         # 白底**画到面板外 1px**：窗口 region 就是面板的圆角形状，外扩这一圈保证 region 里每个像素都被
         # 不透明底色盖满（否则边缘那半像素会露窗口初始底色）；外扩部分在 region 外，看不见。
         w, h = float(self._panel_size.width()), float(self._panel_size.height())
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(MENU_BG))
-        p.drawRoundedRect(QRectF(-1.0, -1.0, w + 2.0, h + 2.0),
-                          MENU_RADIUS + 1.0, MENU_RADIUS + 1.0)
-        p.setPen(QPen(QColor(MENU_BORDER), MENU_BORDER_W))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), MENU_RADIUS, MENU_RADIUS)
+        draw_continuous_rect(
+            p, QRectF(-1.0, -1.0, w + 2.0, h + 2.0), MENU_RADIUS + 1.0,
+            MENU_BG, None, 0.0,
+        )
+        draw_continuous_rect(
+            p, QRectF(0.0, 0.0, w, h), MENU_RADIUS,
+            None, MENU_BORDER, MENU_BORDER_W,
+        )
 
     def _paint_content(self, p: QPainter) -> None:
         """内容：音量条（动画期间 `render()`）/ 分隔线 / 菜单项文字 / 勾选 / 小尖。"""
@@ -3092,9 +3152,7 @@ class _MenuPopup(QWidget):
         r = row["rect"]
         selected = index == self._hover and row["enabled"]
         if selected:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(MENU_SEL_BG))
-            p.drawRoundedRect(QRectF(r), MENU_RADIUS, MENU_RADIUS)
+            draw_continuous_rect(p, QRectF(r), MENU_RADIUS, MENU_SEL_BG, None, 0.0)
         ink = self._ink_of(row, selected)
         p.setPen(ink)
         p.drawText(QRectF(MENU_ITEM_TEXT_X, r.y(), r.width(), r.height()),
@@ -3448,19 +3506,75 @@ class PetWindow(QWidget):
         self._volume = 0.5
         self._bar = None            # 当前开着的菜单里那条音量条（菜单关掉即清）
         self._switch_menu = None    # 「切换」子菜单：**长驻一份**（淡入淡出 / 宽限计时都挂在它身上）
+        self._active_menu = None    # 当前开着的右键弹窗（置顶扫描时要把它当「自己人」跳过）
         self._menu_open = False    # 菜单正开着（防重入）：True 时再右键直接忽略
 
         self.set_state("idle")
         self._resize_to_frame()
 
     # ---- 置顶带（Windows） ----
+    def _owned_windows(self):
+        """本桌宠会显示的兄弟顶层窗（气泡 / 提示 / 手 / 思考气泡 / 菜单）。
+
+        置顶扫描靠这份清单建「自己人 HWND 集合」；**不按 exstyle 猜**，因为别的软件的
+        工具窗也带 `WS_EX_TOOLWINDOW`，猜会把真正的遮挡漏掉。
+        """
+        roots = (
+            self,
+            getattr(self, "_bubble", None),
+            getattr(self, "_toast", None),
+            getattr(self, "_patpat_ov", None),
+            getattr(self, "_thinking_ov", None),
+            getattr(self, "_switch_menu", None),
+            getattr(self, "_active_menu", None),
+        )
+        out = []
+        for root in roots:
+            if root is None:
+                continue
+            out.append(root)
+            try:
+                out.extend(child for child in root.findChildren(QWidget) if child.isWindow())
+            except Exception:            # noqa: BLE001 —— 窗口正销毁时取子控件可能失败
+                pass
+        return out
+
+    def _self_window_hwnds(self):
+        """当前属于桌宠自己的原生窗口句柄集合（置顶判据唯一认可的自家人名单）。"""
+        hwnds = set()
+        for widget in self._owned_windows():
+            hwnd = _hwnd_of(widget)
+            if hwnd:
+                hwnds.add(int(hwnd))
+        return hwnds
+
+    def _raise_own_windows(self):
+        """把自己可见的气泡 / 手 / 提示 / 菜单重新抬回贴图之上。
+
+        `SetWindowPos(HWND_TOPMOST)` 会把贴图推到整条置顶带的最前面；若不补这一手，
+        「手盖在贴图上」「气泡贴着贴图」那套设计会在一次抢顶之后反过来。
+        """
+        for widget in self._owned_windows():
+            if widget is self:
+                continue
+            try:
+                if widget.isVisible():
+                    widget.raise_()
+            except Exception:            # noqa: BLE001 —— 同上：销毁中的窗口直接跳过
+                pass
+
+    def _top_band_interval(self) -> int:
+        """看门狗周期：防遮挡态贴图很矮、容易被盖，必须比常规更勤地抢回置顶。"""
+        return PETS_TOP_BAND_PS_MS if self._power_save else PETS_TOP_BAND_MS
+
     def _ensure_topmost_band(self, force: bool = False) -> bool:
         """把桌宠**真正推进置顶带**；返回是否动作了。
 
         ⚠️ 只在**判据成立**（`topmost_out_of_band`）或 `force` 时才动：
         无条件 `SetWindowPos(HWND_TOPMOST)` 会把贴图顶到**自己的手 / 气泡上面**，
         而「手盖在贴图之上」「气泡贴着贴图」是设计（见 `_PatPatOverlay.show_at`）。
-        判据里排除掉 `WS_EX_TOOLWINDOW`，正是为了保护那几个兄弟窗不被误判成「压在头上」。
+        判据只按 `_self_window_hwnds()` 给出的明确 HWND 集合排除自家兄弟窗；不能按
+        `WS_EX_TOOLWINDOW` 猜，否则别的软件的工具窗会被漏判成遮挡。
 
         `force=True` 用于**刚 `show()` 完**的那一拍：此刻窗口可能还没入带、z 链也还没稳定，
         直接推一次最省事（同机实测：推完上方可见窗立刻清空）。
@@ -3474,9 +3588,15 @@ class PetWindow(QWidget):
         hwnd = _hwnd_of(self)
         if not hwnd:
             return False
-        if not force and not topmost_out_of_band(hwnd):
+        self_hwnds = self._self_window_hwnds()
+        if not force and not topmost_out_of_band(hwnd, self_hwnds):
             return False
-        return _win_set_topmost(hwnd)
+        ok = _win_set_topmost(hwnd)
+        if ok:
+            self._raise_own_windows()
+        else:
+            LOG.warning("置顶入带失败：%s", _window_diagnostic(hwnd))
+        return ok
 
     def ensure_topmost_band(self, force: bool = True) -> bool:
         """对外入口：把桌宠推进置顶带（`main.py` 在 `show()` 后补一次）。
@@ -3849,7 +3969,9 @@ class PetWindow(QWidget):
         self._patpat_step = 0
         self._patpat_squash_restore()
         self._patpat_ov.hide_now()
-        self._top_band_timer.setInterval(PETS_TOP_BAND_MS)   # 手收了，看门狗回到常规节奏
+        # 手收了回到常规节奏；防遮挡态仍开着时保持 400ms（矮贴图更容易被盖）。
+        self._top_band_timer.setInterval(
+            PETS_TOP_BAND_PS_MS if self._power_save else PETS_TOP_BAND_MS)
 
     def _patpat_stop(self):
         """掐掉正在播的那一轮：停两个定时器 + **还原形变** + 收手 + **停音效（两套都停）**。
@@ -3863,7 +3985,9 @@ class PetWindow(QWidget):
         self._patpat_step = 0
         self._patpat_squash_restore()
         self._patpat_ov.hide_now()
-        self._top_band_timer.setInterval(PETS_TOP_BAND_MS)   # 手收了，看门狗回到常规节奏
+        # 同上：只有防遮挡态没开时才回 1500ms；开着仍用 400ms。
+        self._top_band_timer.setInterval(
+            PETS_TOP_BAND_PS_MS if self._power_save else PETS_TOP_BAND_MS)
         self._patpat_audio.stop()
         self._normal_pet_audio.stop()
         # ⚠️★**这里不再收思考气泡**（二十三改）：本方法在**每次单击**时都会被
@@ -4177,7 +4301,8 @@ class PetWindow(QWidget):
 
         分工（用户 2026-10-17 口径）：
         · 这一轮自然说完 ⇒ 用这里（最后一页不许刚露头就消失）；
-        · 强制收起（睡下 / 打开主界面 / 新一轮 / 预览关掉）⇒ 仍用 `hide_bubble()`（立即淡出）。
+        · 强制收起（睡下 / 新一轮 / 预览关掉）⇒ 仍用 `hide_bubble()`（立即淡出）；
+          **切回聊天界面不是强制收起**（2026-11-16）：已显示的这一轮保留到自然结束。
         **检验开关开着时同样是空操作**（与 `hide_bubble()` 一致）。
         """
         if self._bubble_preview:
@@ -4188,7 +4313,7 @@ class PetWindow(QWidget):
         """淡出气泡（当前没显示时是空操作）。
 
         **检验开关开着时这里是空操作** —— 那个开关的语义就是「把气泡钉住」：
-        main.py 里有 6 个自动收起点全都调它，拦在这一道就不用改六处、也不会漏改一处。
+        main.py 里的自动收起点全都调它，拦在这一道就不用逐处改、也不会漏改一处。
         """
         if self._bubble_preview:
             return
@@ -4521,6 +4646,10 @@ class PetWindow(QWidget):
         else:
             self._ps_apply(1.0)
             self._ps_finished()
+        # 防遮挡的本意只是减小贴图面积；桌宠本身仍然必须在置顶带里（2026-10-20 用户口径）。
+        # 进出这一形态都立刻强推一次，并把看门狗切到 / 切回对应节奏。
+        self._top_band_timer.setInterval(self._top_band_interval())
+        self._ensure_topmost_band(force=True)
         self._on_power_save(self._power_save)
         return True
 
@@ -4580,6 +4709,8 @@ class PetWindow(QWidget):
         self._base_w, self._base_h = self._ps_to_w, self._ps_to_h
         self._ps_set_geometry(self._base_w, self._base_h)
         self._label_effect.setOpacity(1.0)
+        # 变形会改窗口尺寸 / 位置，登录期尤其容易因此掉出置顶带 ⇒ 动画收尾再兜一次。
+        self._ensure_topmost_band(force=True)
         if self._power_save or not self._play_frames:
             return
         self._index = 0
@@ -4740,6 +4871,7 @@ class PetWindow(QWidget):
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(menu)     # 点在菜单外面 → 一次单击就把整套菜单淡出关掉
+        self._active_menu = menu             # 置顶扫描跳过它（菜单是 Qt.Popup，不是 TOPMOST）
         try:
             menu.pop_up(rect, side)
             menu.run()
@@ -4750,6 +4882,7 @@ class PetWindow(QWidget):
             if app is not None:
                 app.removeEventFilter(menu)
             self._menu_open = False
+            self._active_menu = None
             self._bar = None
             menu.deleteLater()
 

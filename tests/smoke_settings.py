@@ -33,6 +33,7 @@ def check(name, ok, detail=""):
 # ========== 1. 配置层：general 段 ==========
 print("== 1. 配置层 general ==")
 import app.config as cfgmod  # noqa: E402
+import app.settings_registry as sr  # noqa: E402
 
 tmp_dir = Path(tempfile.mkdtemp(prefix="ignotus_smoke_"))
 tmp_cfg = tmp_dir / "config.json"
@@ -45,8 +46,8 @@ check("默认 mute_mode is False（静音模式默认关）", cfg["general"]["mu
       str(cfg.get("general")))
 check("默认 patpat_mode is False（patpat 模式默认关）", cfg["general"]["patpat_mode"] is False,
       str(cfg.get("general")))
-check("★默认 split_reply is False（分段回复默认关 —— 默认行为必须与改动前逐位一致）",
-      cfg["general"]["split_reply"] is False, str(cfg.get("general")))
+check("★默认 split_reply 固定为 True（2026-12-04 起只使用分段回复）",
+      cfg["general"]["split_reply"] is True, str(cfg.get("general")))
 
 tmp_cfg.write_text(json.dumps({"general": {"close_action": "  QUIT  "}}), encoding="utf-8")
 cfg = cfgmod.load_config()
@@ -124,17 +125,15 @@ check("★闭环：写盘后再 load_config，仍是 True（= 真机「关掉软
 check("save_config 不改动传进来的 cfg（调用方还要继续用它）",
       _mute_cfg["general"]["mute_mode"] is True, str(_mute_cfg["general"]))
 
-# 分段回复（2026-10-08 第十七批 `rev61`）：与静音**同一条记忆口径**（落盘；脏值一律当「关」）
+# 分段回复：2026-12-04 起固定开启，旧磁盘值 / 脏值一律忽略
 for _dirty in ("", "yes", 1, [], None):
     tmp_cfg.write_text(json.dumps({"general": {"split_reply": _dirty}}), encoding="utf-8")
     _got_sp = cfgmod.load_config()["general"]["split_reply"]
-    check("split_reply 脏值 %r ⇒ False（绝不因磁盘上脏值把输出节奏改掉）" % (_dirty,),
-          _got_sp is False, repr(_got_sp))
-tmp_cfg.write_text(json.dumps({"general": {"split_reply": True}}), encoding="utf-8")
-check("★★磁盘上的 split_reply=True **被读回 True**（= 真机「关掉软件再打开」的等价路径）",
+    check("split_reply 旧值 / 脏值 %r ⇒ 仍是 True（开关已删除，输出固定分段）" % (_dirty,),
+          _got_sp is True, repr(_got_sp))
+tmp_cfg.write_text(json.dumps({"general": {"split_reply": False}}), encoding="utf-8")
+check("★★磁盘上的旧 split_reply=False **被忽略并归一成 True**",
       cfgmod.load_config()["general"]["split_reply"] is True)
-check("★反向对照：同一份磁盘数据下 mute_mode 仍是默认 False（两个字段各记各的）",
-      cfgmod.load_config()["general"]["mute_mode"] is False)
 _split_cfg = {"general": {"close_action": "tray", "split_reply": True}, "volume": 0.5}
 cfgmod.save_config(_split_cfg)
 _written_sp = json.loads(tmp_cfg.read_text(encoding="utf-8"))
@@ -278,6 +277,23 @@ from PySide6.QtWidgets import (  # noqa: E402
 app = QApplication.instance() or QApplication([])
 
 from app import gui  # noqa: E402
+from PySide6.QtCore import QRectF as _QRectF  # noqa: E402
+from app.squircle import continuous_rect_path as _rect_path  # noqa: E402
+
+# ---- 连续曲率路径（2026-11-21 回归）----
+# r=6（桌宠侧别切换件滑块 / 菜单选中行）时 steps=13，最后一个采样点的 cos(π/2) 是
+# -1.6e-16：负底数 ** 0.5 会得到 complex，paintEvent 抛 TypeError、painter 留在
+# 异常路径上，Qt 便刷 `QBackingStore::endPaint() ... active painter`，控件整块空白。
+_bad_paths = []
+for _r in range(0, 31):
+    try:
+        _p = _rect_path(_QRectF(0.0, 0.0, 120.0, 40.0), float(_r))
+        if _p.isEmpty():
+            _bad_paths.append((_r, 'empty'))
+    except Exception as _e:  # noqa: BLE001
+        _bad_paths.append((_r, repr(_e)))
+check("★连续曲率半径 0..30 都能构造路径（r=6 曾因浮点负 cos 开方成复数而抛 TypeError）",
+      not _bad_paths, str(_bad_paths[:3]))
 
 win = gui.MainWindow(cfg)
 
@@ -313,9 +329,17 @@ check("设置区底色为浅蓝 #C7E1FB", win._left_panel.bg_rgb() == (199, 225,
 check("设置区底色比标题栏 #2F74BF 浅",
       sum(win._left_panel.bg_rgb()) > 47 + 116 + 191, str(win._left_panel.bg_rgb()))
 check("底色不再走 QSS（无 setStyleSheet 抖动源）", win._left_panel.styleSheet() == "", win._left_panel.styleSheet())
-_set_nav_style = win._settings_nav_btns[0][1].styleSheet()
+_set_nav_btn = win._settings_nav_btns[0][1]
+_set_nav_style = _set_nav_btn.styleSheet()
 check("设置项未选中为深蓝字", "#0C447C" in _set_nav_style and "transparent" in _set_nav_style)
-check("设置项选中为蓝底白字", "#378ADD" in _set_nav_style and "color:#FFFFFF" in _set_nav_style)
+_was_checked = _set_nav_btn.isChecked()
+_set_nav_btn.setChecked(True)
+_set_nav_surface = _set_nav_btn._surface()
+check("设置项选中为蓝底白字",
+      _set_nav_surface is not None and _set_nav_surface[0] == "#378ADD"
+      and "color:#FFFFFF" in _set_nav_style,
+      f"surface={_set_nav_surface!r} qss={_set_nav_style!r}")
+_set_nav_btn.setChecked(_was_checked)
 check("左栏设置项数 = 设置页数", len(win._settings_nav_btns) == len(win.SETTINGS_ITEMS))
 
 win._apply_left_bg(0.5)
@@ -1050,6 +1074,66 @@ for i in range(win._right_stack.count()):
 else:
     check("每页恰有一个导航按钮选中", True)
 
+# ---- 4b. 顶部导航「液态滑块」+ 到达回弹（2026-11-21）----
+print("== 4b. 顶部导航液态滑块 ==")
+_nav = getattr(win, "_nav_group", None)
+check("顶部导航由 _NavGroup 统一画滑块，三颗按钮是 _NavButton",
+      isinstance(_nav, gui._NavGroup) and len(_nav._buttons) == 3
+      and all(isinstance(b, gui._NavButton) for b in _nav._buttons))
+check("静止时白胶囊 == 当前选中按钮的几何（无偏移）",
+      _nav._rect == _nav._button_rect(_nav._index),
+      f"{_nav._rect} vs {_nav._button_rect(_nav._index)}")
+
+_src_liq = _QRectF(0, 0, 72, 32)
+_dst_liq = _QRectF(80, 0, 72, 32)
+check("★_liquid_rect：t=0/1 精确落在两端（不会跑偏）",
+      gui._liquid_rect(_src_liq, _dst_liq, 0.0) == _src_liq
+      and gui._liquid_rect(_src_liq, _dst_liq, 1.0) == _dst_liq)
+_mid_liq = gui._liquid_rect(_src_liq, _dst_liq, 0.5)
+check("★_liquid_rect：途中横向拉长（前缘先走、后缘后跟），末帧回原宽",
+      _mid_liq.width() > _src_liq.width()
+      and _mid_liq.left() >= 0 and _mid_liq.right() <= _dst_liq.right()
+      and gui._liquid_rect(_src_liq, _dst_liq, 1.0).width() == _src_liq.width(),
+      str(_mid_liq))
+check("★液态滑块伸长幅度已调小：后缘滞后 = 0.18，朝目标平移 80px 时最大约 98px",
+      abs(gui.LIQUID_LAG - 0.18) < 1e-12
+      and abs(_mid_liq.width() - 97.9) < 0.2,
+      f"lag={gui.LIQUID_LAG} mid_w={_mid_liq.width():.2f}")
+check("★顶部导航回弹幅度 = 3px（先多走再回来）",
+      gui._NavGroup.BOUNCE_PX == 3.0, str(gui._NavGroup.BOUNCE_PX))
+check("★_bounce_offset：两端归零、中点 = BOUNCE_PX（先多走再回来）",
+      gui._bounce_offset(0.0, 3) == 0 and gui._bounce_offset(1.0, 3) == 0
+      and abs(gui._bounce_offset(0.5, 3) - 3) < 1e-9,
+      str([round(gui._bounce_offset(_p, 3), 3) for _p in (0.0, 0.5, 1.0)]))
+
+# 文字分色：把滑块停在「聊天 → 管理」途中的 40%，「管理」按钮上必须同时有白字和蓝字
+_nav._stop()
+_nav._index = 1
+_nav._src_rect = _nav._button_rect(0)
+_nav._dst_rect = _nav._button_rect(1)
+_nav._on_slide(0.40)
+_nav_img = _nav._buttons[1].grab().toImage()
+_nav_blue = sum(
+    1 for _y in range(_nav_img.height()) for _x in range(_nav_img.width())
+    if (_c := _nav_img.pixelColor(_x, _y)).alpha() > 30
+    and abs(_c.red() - 0x37) < 15 and abs(_c.green() - 0x8A) < 15
+    and abs(_c.blue() - 0xDD) < 15)
+_nav_white = sum(
+    1 for _y in range(_nav_img.height()) for _x in range(_nav_img.width())
+    if (_c := _nav_img.pixelColor(_x, _y)).alpha() > 30
+    and _c.red() > 240 and _c.green() > 240 and _c.blue() > 240)
+check("★滑块压在字上时，同一颗按钮同时出现白字与蓝字（一个字可以一半一半）",
+      _nav_blue > 0 and _nav_white > 0, f"blue={_nav_blue} white={_nav_white}")
+_nav.set_index(2, animate=False)
+
+win._select_nav(0)
+check("点「聊天」：白色胶囊开始滑动（_active）", _nav._index == 0 and _nav._active,
+      f"index={_nav._index} active={_nav._active}")
+settle(600)
+check("★滑动 + 弹动结束后精确停在「聊天」按钮上",
+      _nav._rect == _nav._button_rect(0) and not _nav._active,
+      f"{_nav._rect} vs {_nav._button_rect(0)}")
+
 # 铅笔菜单：只保留两个管理入口（「打开设置」已去除）
 win._switch_right_panel(win.PAGE_CHAT, animate=False)
 _menu = win._build_pencil_menu()
@@ -1471,7 +1555,16 @@ check("分组内只有卡片一个子项（按钮不再是独立一段）",
       str([g.layout().count() for g in groups]))
 
 # 卡片边框：可折叠项本轮新增的样式（用户要求「加上边框，展开时边框拉长」）
-check("卡片带 1px 边框 + 10px 圆角",
+check("管理 / 设置页卡片连续曲率 = 12px、卡内行 = 11px（调整前记录 10 / 9）",
+      gui.PAGE_CARD_RADIUS == 12 and gui.PAGE_CARD_INNER_RADIUS == 11
+      and gui._CollapsibleGroup.RADIUS == gui.PAGE_CARD_RADIUS
+      and gui._CollapsibleGroup.INNER_RADIUS == gui.PAGE_CARD_INNER_RADIUS
+      and gui._SettingGroupCard.RADIUS == gui.PAGE_CARD_RADIUS
+      and gui._SettingRow.FLAT_RADIUS == gui.PAGE_CARD_INNER_RADIUS,
+      f"{gui.PAGE_CARD_RADIUS}/{gui.PAGE_CARD_INNER_RADIUS} "
+      f"{gui._CollapsibleGroup.RADIUS}/{gui._CollapsibleGroup.INNER_RADIUS} "
+      f"{gui._SettingGroupCard.RADIUS}/{gui._SettingRow.FLAT_RADIUS}")
+check("卡片带 1px 边框 + 12px 圆角",
       all("border:1px solid #CBD5E1" in g._card.styleSheet()
           and f"border-radius:{gui._CollapsibleGroup.RADIUS}px" in g._card.styleSheet()
           for g in groups))
@@ -1633,11 +1726,18 @@ check("标题行高度已钉死（setFixedHeight，硬约束不被布局压缩�
 check("展开后添加按钮显示且完全不透明",
       _dir_group._add_btn.isVisible() and abs(_dir_group._add_btn_eff.opacity() - 1.0) < 0.01,
       f"{_dir_group._add_btn.isVisible()}/{_dir_group._add_btn_eff.opacity()}")
+check("★★淡入结束后临时 effect 已摘下（常驻 effect 会在滚动区留下固定残影）",
+      _dir_group._add_btn.graphicsEffect() is None
+      and _dir_group._live_add_effect is None,
+      str(_dir_group._add_btn.graphicsEffect()))
 _dir_group.set_collapsed(True, animate=True)           # 收起 → 淡出
 settle(400)
 check("收起后添加按钮淡出并隐藏",
       not _dir_group._add_btn.isVisible() and _dir_group._add_btn_eff.opacity() == 0.0,
       f"{_dir_group._add_btn.isVisible()}/{_dir_group._add_btn_eff.opacity()}")
+check("★淡出结束后同样不残留 effect",
+      _dir_group._add_btn.graphicsEffect() is None
+      and _dir_group._live_add_effect is None)
 
 
 # ── 标题（大字+小字）相对**上边框**的位置必须全程不变（展开只把边框向下拉长）──
@@ -1993,7 +2093,8 @@ check("flat 行已去掉边框（border:none）",
       all("border:none" in r.styleSheet() for r in _flat_rows),
       str([r.styleSheet()[:60] for r in _flat_rows[:2]]))
 check("flat 行不再有整体圆角",
-      all("border-radius:10px" not in r.styleSheet() for r in _flat_rows))
+      all(f"border-radius:{gui.PAGE_CARD_RADIUS}px" not in r.styleSheet()
+          for r in _flat_rows))
 _groups_with_rows = [
     g for g in _groups
     if isinstance(g.body_lay.itemAt(g.body_lay.count() - 1).widget(),
@@ -2009,7 +2110,8 @@ check("末行补底部圆角（与外框圆角对齐）",
 _rounded = [r for r in _flat_rows if r._round_bottom]
 check("底部圆角只加在末行（有行的分组各一行）",
       len(_rounded) == len(_groups_with_rows)
-      and all("border-bottom-left-radius:9px" in r.styleSheet() for r in _rounded),
+      and all(f"border-bottom-left-radius:{gui.PAGE_CARD_INNER_RADIUS}px" in r.styleSheet()
+              for r in _rounded),
       f"{len(_rounded)}/{len(_groups_with_rows)}")
 check("空白分组（只有小字提示）不参与圆角逻辑",
       all(getattr(g.body_lay.itemAt(g.body_lay.count() - 1).widget(),
@@ -2685,7 +2787,7 @@ check("收尾：拨回「关」，后面的用例接着用", cfg["general"]["mut
 _vm5.is_installed = _orig_installed_s5
 gen._apply_model_state()
 
-# ---- 分段回复行（2026-10-08 第十七批 `rev61`）：同款圆形滑块 + 落盘 + **不发通知** ----
+# ---- 分段回复开关已删除（2026-12-04）：界面 / 方法 / 注册表都不再有它 ----
 def _attrs_called5(fn):
     """AST：函数体里**真实发生**的调用 → 名字集合（`x.attr(...)` 取 attr、`f(...)` 取 f）。
 
@@ -2706,51 +2808,21 @@ def _attrs_called5(fn):
     return out
 
 
-row_split = getattr(gen, "_split_row", None)
-check("通用设置含「分段回复」开关行（同款 `_SettingToggleRow`）",
-      isinstance(row_split, gui._SettingToggleRow))
-check("分段回复行右侧是圆形滑块 `_ToggleSwitch`（不是 QPushButton）",
-      isinstance(row_split._switch, gui._ToggleSwitch)
-      and row_split.findChildren(QPushButton) == [],
-      type(row_split._switch).__name__ if row_split is not None else "None")
-check("分段回复滑块尺寸 = 44x24（静音 / 开机自启 / 桌宠固定同款）",
-      (row_split._switch.width(), row_split._switch.height()) == (44, 24),
-      f"{row_split._switch.width()}x{row_split._switch.height()}")
-check("★分段回复滑块初始状态 == 配置值（默认关）",
-      row_split.is_enabled() is False and cfg["general"]["split_reply"] is False,
-      f"{row_split.is_enabled()}/{cfg['general']['split_reply']}")
+check("★通用设置不再有「分段回复」开关行",
+      getattr(gen, "_split_row", None) is None
+      and not hasattr(gui.GeneralPanel, "_toggle_split_reply"))
 row_patpat = getattr(gen, "_patpat_row", None)
-check("★位置：与静音 / patpat **同一张分组卡**里（即「模式切换」分组）",
-      row_split.parentWidget() is row_mute.parentWidget()
-      and row_split.parentWidget() is row_patpat.parentWidget())
+check("★「模式切换」只剩静音 / patpat 两行（仍同一张分组卡）",
+      row_mute.parentWidget() is row_patpat.parentWidget())
 _src_gui5 = Path(gui.__file__).read_text(encoding="utf-8")
-check("★顺序（源码级）：静音 → 分段 → patpat（用户点名的「模式切换第 2 条」）",
+check("★顺序（源码级）：静音 → patpat（分段行已删除）",
       _src_gui5.index("self._mute_row = card.add_row(")
-      < _src_gui5.index("self._split_row = card.add_row(")
       < _src_gui5.index("self._patpat_row = card.add_row("))
-sw_split = row_split._switch
-QTest.mouseClick(sw_split, Qt.LeftButton)
-check("点击后开启：内存 cfg 立刻是 True", cfg["general"]["split_reply"] is True,
-      str(cfg["general"]))
-check("★★开启后**写盘**了（config.json 里出现 split_reply=True）",
-      json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("split_reply") is True,
-      str(json.loads(tmp_cfg.read_text(encoding="utf-8")).get("general")))
-check("开启后滑块停在「开」", row_split.is_enabled() is True and sw_split.isChecked() is True)
-_split_calls5 = _attrs_called5(gui.GeneralPanel._toggle_split_reply)
-check("★切换**不发通知**：`_toggle_split_reply` 里没有 `notify_*` / `add_system_message`"
-      "（用户口径：这个开关只落配置 + 本页提示）",
-      not {a for a in _split_calls5 if a.startswith("notify") or a == "add_system_message"},
-      str(sorted(_split_calls5)))
-check("★正对照：它**真的**落盘（有 `save_config` 调用；否则上面那条「只落配置」是空话）",
-      "save_config" in _split_calls5, str(sorted(_split_calls5)))
+check("★注册表里也没有 split_reply 项",
+      all(spec.key != "split_reply" for spec in sr.SETTINGS))
 check("★正对照：静音的 `_toggle_mute_mode` **确实**会 notify（说明上面那条判据抓得到东西）",
       any(a.startswith("notify") for a in _attrs_called5(gui.GeneralPanel._toggle_mute_mode)),
       str(sorted(_attrs_called5(gui.GeneralPanel._toggle_mute_mode))))
-QTest.mouseClick(sw_split, Qt.LeftButton)
-check("★再点一次关闭（内存回 False 且磁盘同步写成 False —— 每次切换都落一次盘）",
-      row_split.is_enabled() is False and cfg["general"]["split_reply"] is False
-      and json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("split_reply") is False,
-      str(cfg["general"]))
 
 # ---- 静音模式的**语音**开关：词表互斥 + 必须早于 detect_action ----
 import app.main as _main  # noqa: E402
@@ -2778,9 +2850,10 @@ _src_main = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_te
 _oc = _src_main[_src_main.index("def on_command"):]
 check("语音开关写在 detect_action **之前**"
       "（否则「打开静音模式」会被当成打开某样东西 → 本地搜索 → Bing 搜索）",
-      _oc.index("in clean_cmd for w in MUTE_ON_WORDS") < _oc.index("detect_action(text)"),
-      f"{_oc.index('in clean_cmd for w in MUTE_ON_WORDS')} "
-      f"vs {_oc.index('detect_action(text)')}")
+      _oc.index("command_registry.match_control")
+      < _oc.index("detect_action(text, danger_wake_words)"),
+      f"{_oc.index('command_registry.match_control')} "
+      f"vs {_oc.index('detect_action(text, danger_wake_words)')}")
 
 # ---- 语音切了静音模式，设置页那一行要跟着动（只同步这一行，不整页重建）----
 win.sync_mute_mode(True)
@@ -2999,6 +3072,23 @@ _cards = [gen._body_lay.itemAt(i).widget() for i in range(gen._body_lay.count())
 _cards = [w for w in _cards if isinstance(w, gui._SettingGroupCard)]
 check("6 个分组各一张 `_SettingGroupCard`（启动 / 语音模型 / 模式切换 / 关闭行为 / 桌宠调整 / 帮助）",
       len(_cards) == 6, str(len(_cards)))
+check("设置分组卡实例的 QSS 降级圆角 = 12px（连续曲率同步）",
+      all(f"border-radius:{gui.PAGE_CARD_RADIUS}px" in c.styleSheet()
+          for c in _cards),
+      str([c.styleSheet() for c in _cards[:1]]))
+gen._body_lay.activate()
+_items_geo = [(i, gen._body_lay.itemAt(i)) for i in range(gen._body_lay.count())]
+_heads_geo = [it.geometry() for _i, it in _items_geo if it.layout() is not None]
+_cards_geo = [it.geometry() for _i, it in _items_geo
+              if isinstance(it.widget(), gui._SettingGroupCard)]
+check("★通用设置：小标题到它下方卡片仍是 8px（不跟着分组间距一起变大）",
+      [c.y() - (h.y() + h.height()) for h, c in zip(_heads_geo, _cards_geo)] == [8] * 6,
+      str([c.y() - (h.y() + h.height()) for h, c in zip(_heads_geo, _cards_geo)]))
+check("★通用设置：不同分组之间为 30px（`GeneralPanel.SECTION_GAP`），且实际几何一致",
+      gui.GeneralPanel.SECTION_GAP == 30
+      and [h.y() - (c.y() + c.height()) for c, h in zip(_cards_geo, _heads_geo[1:])] == [30] * 5,
+      f"const={gui.GeneralPanel.SECTION_GAP} "
+      f"gaps={[h.y() - (c.y() + c.height()) for c, h in zip(_cards_geo, _heads_geo[1:])]}")
 check("卡内行都是 flat（无边框）+ 行间无缝（spacing=0）+ 首 / 末行补圆角",
       all(r._flat for c in _cards for r in c._rows)
       and all(c.body_lay.spacing() == 0 for c in _cards)
@@ -3085,10 +3175,33 @@ check("切换件尺寸 = 108x28（每段 52 + 左右各 2 内缩）—— 与行
       (sw_side.width(), sw_side.height()) == (108, 28),
       f"{sw_side.width()}x{sw_side.height()}")
 check("★带圆角的矩形（RADIUS=8，与 #outlineBtn 同档）", sw_side.RADIUS == 8, str(sw_side.RADIUS))
-check("切换动画 = 140ms OutCubic",
-      sw_side.DURATION == 140 and sw_side._anim.duration() == 140
-      and sw_side._anim.easingCurve().type() == _QEC.OutCubic,
+check("切换动画 = 220ms 线性驱动（伸缩曲线由 _liquid_rect 负责）",
+      sw_side.DURATION == 220 and sw_side._anim.duration() == 220
+      and sw_side._anim.easingCurve().type() == _QEC.Linear,
       f"{sw_side._anim.duration()}/{sw_side._anim.easingCurve().type()}")
+check("★侧别切换件与顶部导航共用 0.18 的较小伸长幅度", sw_side.LAG == gui.LIQUID_LAG,
+      f"{sw_side.LAG} vs {gui.LIQUID_LAG}")
+
+# 中途帧：滑块拉长、且左侧文字同时出现深 / 白两种颜色（按边界换色，不是整段淡入淡出）
+_sw_probe = gui._SideSwitch("right")
+_sw_probe.show()
+app.processEvents()
+_sw_probe.set_value("left")
+_sw_probe._anim.stop()
+_sw_probe._on_anim(0.5)
+_sw_img = _sw_probe.grab().toImage()
+_sw_dark = sum(1 for _y in range(6, 22) for _x in range(2, 54)
+               if (_c := _sw_img.pixelColor(_x, _y)).red() < 140)
+_sw_white = sum(1 for _y in range(6, 22) for _x in range(2, 54)
+                if (_c := _sw_img.pixelColor(_x, _y)).red() > 245
+                and _c.green() > 245 and _c.blue() > 245)
+check("★侧别切换件中途横向拉长（宽度 > 一段 52px）",
+      _sw_probe._rect.width() > _sw_probe.SEG_W, str(_sw_probe._rect.width()))
+check("★「左侧」文字在滑块压过时同时出现深字与白字",
+      _sw_dark > 0 and _sw_white > 0, f"dark={_sw_dark} white={_sw_white}")
+_sw_probe._on_anim_done()
+_sw_probe.close()
+_sw_probe.deleteLater()
 check("★配色逐字：选中段**蓝底 + 浅字**，未选中段**界面底色 + 深字**",
       sw_side.ON_BG == "#378ADD" and sw_side.ON_INK == "#FFFFFF"
       and sw_side.TRACK == "#FFFFFF" and sw_side.OFF_INK == "#334155",
@@ -3096,6 +3209,17 @@ check("★配色逐字：选中段**蓝底 + 浅字**，未选中段**界面底�
 check("初始值 = 配置值（默认右侧）",
       row_side.value() == "right" and cfg["general"]["pet_default_side"] == "right",
       f"{row_side.value()}/{cfg['general']['pet_default_side']}")
+_side_img = sw_side.grab().toImage()
+check("★切换件真的画得出来：选中段有蓝底（回归「按钮不显示但能点击」）",
+      _side_img.pixelColor(80, 5).name().lower() == "#378add",
+      _side_img.pixelColor(80, 5).name())
+_left_dark = sum(1 for _y in range(_side_img.height()) for _x in range(0, 52)
+                 if _side_img.pixelColor(_x, _y).red() < 140)
+_right_ink = sum(1 for _y in range(8, 20) for _x in range(56, 108)
+                 if _side_img.pixelColor(_x, _y).red() > 240)
+check("★两段文字都真的绘制了（左「左侧」深字 / 右「右侧」白字）",
+      _left_dark > 20 and _right_ink > 20,
+      f"left_dark={_left_dark} right_ink={_right_ink}")
 
 _side_calls = []
 win.set_pet_side_cb(lambda s: _side_calls.append(s))
@@ -3230,6 +3354,41 @@ from PySide6.QtCore import QEasingCurve, QSize, QVariantAnimation  # noqa: E402
 gen.refresh()
 row_vol = getattr(gen, "_volume_row", None)
 check("通用设置里有「音量」行", isinstance(row_vol, gui._SettingVolumeRow))
+_row_keys = set(getattr(gen, "_rows_by_key", {}))
+_spec_keys = {spec.key for spec in sr.all_settings()}
+check("通用设置每一行都带 setting_key（语音 / 同步能找到唯一落点）",
+      len(_row_keys) == len(gen._rows_by_key) and _row_keys == _spec_keys,
+      f"rows={sorted(_row_keys)} specs={sorted(_spec_keys)}")
+check("★注册表完整性：voice=True 的项不能写 exclude_reason；voice=False 必须写",
+      all((not spec.exclude_reason) if spec.voice else bool(spec.exclude_reason)
+          for spec in sr.all_settings()))
+check("★注册表完整性：语音动作项必须登记 handler_key（普通 toggle/choice/range 可无）",
+      all(spec.handler_key for spec in sr.all_settings()
+          if spec.voice and spec.kind == "action"))
+check("★明确排除的三组：语音模型 / 关闭行为 / 帮助卡片",
+      {spec.key for spec in sr.all_settings() if not spec.voice}
+      == {"voice_model_download", "voice_model_dir", "close_action",
+          "help_guide", "help_self_check", "help_update"})
+check("设置页音量条禁用滚轮调音量（滚轮留给设置页滚动）",
+      row_vol._slider.adjusts_with_wheel() is False)
+
+
+class _FakeWheelEvent:
+    def __init__(self):
+        self.ignored = False
+
+    def ignore(self):
+        self.ignored = True
+
+
+_wheel_before = row_vol._slider.value()
+_wheel_ev = _FakeWheelEvent()
+row_vol._slider.wheelEvent(_wheel_ev)
+check("音量条收到滚轮时只 ignore、不改值（避免用户下滑设置页时误调音量）",
+      _wheel_ev.ignored and row_vol._slider.value() == _wheel_before,
+      f"ignored={_wheel_ev.ignored} value={row_vol._slider.value()}")
+check("桌宠右键菜单那条音量条仍保留滚轮微调（同一控件、不同构造参数）",
+      gui.VolumeSlider().adjusts_with_wheel() is True)
 check("它继承设置行基类（高 58px / 与别的行同一副长相）",
       isinstance(row_vol, gui._SettingRow) and row_vol.height() == 58,
       str(row_vol.height() if row_vol is not None else None))
@@ -4654,19 +4813,44 @@ check("close_action() 归一化非法值", win.close_action() == "tray")
 # （真跑 main() 要起麦克风与 AI，冒烟不跑它）。
 print("== 7. 桌宠气泡的出现条件（主界面不在聊天界面）==")
 _src_b = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
-_seg = _src_b[_src_b.index("def show_pet_bubble"):]
+_seg = _src_b[_src_b.index("def refresh_pet_bubble"):]
 _seg = _seg[:_seg.index("def _enter_speaking_ui")]
+_state_src = _src_b[_src_b.index("def _refresh_pet_bubble_state"):_src_b.index("def main()")]
 check("出现条件收敛成一个判定函数 pet_bubble_allowed()（判定只此一处）",
-      "def pet_bubble_allowed" in _src_b and "if zh and pet_bubble_allowed()" in _seg, _seg[:160])
+      "def pet_bubble_allowed" in _src_b and "pet_bubble_allowed()," in _seg, _seg[:160])
 _allowed = _src_b[_src_b.index("def pet_bubble_allowed"):_src_b.index("def refresh_pet_bubble")]
 check("判定收敛成 is_chat_visible() 的反面（关着 / 停在管理·设置页 / 停在聊天页但**最小化** 都算出气泡）；**静音模式不参与**",
       "not win.is_chat_visible()" in _allowed
       and "not win.isVisible()" not in _allowed and "not win.is_chat_page()" not in _allowed
       and "mute_mode" not in _allowed, _allowed[:240])
-check("条件不满足时是**主动收起**（else 分支调 hide_bubble），不是只「不弹」",
-      "pet.hide_bubble()" in _seg, _seg[:160])
-check("气泡内容 = 这一轮的中文全文（show_bubble 收到的是 zh）",
-      "pet.show_bubble(zh" in _seg, _seg[:160])
+def _bubble_state(active, allowed, shown, preview=False):
+    calls = []
+    out = _main._refresh_pet_bubble_state(
+        active, allowed, shown, preview,
+        lambda: calls.append("hide"), lambda: calls.append("show"))
+    return out, calls
+
+check("★聊天区可见 + 气泡已显示：不收起、不重弹（保留这一轮输出）",
+      _bubble_state(True, False, True) == (True, []), str(_bubble_state(True, False, True)))
+check("★聊天区可见 + 气泡还没显示：只阻止新弹",
+      _bubble_state(True, False, False) == (False, []), str(_bubble_state(True, False, False)))
+check("用户看不到聊天区：可以补弹（shown 置真）",
+      _bubble_state(True, True, False) == (True, ["show"]), str(_bubble_state(True, True, False)))
+check("★本轮已结束但气泡还在停最后一页：重判不提前收起（交给 hide_bubble_when_done）",
+      _bubble_state(False, True, True) == (True, []), str(_bubble_state(False, True, True)))
+check("本轮已结束且气泡早已不在：清理残留状态（hide + shown=False）",
+      _bubble_state(False, True, False) == (False, ["hide"]), str(_bubble_state(False, True, False)))
+check("预览开关钉住气泡：本轮结束也不收",
+      _bubble_state(False, True, True, True) == (True, []), str(_bubble_state(False, True, True, True)))
+check("重判走统一决策 `_refresh_pet_bubble_state`（聊天区可见只阻止新弹）",
+      "_refresh_pet_bubble_state(" in _seg, _seg[:240])
+check("气泡内容 = 本轮载荷（show_bubble 收到的是 bubble_ui['zh']）",
+      'pet.show_bubble(bubble_ui["zh"]' in _seg, _seg[:160])
+check("前台变化可补弹：决策函数在允许且尚未显示时调用 show",
+      "_refresh_pet_bubble_state(" in _seg and "if not shown:" in _state_src
+      and "show()" in _state_src, _state_src[:240])
+check("回复结束 / 作废后不再补弹（bubble_ui['active'] 置假）",
+      _src_b.count('bubble_ui["active"] = False') >= 3, str(_src_b.count('bubble_ui["active"] = False')))
 check("气泡挂在「说话态」这个唯一入口上（_enter_speaking_ui 里叫出来）",
       "show_pet_bubble(zh" in _src_b, "没接到 _enter_speaking_ui")
 # ★2026-10-08（第十七批 `rev61`）起，「把文字冒出来」这件事收敛成**一个**入口
@@ -4702,8 +4886,9 @@ check("睡下（go_idle）收气泡", "pet.hide_bubble()" in _gi, _gi[:120])
 
 # 三条**重判**路径：条件变了（主界面露出 / 换页 / 菜单跳转）就重算，不满足立刻收掉。
 _ref = _src_b[_src_b.index("def refresh_pet_bubble"):_src_b.index("def show_pet_bubble")]
-check("重判函数 refresh_pet_bubble()：**只收不补弹**（不满足才 hide，绝不 show）",
-      "pet.hide_bubble()" in _ref and "show_bubble" not in _ref and "set_state" not in _ref, _ref[:240])
+check("重判函数 refresh_pet_bubble()：前台变化可补弹，但只在**本轮仍有效**且允许时",
+      'bubble_ui["active"]' in _ref and 'pet.show_bubble(bubble_ui["zh"]' in _ref
+      and "pet.hide_bubble()" in _ref and "set_state" not in _ref, _ref[:320])
 _smw = _src_b[_src_b.index("def show_main_window"):_src_b.index("def quit_app")]
 check("主界面被打开（show_main_window）走重判", "refresh_pet_bubble()" in _smw, _smw[:200])
 check("重判**排在 bring_to_front() 之后**（isVisible() 那一刻才变 True，反了会把「该收」判成「还关着」）",
@@ -4713,7 +4898,7 @@ check("桌宠右键菜单跳转（open_pet_nav）自己再重判一次（目标�
       "refresh_pet_bubble()" in _opn, _opn[:240])
 check("两处菜单跳转都统一走 open_pet_nav（不再直接调 win.open_nav_page）",
       "lambda: open_pet_nav(0)" in _src_b and "lambda: open_pet_nav(2)" in _src_b)
-check("右栏换页回调已注册到重判函数（切回聊天页立刻收）",
+check("右栏换页回调已注册到重判函数（切回聊天页不新弹，已显示保留）",
       "win.set_page_change_cb(lambda: refresh_pet_bubble())" in _src_b)
 _smm = _src_b[_src_b.index("def set_mute_mode"):_src_b.index("def on_command")]
 check("**关掉静音模式不再收气泡**（出现条件里已经没有静音模式了）",
@@ -4739,7 +4924,68 @@ check("★★顺序：**先**写内存 cfg、**再** save_config（反了就是�
       f"calls={[c.lineno for c in _smm_calls]} writes={_smm_writes}")
 check("★语音那条路的系统消息不再说「本次运行有效 / 重启后自动关闭」（口径已反转）",
       "本次运行有效" not in _smm and "重启后自动关闭" not in _smm, _smm[:400])
-check("强制收起点至少 4 个（go_idle / 重判 / show_pet_bubble else / 预览开关）"
+_ann_node = next(n for n in ast.walk(_tree_main)
+                 if isinstance(n, ast.FunctionDef) and n.name == "_announce_setting")
+_ann_src = ast.get_source_segment(_src_b, _ann_node) or ""
+check("★语音设置统一追加角色回复（不再只写系统灰字）",
+      "win.add_system_message" in _ann_src
+      and "canned=(zh, ja)" in _ann_src
+      and "add_user_to_history=False" in _ann_src, _ann_src[:500])
+check("★语音开启 / 关闭静音也走同一条角色回执",
+      "if from_voice:" in _smm and "_announce_setting(" in _smm, _smm[-500:])
+check("★静音语音回执只保留一条系统消息（详细说明作为 system_text 传入）",
+      "system_text=detail" in _smm
+      and _smm.count("win.add_system_message(detail)") == 2
+      and "_announce_setting(settings_registry.feedback_text(mute_spec, on),\n                                  system_text=detail)" in _smm,
+      _smm[-700:])
+_apply_node = next(n for n in ast.walk(_tree_main)
+                   if isinstance(n, ast.FunctionDef) and n.name == "_apply_setting_intent")
+_apply_src = ast.get_source_segment(_src_b, _apply_node) or ""
+check("★语音设置落地的每个成功分支都发角色回执（普通项 + 有副作用的 handler）",
+      _apply_src.count("_announce_setting(") >= 7
+      and "add_system_message(settings_registry.feedback_text" not in _apply_src,
+      f"announce={_apply_src.count('_announce_setting(')}")
+check("★设置未改成时也有角色回执（不再静默结束）",
+      "这次没能改好" in _apply_src, _apply_src[:500])
+_i_check = _smm.find("voice_model.is_installed(cfg)")
+_i_cfg = _smm.find('cfg.setdefault("general", {})["mute_mode"]', _i_check + 1)
+_i_save = _smm.find("save_config(cfg)", _i_cfg + 1)
+check("★★没有音色克隆模型时，语音关静音先拦下（不写 cfg / 不写盘）",
+      -1 < _i_check < _i_cfg < _i_save, _smm[:500])
+_rm0 = _src_b.index("def _reply_mute_locked")
+_rm1 = _src_b.index("\n    def ", _rm0 + 1)
+_reply_mute_src = _src_b[_rm0:_rm1]
+_rm_node = next(n for n in ast.walk(_tree_main)
+                if isinstance(n, ast.FunctionDef) and n.name == "_reply_mute_locked")
+_rm_doc = ast.get_docstring(_rm_node, clean=False) or ""
+_reply_mute_code = _reply_mute_src.replace(_rm_doc, "", 1)
+check("★★无模型时走角色回复：有 API 用 MUTE_LOCKED_HINT，没 API 读角色固定台词",
+      "MUTE_LOCKED_HINT" in _reply_mute_src
+      and '_persona_reply("mute_locked"' in _reply_mute_src
+      and "没听清" not in _reply_mute_code
+      and "add_system_message" not in _reply_mute_src, _reply_mute_src)
+_persona_path = (Path(__file__).resolve().parent.parent
+                 / "app" / "data" / "persona_replies.json")
+_persona_data = json.loads(_persona_path.read_text(encoding="utf-8"))
+check("★角色固定台词文件存在且爱丽丝 / 艾莲都有中日报文",
+      {"alice", "ellen"} <= set(_persona_data.get("mute_locked", {}))
+      and all(str(v.get("zh") or "").strip() and str(v.get("ja") or "").strip()
+              for v in _persona_data["mute_locked"].values()))
+check("★设置变更台词文件存在且爱丽丝 / 艾莲都有带结果占位符的中日报文",
+      {"alice", "ellen"} <= set(_persona_data.get("setting_changed", {}))
+      and all(str(v.get("zh") or "").strip() and "{feedback}" in v["zh"]
+              and str(v.get("ja") or "").strip()
+              for v in _persona_data["setting_changed"].values()))
+_reply_alice = _main._setting_reply("alice", "已开启分段回复")
+_reply_ellen = _main._setting_reply("ellen", "音量已调整到 50%")
+check("★角色回执会带具体设置结果，并保持两位角色的口吻",
+      "已开启分段回复" in _reply_alice[0] and "老师" in _reply_alice[0]
+      and "音量已调整到 50%" in _reply_ellen[0] and "哈啊" in _reply_ellen[0]
+      and bool(_reply_alice[1]) and bool(_reply_ellen[1]),
+      f"{_reply_alice} / {_reply_ellen}")
+check("★台词里给出可操作的出路（设置 → 通用设置 → 语音模型）",
+      all("语音模型" in v["zh"] for v in _persona_data["mute_locked"].values()))
+check("强制收起点至少 4 个（go_idle / 作废 / 非本轮清理 / 预览开关）"
       " + 1 个延后收（back_to_listening 的 hide_bubble_when_done）",
       _src_b.count("pet.hide_bubble()") >= 4 and _src_b.count("pet.hide_bubble_when_done()") >= 1,
       f"hide={_src_b.count('pet.hide_bubble()')} deferred={_src_b.count('pet.hide_bubble_when_done()')}")
@@ -4761,7 +5007,10 @@ check("只喊了唤醒词 → 转思考：收掉常驻提示（她开始答话�
 _oc = _src_b[_src_b.index("def on_command"):_src_b.index("def on_text")]
 check("普通指令 → 思考：收掉常驻提示", "pet.clear_state_toast()" in _oc, _oc[:200])
 check("本地指令（静音 / 防遮挡开关）**不**收提示：它们 return 在收提示之前，仍留在聆听态",
-      _oc.index("pet.clear_state_toast()") > _oc.index("POWER_SAVE_OFF_WORDS"))
+      _oc.index("pet.clear_state_toast()")
+      > _oc.index('control.intent == "power_save_off"'))
+check("★语音防遮挡切换也发角色回执（不只弹系统提示 / toast）",
+      _oc.count("_announce_setting(") >= 4, str(_oc.count("_announce_setting(")))
 check("休眠（go_idle）：常驻提示换成「休眠中」",
       'pet.set_state_toast("休眠中")' in _gi, _gi[:200])
 _listen_ui = _src_b[_src_b.index("def apply_listening_ui"):_src_b.index("def on_pet_bubble_done")]
@@ -4806,9 +5055,9 @@ check("冷启动 / 开机自启**不**挂「休眠中」（那是「用户让她
       and "set_state_toast" not in _boot_region
       and "flash_toast" not in _boot_region,
       "开机就顶一个提示反而吵")
-check("挂常驻提示只有两处（唤醒 / 回到聆听），收常驻提示只有两处（两个「转思考」入口）",
+check("挂常驻提示两处；收常驻提示四处（两个「转思考」入口 + 没听清 + 歧义反问）",
       _src_b.count('pet.set_state_toast("待机中", dots=True)') == 2
-      and _src_b.count("pet.clear_state_toast()") == 2,
+      and _src_b.count("pet.clear_state_toast()") == 4,
       f"{_src_b.count('pet.set_state_toast(\"待机中\", dots=True)')} / {_src_b.count('pet.clear_state_toast()')}")
 _src_gui = (Path(__file__).resolve().parent.parent / "app" / "gui.py").read_text(encoding="utf-8")
 # ⚠️ 切片右端用 `def _toggle_patpat_mode`、**不能**用 `def _set_close_action`：
@@ -4876,7 +5125,8 @@ check("MainWindow 提供 set_page_change_cb()（main.py 注入重判）",
       and "self._page_change_cb = cb" in _src_gui_b)
 check("MainWindow 提供 is_chat_visible()（显示着 + **没最小化** + 停在聊天页，三档合一）",
       "def is_chat_visible(self)" in _src_gui_b
-      and "self.isVisible() and not self.isMinimized() and self.is_chat_page()" in _src_gui_b)
+      and "self.isVisible() and not self.isMinimized() and self.is_chat_page()" in _src_gui_b
+      and "and self.isActiveWindow()" in _src_gui_b)
 _ce = _src_gui_b[_src_gui_b.index("def changeEvent(self, event)"):]
 _ce = _ce[:_ce.index("def set_page_change_cb")]
 check("窗口状态变化（最小化 / 还原，**不是** hide 到托盘）也要重判一次：changeEvent 里 WindowStateChange -> _notify_page_change()",
@@ -4884,6 +5134,10 @@ check("窗口状态变化（最小化 / 还原，**不是** hide 到托盘）也
       and "_notify_page_change()" in _ce
       and _ce.index("QEvent.WindowStateChange") < _ce.index("_notify_page_change()"),
       _ce[:240])
+check("前后台切换也重判气泡：changeEvent 里 ActivationChange -> _notify_bubble_visibility()",
+      "QEvent.ActivationChange" in _ce and "_notify_bubble_visibility()" in _ce
+      and _ce.index("QEvent.ActivationChange") < _ce.index("_notify_bubble_visibility()"),
+      _ce[:320])
 _tree_g = ast.parse(_src_gui_b)
 _sw_fn = next(n for n in ast.walk(_tree_g)
               if isinstance(n, ast.FunctionDef) and n.name == "_switch_right_panel")
@@ -4919,7 +5173,7 @@ check("已经在聊天页再切聊天页：早返回、**不发回调**（所以
 # 旧口径「没显示或不在聊天页」会把它判成「能看见聊天区」→ 漏掉气泡。
 win.showNormal()
 app.processEvents()
-check("显示着且停在聊天页：is_chat_visible() 为真（气泡该收）", win.is_chat_visible() is True)
+check("显示着且停在聊天页：is_chat_visible() 为真（气泡不再新建）", win.is_chat_visible() is True)
 _hits_ws = []
 win.set_page_change_cb(lambda: _hits_ws.append(win.is_chat_visible()))
 win.showMinimized()
@@ -4929,11 +5183,28 @@ check("最小化到**任务栏**（不是系统托盘）：isVisible() 仍为真
       f"visible={win.isVisible()} minimized={win.isMinimized()}")
 check("最小化后 is_chat_visible() 为假（用户看不到聊天区 → 该出气泡）", win.is_chat_visible() is False)
 check("最小化会发 WindowStateChange → 重判回调被叫到，回调里读到的正是「不可见」",
-      _hits_ws == [False], str(_hits_ws))
+      bool(_hits_ws) and _hits_ws[-1] is False, str(_hits_ws))
 win.showNormal()
 app.processEvents()
 check("还原回来：is_chat_visible() 为真，回调再被叫一次",
-      win.is_chat_visible() is True and _hits_ws == [False, True], str(_hits_ws))
+      win.is_chat_visible() is True and bool(_hits_ws) and _hits_ws[-1] is True, str(_hits_ws))
+
+# 真跑「主窗口没最小化，但被别的软件带到前台」这一档：打开 XXX / 搜索 XXX 后正是这个状态。
+_hits_fg = []
+win.set_page_change_cb(lambda: _hits_fg.append(win.is_chat_visible()))
+_other = QWidget()
+_other.show()
+_other.activateWindow()
+app.processEvents()
+check("主窗口失去前台（被别的窗口盖住）→ is_chat_visible() 为假（该出气泡）",
+      win.is_chat_visible() is False, f"active={win.isActiveWindow()}")
+check("失去前台会发 ActivationChange → 重判回调读到「不可见」",
+      bool(_hits_fg) and _hits_fg[-1] is False, str(_hits_fg))
+_other.close()
+win.activateWindow()
+app.processEvents()
+check("主窗口回到前台 → is_chat_visible() 为真，回调读到「可见」",
+      win.is_chat_visible() is True and _hits_fg[-1] is True, str(_hits_fg))
 win.set_page_change_cb(None)
 
 # ========== 7d. 主窗口的「唤起」：任务栏最小化下 show() 是空操作（docs/02 §17，十五改）==========
@@ -5065,7 +5336,7 @@ check("open_nav_page(PAGE_CHAT)（「主界面」那条路）也一并还原",
       win.isMinimized() is False, f"minimized={win.isMinimized()}")
 check("还原发 WindowStateChange → 重判回调被叫到，回调里读到「聊天区可见」",
       bool(_hits_bf) and _hits_bf[-1] is True, str(_hits_bf))
-check("还原后停在聊天页：is_chat_visible() 为真（气泡该收）", win.is_chat_visible() is True)
+check("还原后停在聊天页：is_chat_visible() 为真（气泡不再新建）", win.is_chat_visible() is True)
 
 win.showMinimized()
 app.processEvents()
@@ -5329,8 +5600,8 @@ _req_bare = [ln for ln in _req_deps if "==" not in ln]
 check("★★requirements.txt 的**每一条**运行依赖都锁死了版本（没有裸包名）"
       "—— 本项目对 Qt 行为极度敏感，不锁 ⇒ 用户装到新大版本时行为会静默改变",
       bool(_req_deps) and not _req_bare, f"裸包名 = {_req_bare}")
-check("★requirements.txt 锁了 7 个包（PySide6 必须在列）",
-      len(_req_deps) == 7 and any(l.lower().startswith("pyside6") for l in _req_deps),
+check("★requirements.txt 锁了 8 个包（PySide6 必须在列）",
+      len(_req_deps) == 8 and any(l.lower().startswith("pyside6") for l in _req_deps),
       str(_req_deps))
 
 # ---- 9.2 pyproject.toml：只配 ruff，且**故意不含 [project]** ----

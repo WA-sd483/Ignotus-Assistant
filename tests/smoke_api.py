@@ -270,7 +270,7 @@ check("zh_only：人设里**没有**字数上限（长度口径只活在**临时
       ai._MUTE_MODE_HINT)
 
 # ---- 分段回复（`split_reply`，2026-10-08 第十七批 `rev61`）----
-# ★与静音提示同类：**临时 system、绝不进人设**；开关关着时一个字符都不加（默认行为逐位不变）。
+# ★与静音提示同类：**临时 system、绝不进人设**；2026-12-04 起固定开启。
 # ★为什么「分不分 / 分几段」交给模型：截点虽只落在句子边界，但「该选哪几个边界」是语用判断
 #   （`愛麗絲要出發了。請祝愛麗絲好運` 不切、`那個，其實` 却独立成条），程序判不出来。
 _msgs_split = ai._build_messages("PERSONA", [], "你好", split_reply=True)
@@ -282,8 +282,8 @@ check("split_reply：提示要求「按换行分成 1~3 段」且两种语言**�
       and "一一对应" in ai._SPLIT_REPLY_HINT, ai._SPLIT_REPLY_HINT)
 check("split_reply：提示带「不要为了分条而分条」的克制口径（否则每句都变成一条）",
       "不要为了分条而分条" in ai._SPLIT_REPLY_HINT, ai._SPLIT_REPLY_HINT)
-check("★split_reply **默认关**：不追加该提示（与改动前逐位一致）",
-      not any("[分段回复]" in m.get("content", "") for m in _msgs_plain)
+check("★split_reply **默认开**：普通请求追加该提示；显式 False 仅保留给底层测试",
+      any("[分段回复]" in m.get("content", "") for m in _msgs_plain)
       and not any("[分段回复]" in m.get("content", "")
                   for m in ai._build_messages("PERSONA", [], "你好", split_reply=False)))
 # ★★2026-10-08 第二十批 `rev64`：用户真机报「开了分段回复后，输出的中文总字数明显超出 40 字」
@@ -453,7 +453,7 @@ class _StreamClient:
 
 
 def run_stream(text, finish="stop", events=None, on_char=None, zh_only=False,
-               split_reply=False):
+               split_reply=False, should_stop=None, ja_retry_limit=None):
     """跑一遍 chat_stream，返回 (结果, 事件列表, 请求参数)。events 可外部传入以便边跑边看。"""
     sink = []
     if events is None:
@@ -464,7 +464,9 @@ def run_stream(text, finish="stop", events=None, on_char=None, zh_only=False,
         out = ai.chat_stream({"api_key": "k", "base_url": "https://example.com/v1",
                               "model": "m"}, "p", [], "hi",
                              on_event=lambda k, p: events.append((k, p)),
-                             zh_only=zh_only, split_reply=split_reply)
+                             zh_only=zh_only, split_reply=split_reply,
+                             should_stop=should_stop,
+                             ja_retry_limit=ja_retry_limit)
     finally:
         ai.OpenAI = orig
     return out, events, sink
@@ -483,6 +485,22 @@ check("done 里带权威双语",
 check("返回值与非流式路径同构（zh/ja）",
       (out["zh"], out["ja"]) == ("早上好。还好吗？", "おはよう。元気？"), str(out))
 check("未截断时 truncated 为 False", out.get("truncated") is False, str(out))
+
+out, ev, sink = run_stream("日语：おはよう。|||中文：早上好。", should_stop=lambda: True)
+check("should_stop：作废的流**当场关掉**（只发 1 次请求、零事件、不补日语）",
+      len(sink) == 1 and out.get("truncated") is True and not ev, str((sink, out, ev)))
+_stop_state = {"n": 0}
+
+
+def _stop_before_retry():
+    _stop_state["n"] += 1
+    return _stop_state["n"] > len("今天天气不错呢。")   # 流内全 False；收尾那次才 True
+
+
+out, ev, sink = run_stream("今天天气不错呢。", should_stop=_stop_before_retry)
+check("should_stop：取消后**不再补发日语请求**（整条流没有日语也不重试）",
+      len(sink) == 1 and out.get("ja") == "" and "今天天气不错呢" in out.get("zh", ""),
+      str((len(sink), out)))
 
 # 静音模式下的流式：整段都是中文 → 既不该发 ja 事件（没有日语可合成），也不该少发 done
 out, ev, sink = run_stream("老师，早上好呀！", zh_only=True)
@@ -681,6 +699,10 @@ check("★rev63：静音模式（zh_only）**不**补请求（本来就只要中
 out, ev, calls = _run_two_shape("日语：おはよう。|||中文：早上好。", _ONCE_OK)
 check("★rev63：**本来就有日语**时不补请求（默认路径逐位不变）",
       len(calls) == 1 and out["ja"] == "おはよう。", str((len(calls), out)))
+out, ev, calls = _run_two_shape("今天天气不错呢。", _ONCE_OK, ja_retry_limit=0)
+check("★首唤醒 ja_retry_limit=0：缺日语时**一次补请求都不发**，立即用中文收尾",
+      len(calls) == 1 and out["zh"] == "今天天气不错呢。" and out["ja"] == ""
+      and [k for k, _ in ev] == ["done"], str((len(calls), out, ev)))
 
 
 # ========== 2g. ★rev65：日语语言闸门 + 最多补两次（共三次输出） ==========
@@ -828,6 +850,12 @@ check("★「当前 API」标题在（2026-10-02 用户口径：原来的「当�
 check("★「管理 API」标题旁有问号说明按钮（圆圈框住问号）",
       panel.help_btn.text() == "?" and panel.help_btn.width() == panel.help_btn.height()
       and panel.help_btn.width() == gui.ApiPanel.HELP_D, str(panel.help_btn.size()))
+_current_card = panel.findChild(gui.SquircleFrame, "card")
+check("管理 API『当前 API』表单卡 / 信息框连续曲率记录值仍为 12px（不随列表 / 分组卡放大）",
+      _current_card is not None and float(_current_card._surface_radius) == 12.0
+      and float(panel.api_info_label._surface_radius) == 12.0,
+      str((getattr(_current_card, "_surface_radius", None),
+           panel.api_info_label._surface_radius)))
 
 
 def _inside_page(w):
@@ -1432,13 +1460,13 @@ rb = appmain._ReplyBridge()
 got = []
 rb.reply_ready.connect(lambda *a: got.append(a))
 try:
-    rb.reply_ready.emit("alice", "中文", "日语", "爱丽丝")
+    rb.reply_ready.emit(7, "alice", "中文", "日语", "爱丽丝")
     qapp.processEvents()
     emit_err = ""
 except TypeError as e:  # noqa: BLE001
     emit_err = str(e)
-check("_ReplyBridge 能接收 4 个参数（与 worker 的 emit 一致）",
-      not emit_err and got == [("alice", "中文", "日语", "爱丽丝")], emit_err or str(got))
+check("_ReplyBridge 能接收 5 个参数（seq + 与 worker 的 emit 一致）",
+      not emit_err and got == [(7, "alice", "中文", "日语", "爱丽丝")], emit_err or str(got))
 
 # 静态校验：main.py 里所有 xxx.emit(...) 的实参个数，都必须等于对应 Signal(...) 的声明个数
 _main_src = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
@@ -1478,12 +1506,12 @@ for _node in ast.walk(_tree):
         if len(_node.args) != sig_arity[key]:
             mismatch.append(f"{key}: emit {len(_node.args)} 个 vs Signal {sig_arity[key]} 个")
 check("main.py 中所有 emit 的参数个数与 Signal 声明一致", not mismatch, str(mismatch))
-check("_ReplyBridge.reply_ready 声明为 4 个参数",
-      sig_arity.get("_ReplyBridge.reply_ready") == 4,
+check("_ReplyBridge.reply_ready 声明为 5 个参数（seq 打头）",
+      sig_arity.get("_ReplyBridge.reply_ready") == 5,
       str(sig_arity.get("_ReplyBridge.reply_ready")))
-check("整段回复两桥的参数个数（started 2 / done 4）",
+check("整段回复两桥的参数个数（started 3 / done 5）",
       (sig_arity.get("_SpeakStartBridge.started"),
-       sig_arity.get("_ReplyDoneBridge.done")) == (2, 4), str(sig_arity))
+       sig_arity.get("_ReplyDoneBridge.done")) == (3, 5), str(sig_arity))
 rb.deleteLater()
 
 

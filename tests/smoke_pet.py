@@ -1132,7 +1132,7 @@ qapp.processEvents()
 _src_main71 = (BASE / "app" / "main.py").read_text(encoding="utf-8")
 check("★结构：`back_to_listening` 改用 `hide_bubble_when_done()`（自然收尾）",
       "pet.hide_bubble_when_done()" in _src_main71)
-check("★结构：强制收起点仍是 `pet.hide_bubble()`（≥4 处：预览 / 睡下 / 两处重判）",
+check("★结构：强制收起点仍是 `pet.hide_bubble()`（≥4 处：预览 / 睡下 / 作废 / 非本轮清理）",
       _src_main71.count("pet.hide_bubble()") >= 4, str(_src_main71.count("pet.hide_bubble()")))
 check("★结构：`_enter_speaking_ui` 给气泡传 `total_ms`（总时长同源）",
       "show_pet_bubble(zh, pages, total_ms=total_ms)" in _src_main71)
@@ -1343,7 +1343,8 @@ check("文字上下都留了余量（高 30 略高于文字，不是贴着边框
       f"{min(_tys9)}~{max(_tys9)} / {petmod.TOAST_H}")
 _opaque9 = next(yy for yy in range(10) if _tpx(0, yy)[3] == 255)
 check("左上角是**圆角**（半径 3）：角上被切掉、约 4px 处才实色（半径 0 会从 0 就实、半径再大要更靠下）",
-      _tpx(0, 0)[3] == 0 and 3 <= _opaque9 <= 5, f"corner={_tpx(0, 0)} first_opaque_y={_opaque9}")
+      _tpx(0, 0)[3] < 64 and 3 <= _opaque9 <= 5,
+      f"corner={_tpx(0, 0)} first_opaque_y={_opaque9}")
 
 # ---- 17g. 弹出 / 收起三件套：自下而上 5px + 50%<->100% 缩放 + 淡入淡出 ----
 check("弹出起点 = 全透明 + 下方 5px + 50% 大小；终点 = 到位态（不透明 / 无位移 / 原尺寸）",
@@ -1548,6 +1549,8 @@ check("弹窗第一行就是音量条（自绘弹窗里的 kind == volume；控�
       and _m18.bar().parent() is _m18,
       str(_rows18[0]["kind"]))
 _bar18 = _m18.bar()
+check("★桌宠右键菜单的音量条**仍保留滚轮微调**（设置页那条才禁用）",
+      _bar18.slider.adjusts_with_wheel() is True)
 check("音量条排在「切换」之前（用户要求：置于最顶端）",
       [_rows18[i]["kind"] for i in (0, 1)] == ["volume", "sep"]
       and [_m18.row_text(i) for i in range(len(_rows18))][2] == "切换")
@@ -4025,10 +4028,15 @@ check("★判据·上方是**非置顶**外来窗（Edge 那种）→ **掉了**
       _band((0x1234, 0)) is True)
 check("★判据·上方是**置顶**外来窗（任务栏 / 输入法候选 / SAO Utils）→ **没掉**",
       _band((0x1234, petmod.WS_EX_TOPMOST)) is False)
-check("★判据·上方是**我们自己的手 / 气泡**（`WS_EX_TOOLWINDOW`）→ **没掉**"
+check("★判据·上方是**外部软件的工具窗**（`WS_EX_TOOLWINDOW` 但非置顶）→ **掉了**"
+      "（不能再拿 exstyle 猜「自己人」——别的软件也带这个位）",
+      _band((0x1234, petmod.WS_EX_TOOLWINDOW)) is True)
+check("★判据·上方是**自己的手 / 气泡**（按明确 HWND 跳过）→ **没掉**"
       "（它在贴图上面是设计，不是异常）",
-      _band((0x1234, petmod.WS_EX_TOOLWINDOW)) is False
-      and _band((0x1234, petmod.WS_EX_TOOLWINDOW | petmod.WS_EX_TOPMOST)) is False)
+      _band((0x1234, petmod.WS_EX_TOOLWINDOW), {0x1234}) is False
+      and _band((0x1234, 0), {0x1234}) is False)
+check("★判据·上方是置顶的外部工具窗 → **没掉**",
+      _band((0x1234, petmod.WS_EX_TOOLWINDOW | petmod.WS_EX_TOPMOST)) is False)
 check("★判据·上游把「非置顶」和「自己人」两档的位置写反了也要能看出来："
       "带 TOPMOST 的**外来**窗 ≠ 掉带，不带 TOPMOST 的**外来**窗 = 掉带",
       _band((1, petmod.WS_EX_TOPMOST)) is False and _band((1, 0)) is True)
@@ -4125,6 +4133,21 @@ try:
     check("★★行为：**真掉落带**（上方有个非置顶外来窗）时 `_ensure_topmost_band()` "
           "**必须调到** `SetWindowPos`（看门狗存在的意义就在这一支）",
           len(_rec22.calls) == 1, f"调了 {len(_rec22.calls)} 次")
+
+    # ★防遮挡只是减小贴图，不是放弃置顶：进出形态都要强推，且看门狗保持 400ms。
+    _rec22.calls.clear()
+    _ps_ok = _pet22.set_power_save(True, animate=False)
+    check("★★防遮挡：进入后仍调用 SetWindowPos 抢回置顶带（不只改尺寸）",
+          _ps_ok and len(_rec22.calls) >= 1, f"ok={_ps_ok} calls={len(_rec22.calls)}")
+    check("★★防遮挡：看门狗周期切到 PETS_TOP_BAND_PS_MS",
+          _pet22._top_band_timer.interval() == petmod.PETS_TOP_BAND_PS_MS,
+          str(_pet22._top_band_timer.interval()))
+    _rec22.calls.clear()
+    _ps_out = _pet22.set_power_save(False, animate=False)
+    check("★★防遮挡：退出后同样强推一次，并把看门狗恢复常规周期",
+          _ps_out and len(_rec22.calls) >= 1
+          and _pet22._top_band_timer.interval() == petmod.PETS_TOP_BAND_MS,
+          f"calls={len(_rec22.calls)} interval={_pet22._top_band_timer.interval()}")
     _pet22.close()
     qapp.processEvents()
 finally:
@@ -4200,6 +4223,13 @@ check("★接线：`showEvent` 里**先兜一次**（force）再 `start()` 看�
       "ensure_topmost_band" in _src_show21
       and "start" in _src_show21
       and _src_show21.index("ensure_topmost_band") < _src_show21.index("start"))
+_src_ps21 = inspect.getsource(petmod.PetWindow.set_power_save)
+check("★接线：进入 / 退出防遮挡都强推置顶带，并把看门狗切到对应节奏",
+      "ensure_topmost_band(force=True)" in _src_ps21
+      and "_top_band_interval()" in _src_ps21, _src_ps21[-500:])
+check("★接线：防遮挡变形收尾（`_ps_finished`）再兜一次置顶",
+      "ensure_topmost_band(force=True)"
+      in inspect.getsource(petmod.PetWindow._ps_finished))
 _src_play21 = inspect.getsource(petmod.PetWindow._patpat_play)
 check("★接线：亮手那段把看门狗**调快**（手压着贴图时掉带窗口一冒头就得抢回）",
       "PETS_TOP_BAND_PS_MS" in _src_play21 or "_top_band_timer" in _src_play21)
@@ -4215,8 +4245,8 @@ check("★`main.py` 在 `pet.show()` 之后补一次 `ensure_topmost_band()`（�
 # 21e. 反向：判据里**不许**出现「查 WS_EX_TOPMOST 位就收工」那套（那位查不出本 bug）
 check("★反向：判据**不许**只查 `WS_EX_TOPMOST` 位就下结论（那位全程为真 ⇒ 永远报「正常」）——"
       "必须走 z 链（`GetWindow` + `GW_HWNDPREV`）",
-      "GW_HWNDPREV" in inspect.getsource(petmod._first_window_above)
-      and "GetWindow" in inspect.getsource(petmod._first_window_above))
+      "GW_HWNDPREV" in inspect.getsource(petmod._windows_above)
+      and "GetWindow" in inspect.getsource(petmod._windows_above))
 # ★行为层：判据必须**真的跳过隐藏窗**。隐藏窗（`Default IME` / `_q_titlebar` / message window）
 # 的 z 位置是**残留**的、不代表视觉层级；不跳过就会**拿一个藏起来的窗口当判据** ⇒ 判据随机失真。
 # 用一个「第一个可见 → 隐藏」的上方序列钉住：判据必须停在「可见」那一个上。
@@ -4249,6 +4279,35 @@ try:
     petmod._u32 = _FakeU32([0xAA, 0xAB], visible=[])   # 上面全是隐藏窗
     check("★行为：…上面**全是隐藏窗**时返回 `None`（不许把隐藏窗当结论）",
           petmod._first_window_above(0x1000) is None)
+
+    # 完整 z 链：自己人（非置顶）在上面 → 跳过；再往上遇到**外部非置顶窗** → 掉带。
+    class _FakeBandChain:
+        def __init__(self, seq, exstyles):
+            self.seq = list(seq)
+            self.exstyles = dict(exstyles)
+
+        def GetWindow(self, hwnd, what):
+            return self.seq.pop(0) if self.seq else 0
+
+        def IsWindowVisible(self, h):
+            return True
+
+        def GetWindowLongW(self, h, what):
+            key = int(getattr(h, "value", h))
+            return int(self.exstyles.get(key, 0))
+
+    petmod._u32 = _FakeBandChain(
+        [0x51, 0x52, 0x53, 0],
+        {0x51: 0, 0x52: petmod.WS_EX_TOPMOST, 0x53: 0},
+    )
+    check("★行为：完整 z 链扫描会跳过自己 HWND，继续往上找到外部非置顶窗",
+          petmod.topmost_out_of_band(0x1000, {0x51}) is True)
+    petmod._u32 = _FakeBandChain(
+        [0x51, 0x52, 0],
+        {0x51: 0, 0x52: petmod.WS_EX_TOPMOST},
+    )
+    check("★行为：自己人 + 外部置顶窗都在上面 → 没掉带",
+          petmod.topmost_out_of_band(0x1000, {0x51}) is False)
 finally:
     if _had_u32_21:
         petmod._u32 = _orig_u32_21
@@ -5715,6 +5774,37 @@ check("★★结构：`main()` 真的 `app.setApplicationName(winapp.APP_TITLE)`
       and isinstance(_pid_args[0].value, ast.Name)
       and _pid_args[0].value.id == "winapp",
       ast.dump(_pid_args[0]) if _pid_args else "（没有这个调用）")
+
+# ---- ★rev74：任务栏窗口图标 = 托盘同一个文件 ----
+_icon_calls = [n for n in ast.walk(_main_tree_pid)
+               if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+               and n.func.attr == "setWindowIcon"]
+_icon_call = _icon_calls[0] if _icon_calls else None
+_icon_ok = False
+if _icon_call is not None and _icon_call.args:
+    _a0 = _icon_call.args[0]
+    _icon_ok = (isinstance(_a0, ast.Call) and isinstance(_a0.func, ast.Name)
+                and _a0.func.id == "QIcon" and len(_a0.args) == 1
+                and isinstance(_a0.args[0], ast.Call)
+                and isinstance(_a0.args[0].func, ast.Name)
+                and _a0.args[0].func.id == "str" and len(_a0.args[0].args) == 1
+                and isinstance(_a0.args[0].args[0], ast.Name)
+                and _a0.args[0].args[0].id == "ICON_PATH")
+check("★★结构：`main()` 真的 `app.setWindowIcon(QIcon(str(ICON_PATH)))`"
+      "（任务栏与托盘用同一个文件；★AST 取实参，注释骗不到绿）",
+      _icon_ok, ast.unparse(_icon_call) if _icon_call is not None else "（没有这个调用）")
+check("★顺序：`setWindowIcon` 排在 `QApplication(...)` 之后（窗口创建那一刻才记图标）",
+      _icon_call is not None and _icon_call.lineno > _qapp_line,
+      f"setWindowIcon@L{getattr(_icon_call, 'lineno', None)} QApplication@L{_qapp_line}")
+_icon_path_val = ""
+for _n5 in _main_tree_pid.body:
+    if (isinstance(_n5, ast.Assign) and len(_n5.targets) == 1
+            and isinstance(_n5.targets[0], ast.Name)
+            and _n5.targets[0].id == "ICON_PATH"):
+        _icon_path_val = ast.unparse(_n5.value)
+check("★`ICON_PATH` 钉死 `assets/icon/app_icon.png`（任务栏图标与用户替换的是同一张）",
+      "assets" in _icon_path_val and "app_icon.png" in _icon_path_val,
+      _icon_path_val)
 
 
 print()

@@ -152,7 +152,8 @@ check("拒绝白名单目录的**兄弟路径**（前缀相似不算命中）", 
 
 print("== 4. 操作类型开关 / 禁止词 ==")
 tools.apply_permissions({"allowed_actions": ["query_info", "open_path"]})
-ok, why = tools.check_permission({"type": "run_command", "label": "关机", "target": ["shutdown"]}, "关机")
+ok, why = tools.check_permission(
+    {"type": "run_command", "label": "关机", "target": tools.COMMAND_MAP["关机"]}, "关机")
 check("关掉 run_command 后关机被拒", not ok, why)
 tools.apply_permissions({"blocked_keywords": ["格式化"]})
 ok, why = tools.check_permission(
@@ -175,7 +176,8 @@ check("初始无待执行", tools.pending_danger() is None)
 hit = []
 orig = tools._run_action_now
 tools._run_action_now = lambda a: hit.append(a.get("label"))  # 拦截真正执行
-msg = tools.schedule_danger({"type": "run_command", "label": "关机", "target": ["shutdown"]})
+msg = tools.schedule_danger(
+    {"type": "run_command", "label": "关机", "target": tools.COMMAND_MAP["关机"]})
 check("排程返回文案含秒数与取消提示", ("5 秒后执行" in msg) and ("取消" in msg), msg)
 pd = tools.pending_danger()
 check("待执行状态可读", bool(pd) and pd["label"] == "关机" and 0 < pd["remaining"] <= 5, str(pd))
@@ -187,7 +189,8 @@ time.sleep(6)
 check("撤销后到点也未执行", hit == [], str(hit))
 
 print("== 7. 到点自动执行 ==")
-tools.schedule_danger({"type": "run_command", "label": "重启", "target": ["shutdown"]})
+tools.schedule_danger(
+    {"type": "run_command", "label": "重启", "target": tools.COMMAND_MAP["重启"]})
 time.sleep(6)
 check("未撤销则到点执行", hit == ["重启"], str(hit))
 tools._run_action_now = orig
@@ -196,9 +199,13 @@ print("== 8. execute_action 走安全边界 ==")
 tools.apply_permissions({})
 out = tools.execute_action({"type": "open_app", "label": "cmd", "target": "cmd"}, "打开cmd")
 check("execute_action 拦截 cmd 并返回说明", out.startswith("[权限拦截]"), out)
-out = tools.execute_action({"type": "run_command", "label": "锁屏", "target": ["x"]}, "锁屏")
+out = tools.execute_action(
+    {"type": "run_command", "label": "锁屏", "target": tools.COMMAND_MAP["锁屏"]}, "锁屏")
 check("execute_action 对危险级只排程不执行", out.startswith("[已排程]"), out)
 tools.cancel_pending_danger()
+out = tools.execute_action(
+    {"type": "run_command", "label": "关机", "target": ["shutdown", "/s", "/t", "999"]}, "关机")
+check("execute_action 拒绝固定命令表外的 run_command", out.startswith("[权限拦截]"), out)
 
 print("== 9. 配置归一化 ==")
 from app.config import DEFAULT_CONFIG  # noqa: E402
@@ -233,7 +240,7 @@ win._show_settings_page(_perm_idx)
 check("切到权限管理页（设置区）", win._right_stack.currentIndex() == _perm_idx)
 check("导航态把权限页归入设置", win._nav_settings_btn.isChecked())
 check("左栏进入设置模式（蓝底导航）", win._settings_mode)
-win.set_notice("关机将在 12 秒后执行 · 说「取消」可中止")
+win.set_notice("关机将在 12 秒后执行 · 仅可回复「取消」或「立刻执行」")
 check("倒计时提示可见", win._notice_label.isVisible() and "12 秒" in win._notice_label.text(),
       win._notice_label.text())
 win.set_notice("")
@@ -418,28 +425,88 @@ check('main.py：队列空了**无条件**收弹窗（不在 `if danger_ui["labe
 check('main.py：每秒 tick 只**改数字** —— 弹窗首次弹出要等回复开口（`danger_ui["card"]` 守卫 + 2 秒兜底）',
       'if danger_ui["card"] or _danger_elapsed(pd) >= 2:' in _tick
       and 'danger_ui["card"] = True' in _tick, _tick[:200])
-_cancel = _src_m[_src_m.index('cancelled = pd["label"]'):_src_m.index("elif is_sleep_word")]
-check("main.py：语音取消把弹窗**转红**（再调 hide，红色态下那是空操作）",
-      "win.cancel_danger_countdown()" in _cancel and "win.hide_danger_countdown()" in _cancel,
-      _cancel[:300])
-_run_now_src = _src_m[_src_m.index("if pd and any(w in clean_cmd for w in RUN_NOW_WORDS):")
-                    :_src_m.index('if pd and any(w in text for w in CANCEL_WORDS):')]
-check("main.py：语音「立刻关机」**只在有排程时**（if pd and ...）执行 + 与按钮共用 run_pending_danger_now()",
-      "if pd and" in _run_now_src and "run_pending_danger_now()" in _run_now_src
-      and "return" in _run_now_src and "RUN_NOW_WORDS" in _run_now_src,
-      _run_now_src[:200])
 import ast as _ast  # noqa: E402
-_rn_words = next(_ast.literal_eval(_n.value) for _n in _ast.parse(_src_m).body
-                 if isinstance(_n, _ast.Assign)
-                 and any(getattr(_t, "id", "") == "RUN_NOW_WORDS" for _t in _n.targets))
-check("main.py：RUN_NOW_WORDS 含用户口径的「立刻关机」",
-      "立刻关机" in _rn_words, str(_rn_words))
-_rn_specific = [w for w in _rn_words if ("关机" in w or "重启" in w)]
-check("main.py：RUN_NOW_WORDS 里有**通用**说法（「立刻执行」这些，与按钮同文案）",
-      all(w in _rn_words for w in ("立刻执行", "马上执行", "立即执行")), str(_rn_words))
-check("main.py：点名操作的说法 detect_action 都认（没排程时才落得回普通「关机」/「重启」那条路）",
-      bool(_rn_specific) and all(tools.detect_action(w) for w in _rn_specific),
-      str([w for w in _rn_specific if not tools.detect_action(w)]))
+_tree_m = _ast.parse(_src_m)
+
+
+def _find_def(tree, name):
+    for _n in _ast.walk(tree):
+        if isinstance(_n, _ast.FunctionDef) and _n.name == name:
+            return _n
+    return None
+
+
+def _calls(node, name):
+    return [n for n in _ast.walk(node) if isinstance(n, _ast.Call)
+            and getattr(n.func, "id", "") == name]
+
+
+def _attr_calls(node, attr):
+    return [n for n in _ast.walk(node) if isinstance(n, _ast.Call)
+            and isinstance(n.func, _ast.Attribute) and n.func.attr == attr]
+
+
+_ot = _find_def(_tree_m, "on_text")
+_cmd = _find_def(_tree_m, "on_command")
+_gate = _calls(_ot, "pending_danger")
+_split = _calls(_ot, "_split_speaking")
+_wake = _calls(_ot, "match_wake_word")
+_cls_ot = [n for n in _ast.walk(_ot) if isinstance(n, _ast.Call)
+           and isinstance(n.func, _ast.Attribute)
+           and n.func.attr == "classify_danger_command"]
+check("on_text：危险窗口闸门在**最前面**（`pending_danger()` → classify 都早于 `_split_speaking` / `match_wake_word`）",
+      len(_gate) == 1 and len(_cls_ot) == 1 and len(_split) == 1 and len(_wake) == 1
+      and _gate[0].lineno < _split[0].lineno and _gate[0].lineno < _wake[0].lineno
+      and _cls_ot[0].lineno < _split[0].lineno,
+      f"gate={[n.lineno for n in _gate]} split={[n.lineno for n in _split]}")
+_cmd_in_ot = _calls(_ot, "on_command")
+check("on_text：倒计时窗口里只把分类结果交给 on_command（`danger_intent=`），其余识别结果直接丢弃",
+      any(k.arg == "danger_intent" for n in _cmd_in_ot for k in n.keywords),
+      str([n.keywords for n in _cmd_in_ot]))
+check("on_command：另有 `pending_danger()` 二次闸门 + `danger_intent` 形参（防其它入口绕过）",
+      len(_calls(_cmd, "pending_danger")) == 1
+      and "danger_intent" in [a.arg for a in _cmd.args.args], str(_cmd.args.args))
+_cancel_if = next((n for n in _cmd.body if isinstance(n, _ast.If)
+                   and isinstance(n.test, _ast.Compare)
+                   and getattr(n.test.left, "id", "") == "intent"
+                   and any(getattr(c, "attr", "") == "CANCEL"
+                           for c in n.test.comparators)), None)
+check("main.py：语音取消把弹窗**转红**（再调 hide，红色态下那是空操作）",
+      _cancel_if is not None
+      and bool(_calls(_cancel_if, "cancel_pending_danger"))
+      and bool(_attr_calls(_cancel_if, "cancel_danger_countdown"))
+      and bool(_attr_calls(_cancel_if, "hide_danger_countdown")),
+      "找不到 `if intent == danger_commands.CANCEL:` 分支")
+check("main.py：取消后**不 return**，继续走普通 AI 分支（用户口径：取消后角色要正常回一句）",
+      _cancel_if is not None and not isinstance(_cancel_if.body[-1], _ast.Return)
+      and len(_calls(_cmd, "_ask_ai")) == 1
+      and any(isinstance(n, _ast.Constant) and isinstance(n.value, str) and "[已取消]" in n.value
+              for n in _ast.walk(_cmd)),
+      "取消分支末尾不应是 return，且 action_result 要带 [已取消]")
+_run_now_if = next((n for n in _cmd.body if isinstance(n, _ast.If)
+                    and isinstance(n.test, _ast.Compare)
+                    and getattr(n.test.left, "id", "") == "intent"
+                    and any(getattr(c, "attr", "") == "RUN_NOW"
+                            for c in n.test.comparators)), None)
+check("main.py：语音「立刻执行」**只在有排程时**执行 + 与按钮共用 run_pending_danger_now() + 不调 AI",
+      _run_now_if is not None
+      and len(_calls(_run_now_if, "run_pending_danger_now")) == 1
+      and isinstance(_run_now_if.body[-1], _ast.Return)
+      and not _calls(_run_now_if, "_ask_ai")
+      and not _calls(_run_now_if, "chat_stream"),
+      "找不到 `if intent == danger_commands.RUN_NOW:` 分支")
+check("main.py：旧整句白名单 CANCEL_WORDS / RUN_NOW_WORDS 已删除（判据只剩 danger_commands）",
+      "CANCEL_WORDS" not in _src_m and "RUN_NOW_WORDS" not in _src_m)
+
+from app import danger_commands as _dc  # noqa: E402
+_dc_cases = {
+    "取消": _dc.CANCEL, "立刻执行": _dc.RUN_NOW, "马上重启": _dc.RUN_NOW,
+    "不要执行": _dc.CANCEL, "不要立刻执行": None, "取消静音模式": None, "你好": None,
+}
+_dc_bad = {t: _dc.classify_danger_command(t, ("爱丽丝",)) for t, want in _dc_cases.items()
+           if _dc.classify_danger_command(t, ("爱丽丝",)) != want}
+check("danger_commands：槽位词表按意图分类（取消 / 立即执行 / 其他一律 None）",
+      not _dc_bad, str(_dc_bad))
 _danger_reply = next(_ast.literal_eval(_n.value) for _n in _ast.parse(_src_m).body
                      if isinstance(_n, _ast.Assign)
                      and any(getattr(_t, "id", "") == "DANGER_REPLY" for _t in _n.targets))
@@ -536,6 +603,16 @@ check("普通档：**禁问候语**那句在（中文 / 日文写法都点名）
 check("两档都保留「回带上一次那句 + 要求换说法」（既有保险不许被拆掉）",
       "上次那句" in mainmod.wake_greeting_prompt("上次那句", 0, _T_1405)
       and "上次那句" in mainmod.wake_greeting_prompt("上次那句", 0, _T_1405, greet=False))
+check("★首唤醒双语硬约束：两档提示词都要显式给出「日语：…|||中文：…」",
+      all(all(k in mainmod.wake_greeting_prompt("", 0, _T_1405, greet=g)
+              for k in ("日语：", "|||", "中文：", "不要只写中文"))
+          for g in (True, False)),
+      "两档唤醒提示词没有同时要求双语格式")
+check("★首唤醒重复词守卫：招呼未可见 ⇒ 忽略；已可见 / 招呼结束 / 还没醒 ⇒ 不忽略",
+      mainmod.should_ignore_wake_repeat(True, True, False) is True
+      and mainmod.should_ignore_wake_repeat(True, True, True) is False
+      and mainmod.should_ignore_wake_repeat(True, False, False) is False
+      and mainmod.should_ignore_wake_repeat(False, True, False) is False)
 check("问候档换时段就换词：07:00→「早上好」、23:00→「夜深了」、03:00→「还没睡呀」",
       all(w in mainmod.wake_greeting_prompt("", 0, _t) for _t, w in
           ((_T_0700, "早上好"), (_T_2300, "夜深了"), (_T_0300, "还没睡呀"))))
@@ -629,9 +706,10 @@ check("on_reply_done：把这次**实际说过**的招呼记进 `greet_ui[\"last
 _mn = _func_main("main")
 _ginit = [n for n in _ast.walk(_mn) if isinstance(n, _ast.Assign)
           and getattr(n.targets[0], "id", "") == "greet_ui" and isinstance(n.value, _ast.Dict)]
-check("main()：初始化 greet_ui（pending / last / index 三键；小时键已随 1 : 1 撤掉）",
+check("main()：初始化 greet_ui（pending / awaiting_visible / last / index；小时键已撤）",
       len(_ginit) == 1
-      and sorted(k.value for k in _ginit[0].value.keys) == ["index", "last", "pending"],
+      and sorted(k.value for k in _ginit[0].value.keys)
+      == ["awaiting_visible", "index", "last", "pending"],
       str(_ginit))
 _ot_calls = [n for n in _ast.walk(_ot) if isinstance(n, _ast.Call)]
 _wf_calls = [n for n in _ot_calls if getattr(n.func, "id", "") == "wake_flavor"]
@@ -641,6 +719,10 @@ check("on_text：判档用 `wake_flavor()`（恰好 1 处、**零实参**）且*
       and len(_ask_calls) == 1
       and _wf_calls[0].lineno < _ask_calls[0].lineno,
       "wf=%s ask=%s" % ([n.lineno for n in _wf_calls], [n.lineno for n in _ask_calls]))
+check("on_text：唤醒招呼调用 `_ask_ai(..., is_greeting=True)`（首唤才跳过串行补日语）",
+      any(kw.arg == "is_greeting" and isinstance(kw.value, _ast.Constant)
+          and kw.value.value is True for kw in _ask_calls[0].keywords),
+      str(_ask_calls[0].keywords))
 check("★旧整点口径的名字在 main.py 里**一次都不出现**（`_hour_key` / `_GREET_TOP_MINUTES` / 两个「小时键」）",
       all(s not in _src_m for s in ("_hour_key", "_GREET_TOP_MINUTES",
                                     "pending_greet_hour", "last_greet_hour")))
@@ -649,8 +731,8 @@ _rd_gkeys = {n.targets[0].slice.value for n in _ast.walk(_rd)
              and isinstance(n.targets[0], _ast.Subscript)
              and getattr(n.targets[0].value, "id", "") == "greet_ui"
              and isinstance(n.targets[0].slice, _ast.Constant)}
-check("on_reply_done：只写 `last` / `pending` 两个键（小时键已撤，判档与历史无关）",
-      _rd_gkeys == {"last", "pending"}, str(_rd_gkeys))
+check("on_reply_done：只写 pending / awaiting_visible / last（小时键已撤）",
+      _rd_gkeys == {"pending", "awaiting_visible", "last"}, str(_rd_gkeys))
 check("main.py：弹窗两个按钮已注册（set_danger_callbacks + 两条回调）",
       "win.set_danger_callbacks(on_danger_run_now, on_danger_cancel)" in _src_m
       and "def on_danger_run_now" in _src_m and "def on_danger_cancel" in _src_m)
@@ -731,6 +813,14 @@ check("有排程时再说「立刻关机」-> 跳过倒计时当场执行（队�
       _rn.get("ran") == ["关机"] and _rn.get("pending") is None
       and _rn.get("dlg_visible") is False
       and any("已立刻执行「关机」" in x for x in _rn.get("messages", [])), str(_rn))
+_ig = _st.get("ignored", {})
+_ignored_texts = {"你好", "打开记事本", "不要立刻执行", "取消静音模式"}
+check("倒计时独占：闲聊 / 其他动作 / 否定执行 / 取消静音模式**全部忽略**（排程照旧、零执行）",
+      _ig.get("pending") == "关机" and _ig.get("ran") == []
+      and not any(t in _ignored_texts for t in _data.get("user", []))
+      and not any(t in _ignored_texts for t in _data.get("ai_args", [])), str(_ig))
+check("「立刻执行」当场执行时**不调 AI**（马上关机 / 重启，回复也看不到，别白烧 token）",
+      "立刻执行" not in _data.get("ai_args", []), str(_data.get("ai_args")))
 _bc = _st.get("before_cancel", {})
 check("重新排一个：弹窗又亮起来（蓝态、还在倒计时）",
       _bc.get("pending") == "关机" and _bc.get("dlg_visible") is True
@@ -741,6 +831,10 @@ check("语音「取消」-> 撤排程（**ran 没有增加**，一个动作都�
       and _cn.get("dlg_cancelled") is True
       and _cn.get("dlg_title") == "已取消关机"
       and any("已中止「关机」" in x for x in _cn.get("messages", [])), str(_cn))
+check("语音「取消」后**照常问 AI**（`ai_args` 出现「取消」，角色照常回一句）",
+      "取消" in _data.get("ai_args", [])
+      and any("爱丽丝在的哦" in x for x in _data.get("assistant", [])),
+      str((_data.get("ai_args"), _data.get("assistant"))))
 check("取消态**保留取消时的读数**（= 取消前那一帧显示的秒数，而不是清空）",
       _cn.get("dlg_number") == _bc.get("dlg_number") != "",
       f"{_bc.get('dlg_number')!r} -> {_cn.get('dlg_number')!r}")

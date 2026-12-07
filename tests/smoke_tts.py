@@ -574,6 +574,81 @@ check("rev66：任一侧为空 ⇒ (1.0, 0.0) 且判「不一致」（空缺省�
 check("rev66：wav_seconds 读不出文件 ⇒ 0.0（不抛异常）",
       check_ref.wav_seconds(str(Path(__file__).resolve().parent / "_no_such_ref.wav")) == 0.0,
       str(check_ref.wav_seconds("_no_such_ref.wav")))
+
+
+# ========== 10. ★2026-11-16：TTS 冷启动预热 / 服务不可用不白等 ==========
+print("== 10. ★TTS 冷启动预热 / 服务不可用不白等 ==")
+check("★服务就绪上限固定为 180.0s（真机冷启动口径）",
+      tts._SERVICE_READY_TIMEOUT == 180.0, str(tts._SERVICE_READY_TIMEOUT))
+check("★start_in_background 接受 role_key + on_ready（预热当前角色 / 就绪回调）",
+      {"role_key", "on_ready"} <= set(inspect.signature(tts.start_in_background).parameters),
+      str(inspect.signature(tts.start_in_background)))
+
+_warm_calls = []
+_o_warm_synth = tts.synthesize_to_file
+with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as _warm_f:
+    _warm_tmp = Path(_warm_f.name)
+
+
+def _fake_warm_synth(role_key, text, text_language=None, **kw):
+    _warm_calls.append((role_key, text, text_language))
+    return str(_warm_tmp)
+
+
+tts.synthesize_to_file = _fake_warm_synth
+try:
+    tts._warmup_tts("alice")
+finally:
+    tts.synthesize_to_file = _o_warm_synth
+check("★预热送的是极短日语「はい。」，且文字语言为 ja",
+      _warm_calls == [("alice", "はい。", "ja")], str(_warm_calls))
+check("★预热产生的临时 wav 用完即删", not _warm_tmp.exists(), str(_warm_tmp))
+
+_svc_calls = {"wait": 0}
+_o_alive10 = tts._service_alive
+_o_ensure10 = tts.ensure_running
+_o_wait10 = tts._wait_service_ready
+tts._service_alive = lambda: False
+tts.ensure_running = lambda: False
+tts._wait_service_ready = lambda *a, **k: _svc_calls.__setitem__("wait", _svc_calls["wait"] + 1) or True
+with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as _svc_f:
+    _svc_out = Path(_svc_f.name)
+try:
+    _no_svc = tts.synthesize("alice", "おはよう。", _svc_out)
+finally:
+    tts._service_alive = _o_alive10
+    tts.ensure_running = _o_ensure10
+    tts._wait_service_ready = _o_wait10
+    try:
+        _svc_out.unlink()
+    except OSError:
+        pass
+check("★服务根本没装 / venv 不可用 ⇒ 立刻返回 False，不再白等 180s",
+      _no_svc is False and _svc_calls["wait"] == 0, str((_no_svc, _svc_calls)))
+
+import threading as _threading  # noqa: E402
+
+_started = _threading.Event()
+_ready = _threading.Event()
+_started_roles = []
+_o_ensure_start = tts.ensure_running
+_o_wait_start = tts._wait_service_ready
+_o_warm_start = tts._warmup_tts
+tts.ensure_running = lambda: True
+tts._wait_service_ready = lambda *a, **k: True
+tts._warmup_tts = lambda role: (_started_roles.append(role), _started.set())
+try:
+    tts.start_in_background("alice", on_ready=_ready.set)
+    _started.wait(2.0)
+finally:
+    tts.ensure_running = _o_ensure_start
+    tts._wait_service_ready = _o_wait_start
+    tts._warmup_tts = _o_warm_start
+check("★start_in_background：服务就绪后确实用当前角色做一次预热",
+      _started.is_set() and _started_roles == ["alice"], str(_started_roles))
+check("★start_in_background：服务就绪时先触发 on_ready（供「语音模型已就绪」）",
+      _ready.is_set())
+
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")
 print("FAILED: " + ", ".join(fails) if fails else "ALL_OK")
 sys.exit(1 if fails else 0)

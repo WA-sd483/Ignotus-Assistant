@@ -288,6 +288,33 @@ else:
         #     与本次的 `awake` 修复没有因果关系。已记进 `docs/02`（已知问题），**不在这里钉死**——
         #     将来谁把它修好了，这条不该拦着他。
 
+# ★2026-11-16 真机事故回归：首唤招呼还在路上（还没有任何可见文字）时，用户又喊了一声
+#   「爱丽丝」。旧逻辑把它当普通聊天，另开一轮并 abort 第一轮 ⇒ 多一条用户消息、多次回复。
+#   新口径：等待期内的**纯唤醒词**直接忽略，不写用户消息、不再调 AI。
+print()
+print("== 3b. 首唤等待期内重复唤醒词：不许另起一轮 ==")
+_res_re = run_probe("rewake_early")
+if "_error" in _res_re:
+    check("[rewake_early] 探针跑通", False, _res_re["_error"])
+else:
+    check("[rewake_early] 探针跑通", _res_re["rc"] == 0, str(_res_re["rc"]))
+    check("[rewake_early] 语音识别替身把回调交出来了", _res_re["feed_ready"] is True)
+    _st_e = _res_re["steps"]
+    _first_e, _second_e, _settled_e = (_st_e.get("after_first_wake"),
+                                       _st_e.get("after_second_wake"),
+                                       _st_e.get("settled"))
+    if not (_first_e and _second_e and _settled_e):
+        check("[rewake_early] 脚本快照齐全", False, str(list(_st_e.keys())))
+    else:
+        check("[rewake_early] 第一次唤醒只弹一次「已唤醒」、且没有用户消息",
+              _first_e["wake_msgs"] == 1 and _first_e["user"] == 0, str(_first_e))
+        check("[rewake_early] ★等待期内重复纯唤醒词被忽略：仍只有 1 次「已唤醒」/ 0 条用户消息 / 1 次 AI",
+              _second_e["wake_msgs"] == 1 and _second_e["user"] == 0
+              and _second_e["stream_calls"] == 1, str(_second_e))
+        check("[rewake_early] 收尾仍只有一轮招呼（没有多轮回复）",
+              _settled_e["stream_calls"] == 1 and _settled_e["user"] == 0
+              and _settled_e["wake_msgs"] == 1, str(_settled_e))
+
 print()
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")
 print("FAILED: " + ", ".join(fails) if fails else "ALL_OK")

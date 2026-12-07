@@ -1,0 +1,15 @@
+{
+  "_comment": "语音识别纠正表：新增说法只需在这里加一行，不用改 Python。apps 的键要与权限管理里的软件名一致；entity_aliases 是同一实体的不同称呼（与内置别名并集合并）；controls 可用 sleep / mute_on / mute_off / power_save_on / power_save_off。",
+  "aliases": {
+    "apps": {
+      "绝区零": ["绝区灵", "绝曲零", "绝区0", "绝驱零", "觉区零", "觉区铃", "绝区林", "juequling", "zzz", "zenlesszonezero"]
+    },
+    "controls": {
+      "sleep": ["休息八", "休息把", "休息8", "xiuxiba"],
+      "mute_on": ["打开静音模试", "开启静音模试"],
+      "mute_off": ["关闭静音模试", "取消静音模试"],
+      "power_save_on": ["进入防遮挡模试", "打开防遮挡模试"],
+      "power_save_off": ["退出防遮挡模试", "恢复正常模试"]
+    }
+  }
+}

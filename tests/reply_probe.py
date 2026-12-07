@@ -169,6 +169,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import app.ai as ai  # noqa: E402
 import app.main as m  # noqa: E402
+import app.split_reply as split_reply  # noqa: E402
 
 _orig_fallback_ms = m.reply_text_fallback_ms          # 留一份真实现，末尾要量它的标定
 m.reply_text_fallback_ms = lambda _ja="": FALLBACK_MS   # 兜底窗口调小（真机按字数自适应，探针跑不完）
@@ -361,9 +362,11 @@ check("走的是流式路径（没走整条一次性写入）", kinds1.count("wh
 check("没有「逐段回填」中间态（文字一次性出现）", kinds1.count("update") == 0, str(kinds1))
 
 begins1 = [v for k, v in ev1 if k == "begin"]
-check("气泡里一次就是完整中文", begins1 == [ZH_FULL], str(begins1))
+ZH_SEGS = split_reply.display_segments(ZH_FULL, split_on=True)
+check("首个气泡是分段后的第一段中文", begins1 == ZH_SEGS[:1], str(begins1))
 finals1 = [v for k, v in ev1 if k == "finish"]
-check("收尾时写入的完整中文与解析结果一致", finals1[-1:] == [ZH_FULL], str(finals1))
+check("收尾时写入的完整中文与解析结果一致（历史仍只存一条原文）",
+      finals1[-1:] == [ZH_FULL], str(finals1))
 check("界面文字全是中文（没有把日语显示出来）",
       all(not ai._has_kana(v) for v in begins1), str(begins1))
 
@@ -438,10 +441,17 @@ check("三轮对话各留下一条助手回复（兜底路径不会落两遍）"
 check("界面聊天记录存的是中文（界面只出中文）",
       all(not ai._has_kana(h["text"]) for h in asst), str(asst))
 
-check("第一轮请求是 persona + 一条用户消息（用户消息不重复）",
-      bool(api_calls) and len(api_calls[0]) == 2, str([len(c) for c in api_calls]))
-check("第二轮请求带上了历史（persona + 用户 + 助手 + 用户）",
-      len(api_calls) >= 2 and len(api_calls[1]) == 4, str([len(c) for c in api_calls]))
+check("第一轮请求是 persona + 分段提示 + 一条用户消息（用户消息不重复）",
+      bool(api_calls) and len(api_calls[0]) == 3
+      and [mm.get("role") for mm in api_calls[0]] == ["system", "user", "system"]
+      and api_calls[0][1].get("content") == COMMANDS[0]
+      and api_calls[0][-1].get("content", "").startswith("[分段回复]"),
+      str([len(c) for c in api_calls]))
+check("第二轮请求带上了历史（persona + 用户 + 助手 + 用户 + 分段提示）",
+      len(api_calls) >= 2 and len(api_calls[1]) == 5
+      and [mm.get("role") for mm in api_calls[1]] ==
+      ["system", "user", "assistant", "user", "system"],
+      str([len(c) for c in api_calls]))
 check("第三轮也发起了请求（带了历史与本轮用户话）",
       len(api_calls) == 3 and any(mm.get("content") == COMMANDS[2] for mm in api_calls[2]),
       str([len(c) for c in api_calls]))
@@ -608,6 +618,12 @@ check("★rev64：`main.py` 有且只有一条「半句日语」WARNING（已送
 
 try:
     _tmp_cfg.unlink()
+except OSError:
+    pass
+try:
+    # save_config() 现在会滚动保留上一版；探针退出时把备份也清掉，
+    # 否则 tools/ 下会留下一个未跟踪的 _reply_probe_config.json.bak。
+    _tmp_cfg.with_name(_tmp_cfg.name + ".bak").unlink()
 except OSError:
     pass
 

@@ -22,10 +22,15 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
+from .privacy import redact
+from .web_guard import normalize_web_url
+
 try:
     import winreg            # Windows 注册表（读「用户外壳文件夹」表，见 _resolve_user_dir）
 except ImportError:          # 非 Windows：本模块整体是 Windows 专用，这里只是不让 import 就炸
     winreg = None
+
+from . import command_registry
 
 # 系统操作（关机/重启用延迟，可 shutdown /a 取消）
 # 延迟由本模块的危险级队列统一负责（见 schedule_danger），系统层面不再叠加 /t 30
@@ -110,30 +115,6 @@ DIR_MAP = {
     "回收站": "shell:RecycleBinFolder",
 }
 
-# 简称/别名 → 标准词（提升搜索和书签匹配准确度）
-# 标准词需能匹配 Edge 收藏夹栏里书签的名称（子串匹配）
-ALIAS_MAP = {
-    # bilibili（哔哩哔哩/B站）
-    "b站": "bilibili",
-    "bilibili": "bilibili",
-    "bilbili": "bilibili",
-    "哔哩": "bilibili",
-    "哔哩哔哩": "bilibili",
-    # pixiv（P站）
-    "p站": "pixiv",
-    "pixiv": "pixiv",
-    # 其他网站
-    "leetcode": "力扣",
-    "douyin": "抖音",
-    "gugu": "咕咕番",
-    "agedm": "age动漫",
-    "mcmod": "mc百科",
-    "deepseek": "deepseek",
-    "taobao": "淘宝",
-    "jd": "京东",
-    "b度": "百度",
-}
-
 # ============ 安全边界：白名单 + 危险级延迟执行 ============
 
 # 允许执行的操作类型（detect_action 产出的 type）
@@ -153,6 +134,14 @@ DANGER_TYPES = ("run_command", "file_delete", "file_move", "file_overwrite")
 
 # 默认不允许打开的软件（等价于任意命令入口，需在权限面板手动添加才放行）
 DEFAULT_DENIED_APPS = ("cmd", "powershell", "命令提示符")
+
+# `open_path` 只能打开「数据」，不能借允许目录启动软件 / 脚本 / 快捷方式。
+# 这些扩展名必须走 `open_app` 白名单（权限管理 → 可启动软件），否则目录白名单会变成旁路。
+EXECUTABLE_EXTENSIONS = frozenset({
+    ".exe", ".lnk", ".bat", ".cmd", ".com", ".msi", ".ps1", ".scr",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".cpl",
+    ".pif", ".reg", ".py", ".pyw", ".jar",
+})
 
 # 默认允许的目录范围：**空**（2026-09-28 用户拍板）。
 # ★以前是「开发机用户目录 + 六个常见用户目录」，那会把**打包机自己的路径**带进成品：
@@ -191,10 +180,23 @@ _danger = {"action": None, "label": "", "deadline": 0.0, "timer": None}
 
 
 def _pick_list(raw, key, default):
-    """配置项为空的列表表示「沿用内置默认」，非空则完全以配置为准。"""
-    val = raw.get(key) if isinstance(raw, dict) else None
+    """取权限列表，兼容「旧配置空列表 = 默认」与「用户显式清空」两种语义。
+
+    - 键缺失、值不是列表、或旧配置里的空列表 ⇒ 沿用内置默认；
+    - 非空列表 ⇒ 完全以配置为准；
+    - 空列表且 `explicit_lists is True` ⇒ 保持空列表。
+
+    最后一条给权限面板用：用户删掉最后一项后，列表必须真的为空，
+    不能在 `_commit()` 里被默认值悄悄填回来。GUI 每次物化权限时都会写这个标记，
+    存量配置没有标记，因此升级后仍然保持原来的默认行为。
+    """
+    if not isinstance(raw, dict):
+        return list(default)
+    val = raw.get(key)
     if isinstance(val, list) and val:
         return [str(x) for x in val]
+    if isinstance(val, list) and raw.get("explicit_lists") is True:
+        return []
     return list(default)
 
 
@@ -298,6 +300,37 @@ def _path_allowed(target: str) -> bool:
     return False
 
 
+def _is_executable_target(target: str) -> bool:
+    """路径本身是否是软件 / 脚本 / 快捷方式（扩展名判断，不依赖文件是否存在）。"""
+    raw = str(target or "").strip().strip('"').strip("'")
+    if not raw or raw.startswith("shell:"):
+        return False
+    try:
+        suffix = Path(raw).suffix.casefold()
+    except (OSError, ValueError):
+        return False
+    return suffix in EXECUTABLE_EXTENSIONS
+
+
+def _command_target_matches(action) -> bool:
+    """`run_command` 的目标必须与 `COMMAND_MAP[label]` 完全一致。
+
+    权限层和执行层共用这一条：调用方自己拼一个 `["shutdown", "/s"]` 不应该
+    因为 label 写着「关机」就放行。固定命令表之外的目标一律拒绝。
+    """
+    expected = COMMAND_MAP.get(str(action.get("label", "")))
+    if expected is None:
+        return False
+    raw = action.get("target")
+    if isinstance(raw, (list, tuple)):
+        got = [str(x) for x in raw]
+    elif raw is None:
+        got = []
+    else:
+        got = [str(raw)]
+    return got == list(expected)
+
+
 def check_permission(action, text: str = "") -> tuple[bool, str]:
     """白名单校验。返回 (是否放行, 拒绝说明)。
 
@@ -313,6 +346,11 @@ def check_permission(action, text: str = "") -> tuple[bool, str]:
     atype = action.get("type")
     if atype not in _perms["allowed_actions"]:
         return False, f"[权限拦截] 权限设置里没有开启「{atype}」这类操作，已拒绝执行。"
+    if atype == "run_command" and not _command_target_matches(action):
+        return False, (
+            f"[权限拦截] 系统操作「{action.get('label', '')}」的目标不在固定命令表内，"
+            "已拒绝执行。"
+        )
     if atype == "open_app":
         label = str(action.get("label", ""))
         target = str(action.get("target", "")).lower()
@@ -321,10 +359,29 @@ def check_permission(action, text: str = "") -> tuple[bool, str]:
                 f"[权限拦截] 软件「{label}」不在允许打开的列表里"
                 "（需要在权限管理中手动添加），已拒绝执行。"
             )
-    if atype == "open_path" and not _path_allowed(str(action.get("target", ""))):
-        return False, (
-            f"[权限拦截] 路径「{action.get('target', '')}」不在允许操作的目录范围内，已拒绝执行。"
-        )
+    if atype == "open_path":
+        target = str(action.get("target", ""))
+        if _is_executable_target(target):
+            return False, (
+                f"[权限拦截]「{action.get('label', target)}」是软件 / 脚本 / 快捷方式，"
+                "不能通过目录白名单直接启动。请在权限管理的「可启动软件」里添加后再打开。"
+            )
+        if not _path_allowed(target):
+            return False, (
+                f"[权限拦截] 路径「{target}」不在允许操作的目录范围内，已拒绝执行。"
+            )
+    if atype == "open_url":
+        target = str(action.get("target", ""))
+        if normalize_web_url(target) is None:
+            return False, (
+                f"[权限拦截] 链接「{target}」不是 http/https 地址，已拒绝打开。"
+            )
+    if atype == "list_dir":
+        target = str(action.get("target", ""))
+        if not _path_allowed(target):
+            return False, (
+                f"[权限拦截] 目录「{target}」不在允许操作的目录范围内，已拒绝查看。"
+            )
     return True, ""
 
 
@@ -445,9 +502,17 @@ _STRIP_WORDS = (
 
 
 def normalize_keyword(keyword: str) -> str:
-    """规范化关键词：简称/别名 → 标准词（忽略大小写）。"""
-    kw = keyword.strip().lower()
-    return ALIAS_MAP.get(kw, keyword)
+    """规范化关键词：标准名 / 别名 → 标准名；未登记的词原样保留。"""
+    variants = keyword_variants(keyword)
+    return variants[0] if variants else ""
+
+
+def keyword_variants(keyword: str) -> tuple[str, ...]:
+    """同一实体的全部称呼；未登记别名时只返回原词。"""
+    raw = str(keyword or "").strip()
+    if not raw:
+        return ()
+    return command_registry.entity_alias_variants(raw) or (raw,)
 
 
 def extract_keyword(text: str) -> str:
@@ -470,8 +535,12 @@ def is_path(s: str) -> bool:
 
 def _search_local(keyword: str):
     """在常见目录里搜索匹配关键词的文件夹/文件，返回 Path 或 None。"""
-    kw = keyword.lower()
-    search_dirs = [
+    matches = _search_local_matches(keyword)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _local_search_dirs() -> list[Path]:
+    return [
         _resolve_user_dir("Desktop"),
         _resolve_user_dir("Downloads"),
         _resolve_user_dir("Documents"),
@@ -479,16 +548,55 @@ def _search_local(keyword: str):
         _resolve_user_dir("Music"),
         _resolve_user_dir("Videos"),
     ]
-    for d in search_dirs:
+
+
+def _search_local_matches(keyword: str) -> list[Path]:
+    """返回**完整同名**的本地文件 / 文件夹候选。
+
+    ★不能退化成“名称包含关键词”：用户说「打开抖音」时，桌面的
+      「抖音开发者工具.lnk」也包含「抖音」—— 那是完全不同的软件。
+      文件允许按 stem 匹配（「报告」→「报告.docx」），但仍不允许子串匹配。
+    """
+    keys = {value.casefold() for value in keyword_variants(keyword)}
+    if not keys:
+        return []
+    exact: list[Path] = []
+    seen: set[str] = set()
+    for d in _local_search_dirs():
         if not d.exists():
             continue
         try:
             for item in d.iterdir():
-                if kw and kw in item.name.lower():
-                    return item
+                name = item.name.casefold()
+                stem = item.stem.casefold() if item.is_file() else ""
+                if name not in keys and stem not in keys:
+                    continue
+                signature = str(item).casefold()
+                if signature not in seen:
+                    seen.add(signature)
+                    exact.append(item)
         except Exception:  # noqa: BLE001
             continue
-    return None
+    return exact
+
+
+def _search_local_partial_matches(keyword: str) -> list[Path]:
+    """按名称包含匹配本地文件（只供「搜索 XX 文件」这类明确文件搜索使用）。"""
+    kw = str(keyword or "").strip().casefold()
+    if not kw:
+        return []
+    matches: list[Path] = []
+    for d in _local_search_dirs():
+        if not d.exists():
+            continue
+        try:
+            for item in d.iterdir():
+                name = item.name.casefold()
+                if kw in name or (item.is_file() and kw in item.stem.casefold()):
+                    matches.append(item)
+        except Exception:  # noqa: BLE001
+            continue
+    return matches
 
 
 def _bookmark_files() -> list:
@@ -519,9 +627,36 @@ def _walk_bookmarks(node):
             yield from _walk_bookmarks(item)
 
 
-def find_in_bookmarks(keyword: str):
-    """在浏览器收藏夹中查找关键词对应的网址。返回 URL 或 None。"""
-    kw = keyword.lower()
+_BOOKMARK_PREFIX_SEPARATORS = re.compile(r"^(?:\s+|[-_|·:：—–/\\（(【\[「『《<])")
+
+
+def _bookmark_prefix_match(name: str, keyword: str) -> bool:
+    """书签名以关键词开头，且关键词后紧跟分隔符（`抖音-记录美好生活`）。
+
+    ★这不是无边界包含匹配：`抖音开发者工具` 没有分隔符，不能因为共享「抖音」就算命中。
+    """
+    raw_name = str(name or "").strip()
+    raw_kw = str(keyword or "").strip()
+    if not raw_name or not raw_kw or len(raw_name) <= len(raw_kw):
+        return False
+    if not raw_name.casefold().startswith(raw_kw.casefold()):
+        return False
+    return bool(_BOOKMARK_PREFIX_SEPARATORS.match(raw_name[len(raw_kw):]))
+
+
+def _bookmark_matches(keyword: str) -> list[dict]:
+    """返回收藏夹候选：完整同优先；其次任一实体称呼的受控前缀。"""
+    raw = str(keyword or "").strip()
+    if not raw:
+        return []
+    variants = keyword_variants(raw)
+    keys = {command_registry.normalize(value) for value in variants}
+    keys.discard("")
+    if not keys:
+        return []
+    exact: list[dict] = []
+    prefix: list[dict] = []
+    seen: set[tuple[str, str]] = set()
     for bf in _bookmark_files():
         if not os.path.exists(bf):
             continue
@@ -529,24 +664,61 @@ def find_in_bookmarks(keyword: str):
             with open(bf, "r", encoding="utf-8") as f:
                 data = json.load(f)
             for name, url in _walk_bookmarks(data.get("roots", {})):
-                if kw and kw in name.lower():
-                    return url
+                name = str(name or "").strip()
+                url = str(url or "").strip()
+                if not name or not url:
+                    continue
+                signature = (name.casefold(), url)
+                if signature in seen:
+                    continue
+                if command_registry.normalize(name) in keys:
+                    exact.append({"label": name, "target": url})
+                    seen.add(signature)
+                elif any(_bookmark_prefix_match(name, value) for value in variants):
+                    prefix.append({"label": name, "target": url})
+                    seen.add(signature)
         except Exception:  # noqa: BLE001
             continue
-    return None
+    return exact or prefix
+
+
+def find_in_bookmarks(keyword: str):
+    """查找唯一收藏夹候选；多个候选返回 None，由调用方给出歧义。"""
+    matches = _bookmark_matches(keyword)
+    return matches[0]["target"] if len(matches) == 1 else None
+
+
+def _bookmark_action(matches, label: str):
+    """把收藏夹候选转成动作；多个候选返回 ambiguous，不擅自选一个。"""
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return {"type": "open_url", "label": label, "target": matches[0]["target"]}
+    return {
+        "type": "ambiguous", "kind": "bookmark",
+        "query": command_registry.normalize(label),
+        "candidates": [
+            {"id": "bookmark:" + str(item["target"]).casefold(),
+             "label": item["label"], "target": item["target"], "score": 1.0}
+            for item in matches[:command_registry.AMBIGUOUS_CANDIDATE_LIMIT]
+        ],
+    }
 
 
 def _open_in_edge(target: str) -> bool:
-    """用 Edge 打开 URL。"""
+    """用 Edge 打开 URL；只接受 http/https。"""
+    safe_target = normalize_web_url(target)
+    if safe_target is None:
+        return False
     edge_paths = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
     for ep in edge_paths:
         if os.path.exists(ep):
-            subprocess.Popen([ep, target])
+            subprocess.Popen([ep, safe_target])
             return True
-    webbrowser.open(target)
+    webbrowser.open(safe_target)
     return True
 
 
@@ -556,48 +728,64 @@ def _search_in_edge(keyword: str) -> bool:
     return _open_in_edge(search_url)
 
 
-def detect_action(text: str):
-    """从用户文本检测操作意图。返回动作 dict 或 None。"""
+def detect_action(text: str, wake_words=()):
+    """从用户文本检测操作意图。返回动作 dict 或 None。
+
+    ★2026-10-18（`rev76`）：这里不再为每条指令写 `if`，而是把「动词 + 槽位 + 实体」交给
+    `command_registry.match_action`。软件名来自 `APP_MAP + 权限里登记的自定义软件`，
+    目录名来自 `DIR_MAP`；新增软件 / 新说法只改数据（`app/data/commands.json` 或
+    `command_aliases.json`），不改本函数。
+    """
     if not text:
         return None
-    # 0. 查询位置/日期/时间/IP（位置联网定位，其余本地，优先级最高）
-    tl = text.lower()
-    if any(w in text for w in _LOCATION_WORDS):
-        return {"type": "query_info", "kind": "location"}
-    if any(w in tl for w in _IP_WORDS):
-        return {"type": "query_info", "kind": "ip"}
-    if any(w in text for w in _TIME_WORDS):
-        return {"type": "query_info", "kind": "time"}
-    if any(w in text for w in _DATE_WORDS):
-        return {"type": "query_info", "kind": "date"}
-    # 1. 系统命令（关机/重启等，无需动词）；带否定词（别关机）时不视为执行指令
-    for name, cmd in COMMAND_MAP.items():
-        if name in text:
-            idx = text.find(name)
-            if any(w in text[max(0, idx - 6):idx] for w in _NEGATE_WORDS):
-                return None
-            return {"type": "run_command", "label": name, "target": cmd}
-    # 2. 打开软件（软件名 + 打开/启动动词）；含用户从磁盘添加的自定义软件
-    for name, cmd in list(APP_MAP.items()) + list(_perms.get("custom_apps", {}).items()):
-        if name in text and any(v in text for v in _OPEN_VERBS):
-            return {"type": "open_app", "label": name, "target": cmd}
-    # 3. 目录：查看（看看/查看）或打开（打开 + 目录名，兼容"打开桌面文件夹"等称呼）
-    for name, path in DIR_MAP.items():
-        # 查看目录：看看/查看/列出 + 目录名
-        if name in text and any(v in text for v in _LIST_VERBS):
-            return {"type": "list_dir", "label": name, "target": path}
-        # 打开目录：打开 + 目录名（若后面紧跟"上/里/内/中"表示子项，则走通用查找，如"打开桌面上的报告"）
-        if name in text and any(v in text for v in _OPEN_VERBS):
-            idx = text.find(name)
-            after = text[idx + len(name):]
-            if not after.startswith(("上", "里", "内", "中")):
-                return {"type": "open_path", "label": name, "target": path}
-    # 4. 打开/搜索 XXX（通用分层查找）
-    if any(v in text for v in _OPEN_VERBS) or any(v in text for v in _SEARCH_VERBS):
-        keyword = extract_keyword(text)
-        if keyword:
-            return _resolve_open(keyword)
-    return None
+    return command_registry.match_action(
+        text,
+        apps=list(APP_MAP.items()) + list(_perms.get("custom_apps", {}).items()),
+        dirs=DIR_MAP,
+        aliases=command_registry.app_aliases(),
+        resolve_open=_resolve_open,
+        resolve_search=_resolve_search,
+        resolve_web=_resolve_web,
+        wake_words=wake_words,
+    )
+
+
+def asr_hotword_terms(wake_words=()) -> tuple[str, ...]:
+    """给 ASR 热词引擎的动态词表：软件、自定义软件、别名、目录、唤醒词。"""
+    terms: list[str] = []
+    # 自定义软件与用户别名优先：Qwen3 的提示词预算有限，不能让内置记事本先占满。
+    terms.extend(str(name) for name in _perms.get("custom_apps", {}))
+    aliases = command_registry.app_aliases()
+    for name, extras in aliases.items():
+        terms.append(str(name))
+        terms.extend(str(x) for x in (extras or ()))
+    for canonical, extras in command_registry.entity_aliases().items():
+        terms.append(str(canonical))
+        terms.extend(str(x) for x in (extras or ()))
+    terms.extend(str(x) for x in (wake_words or ()))
+    terms.extend(DIR_MAP.keys())
+    terms.extend(APP_MAP.keys())
+    out: list[str] = []
+    seen: set[str] = set()
+    for term in terms:
+        term = str(term or "").strip()
+        key = command_registry.normalize(term)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(term)
+    return tuple(out)
+
+
+def uncertain_action(text: str, wake_words=()) -> bool:
+    """像「打开 + 已知实体」但置信不足 —— 调用方应本地提示，不要送 AI。"""
+    return command_registry.uncertain_action(
+        text,
+        apps=list(APP_MAP.items()) + list(_perms.get("custom_apps", {}).items()),
+        dirs=DIR_MAP,
+        aliases=command_registry.app_aliases(),
+        wake_words=wake_words,
+    )
 
 
 def _resolve_open(keyword: str):
@@ -611,11 +799,64 @@ def _resolve_open(keyword: str):
         return {"type": "open_path", "label": keyword, "target": str(local)}
     # 书签查找
     kw = normalize_keyword(keyword)
-    url = find_in_bookmarks(kw)
-    if url:
-        return {"type": "open_url", "label": kw, "target": url}
+    bookmark = _bookmark_action(_bookmark_matches(keyword), kw)
+    if bookmark:
+        return bookmark
     # Bing 搜索兜底
     return {"type": "search", "keyword": kw}
+
+
+def _resolve_web(keyword: str):
+    """「网页版 / 官网」等明确网页意图：只解析直接网址或完整同名书签。"""
+    raw = str(keyword or "").strip()
+    if not raw:
+        return None
+    lower = raw.casefold()
+    if lower.startswith(("http://", "https://")):
+        safe = normalize_web_url(raw)
+        if safe:
+            return {"type": "open_url", "label": raw, "target": safe}
+    if lower.startswith("www."):
+        safe = normalize_web_url(raw)
+        if safe:
+            return {"type": "open_url", "label": raw, "target": safe}
+    kw = normalize_keyword(raw)
+    return _bookmark_action(_bookmark_matches(raw), kw)
+
+
+def _resolve_search(keyword: str):
+    """显式“搜索”语义：默认浏览器搜索；只有路径 / “XXX+文件”才走本地 open_path。"""
+    raw = str(keyword or "").strip()
+    if not raw:
+        return None
+    if is_path(raw):
+        return {"type": "open_path", "label": raw, "target": raw}
+    markers = tuple(sorted(command_registry.search_file_markers(), key=len, reverse=True))
+    wants_file = any(marker in raw for marker in markers)
+    if wants_file:
+        local_kw = raw
+        for marker in markers:
+            if local_kw.endswith(marker):
+                local_kw = local_kw[:-len(marker)]
+            else:
+                local_kw = local_kw.replace(marker, "", 1)
+        local_kw = local_kw.strip(" 的呀啊吧了吗呢。，！？、,.!? \t")
+        matches = _search_local_partial_matches(local_kw)
+        if len(matches) == 1:
+            return {"type": "open_path", "label": local_kw, "target": str(matches[0])}
+        if len(matches) > 1:
+            return {
+                "type": "search", "keyword": local_kw, "file_requested": True,
+                "status": "ambiguous", "labels": [p.name for p in matches[:5]],
+            }
+        return {
+            "type": "search", "keyword": local_kw, "file_requested": True,
+            "status": "missing",
+        }
+    normalized = normalize_keyword(raw)
+    if normalized.lower().startswith(("http://", "https://")):
+        return {"type": "open_url", "label": raw, "target": normalized}
+    return {"type": "search", "keyword": normalized}
 
 
 def _get_local_ip() -> str:
@@ -706,6 +947,9 @@ def _run_action_now(action) -> str:
         if t == "query_info":
             return _query_info(action.get("kind"))
         if t == "run_command":
+            if not _command_target_matches(action):
+                return (f"[权限拦截] 系统操作「{label}」的目标不在固定命令表内，"
+                        "已拒绝执行。")
             subprocess.Popen(action["target"])
             return f"已执行「{label}」"
         if t == "open_app":
@@ -727,9 +971,16 @@ def _run_action_now(action) -> str:
             os.startfile(target)
             return f"已打开「{label}」"
         if t == "open_url":
-            _open_in_edge(action["target"])
+            if not _open_in_edge(action["target"]):
+                return f"[权限拦截] 无法打开「{label}」：链接不是 http/https 地址。"
             return f"已在 Edge 打开你收藏的「{label}」"
         if t == "search":
+            if action.get("file_requested"):
+                status = str(action.get("status") or "")
+                if status == "ambiguous":
+                    labels = "、".join(str(x) for x in (action.get("labels") or ()))
+                    return f"找到多个与「{action.get('keyword', '')}」有关的文件：{labels}。请说得更具体一些。"
+                return f"没有找到与「{action.get('keyword', '')}」匹配的本地文件。"
             _search_in_edge(action["keyword"])
             return f"已在 Edge 搜索「{action['keyword']}」"
         if t == "list_dir":
@@ -743,5 +994,5 @@ def _run_action_now(action) -> str:
             more = f"（共 {len(items)} 项，仅显示前 20 项）" if len(items) > 20 else f"（共 {len(items)} 项）"
             return f"「{label}」目录内容：\n" + "\n".join(lines) + "\n" + more
     except Exception as e:  # noqa: BLE001
-        return f"执行「{label}」时出错：{e}"
+        return f"执行「{label}」时出错：{redact(e)}"
     return f"未知操作：{t}"

@@ -191,8 +191,13 @@ def _service_alive() -> bool:
         return False
 
 
-def _wait_service_ready(timeout: float = 180.0) -> bool:
+_SERVICE_READY_TIMEOUT = 180.0
+
+
+def _wait_service_ready(timeout: float | None = None) -> bool:
     """等待服务就绪（首次启动需加载模型约 1-2 分钟），超时返回 False。"""
+    if timeout is None:
+        timeout = _SERVICE_READY_TIMEOUT
     deadline = time.time() + timeout
     while time.time() < deadline:
         if _service_alive():
@@ -232,12 +237,48 @@ def ensure_running() -> bool:
         return False
 
 
-def start_in_background():
-    """后台线程拉起服务（避免阻塞主程序启动）。"""
-    def worker():
-        ensure_running()
+def _warmup_tts(role_key: str) -> None:
+    """服务就绪后用一句极短日语完成**首次推理**，让用户的首句不必承担冷启动。"""
+    tmp = None
+    try:
+        LOG.info("TTS 预热开始（role=%s）", role_key)
+        tmp = synthesize_to_file(role_key, "はい。", text_language=DEFAULT_TEXT_LANGUAGE)
+        if tmp:
+            LOG.info("TTS 预热完成（role=%s）", role_key)
+        else:
+            LOG.warning("TTS 预热失败（role=%s）⇒ 首句仍可能较慢", role_key)
+    except Exception:  # noqa: BLE001
+        LOG.warning("TTS 预热异常（role=%s）⇒ 不影响主流程", role_key, exc_info=True)
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
-    threading.Thread(target=worker, daemon=True).start()
+
+def start_in_background(role_key: str | None = None, on_ready=None):
+    """后台拉起服务；服务就绪且给了角色时顺手预热一次（不阻塞主程序启动）。
+
+    `on_ready` 在**服务就绪、预热之前**调用（工作线程，调用方需自行转回主线程）。
+    """
+    def worker():
+        if not ensure_running():
+            LOG.warning("TTS 服务未拉起（安装目录 / venv 不可用）：%s", install_dir())
+            return
+        if not _wait_service_ready():
+            LOG.warning("TTS 服务 %.0fs 内未就绪：%s", _SERVICE_READY_TIMEOUT, install_dir())
+            return
+        LOG.info("TTS 服务已就绪（冷启动完成）")
+        if on_ready is not None:
+            try:
+                on_ready()
+            except Exception:  # noqa: BLE001
+                LOG.warning("TTS 就绪回调失败（不影响预热 / 合成）", exc_info=True)
+        if role_key:
+            _warmup_tts(role_key)
+
+    threading.Thread(target=worker, daemon=True, name="tts-startup").start()
 
 
 # 常见中英混排专有名词 → 日文（GPT-SoVITS 日语模式无法处理中文/英文，会导致合成失败）。
@@ -491,9 +532,13 @@ def synthesize(role_key: str, text: str, out_path, retries: int = 3, text_langua
         text = _split_ja_for_sovits(text)
     # 确保服务已启动并等待就绪
     if not _service_alive():
-        ensure_running()
-        if not _wait_service_ready():
+        if not ensure_running():
+            LOG.warning("TTS 服务未拉起（安装目录 / venv 不可用）：%s", install_dir())
             return False
+        if not _wait_service_ready():
+            LOG.warning("TTS 服务 %.0fs 内未就绪：%s", _SERVICE_READY_TIMEOUT, install_dir())
+            return False
+        LOG.info("TTS 服务已就绪（冷启动完成）")
     params = {
         "refer_wav_path": ref["ref_wav"],
         "prompt_text": ref["prompt_text"],

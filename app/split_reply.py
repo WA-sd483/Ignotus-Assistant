@@ -187,16 +187,13 @@ def cap_segments(segments: list[str], max_segments: int = MAX_SEGMENTS) -> list[
     return segs[:max_segments - 1] + ["".join(segs[max_segments - 1:])]
 
 
-def enabled(cfg) -> bool:
-    """「分段回复」开关（`config.general.split_reply`）—— 读配置的**唯一入口**。
+def enabled(cfg=None) -> bool:
+    """兼容旧调用点：分段回复已固定开启，不再读取配置。
 
-    `gui`（设置页 / 历史重建）与 `main`（实时输出）都走它，避免两处各写一遍读法。
-    ★**只认真正的 `True`** —— 与 `config.load_config` 对同一个字段的归一化同一条口径
-    （`_split_disk if isinstance(_split_disk, bool) else False`）：脏值宁可当「关」，
-    也不许磁盘上一个 `"yes"` 就把输出节奏改掉。
+    2026-12-04 用户口径：通用设置里的「分段回复」开关删除，软件**只使用分段回复**。
+    保留这个函数只为让旧调用点 / 旧测试不必同时改签名；生产路径不再依赖它。
     """
-    general = cfg.get("general") if isinstance(cfg, dict) else None
-    return (general or {}).get("split_reply", False) is True
+    return True
 
 
 def segment_avatar(segment: str, *, first: bool = False) -> bool:

@@ -1,32 +1,34 @@
 """主窗口：PCL 风格（顶部蓝色栏 + 左右双栏）。"""
 import html
+import math
 import os
 import random
 import threading
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl,
-    QVariantAnimation,
+    QEasingCurve, QElapsedTimer, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
+    QSize, Qt,
+    QTimer, QUrl, QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
-    QCursor, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon,
+    QCursor, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage,
     QLinearGradient,
-    QPainter, QPainterPath, QPen, QPixmap, QRegion, QTransform,
+    QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextLayout, QTextOption, QTransform,
 )
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsBlurEffect,
     QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
+    QGraphicsScene,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QMenu,
-    QPushButton,
+    QPushButton as _QPushButton,
     QScrollArea,
     QScrollBar,
     QSizePolicy,
@@ -35,27 +37,150 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .squircle import (
+    SquircleFrame,
+    SquircleLabel,
+    SquircleLineEdit,
+    SquircleMenu,
+    continuous_rect_path,
+    draw_continuous_rect,
+    paint_continuous_rect,
+)
+
 # 「分次输出」的纯函数（触发判据 / 拆显示 / 间隔）——见 app/split_reply.py 的模块 docstring。
 from .split_reply import display_segments as _split_display_segments
-from .split_reply import enabled as _split_reply_enabled
 from .split_reply import segment_avatar as _segment_avatar
 
 
 def display_segments(cfg, text):
     """一条回复 ⇒ 界面要显示的若干条气泡文案（**唯一入口**，2026-10-08 第十七批 `rev61`）。
 
-    - 「分段回复」开关**关**着 ⇒ 整条一段（只去段末句号），等于这功能不存在；
-    - **开**着 ⇒ **按句子**分段（句数达阈值；`。` `？` `！` `？！` `……` 处断，以关联词
+    - 2026-12-04 起**固定分段**（开关已删除）：**按句子**分段（句数达阈值；`。` `？` `！` `？！` `……` 处断，以关联词
       开头的那句并进上一句）＋ 口癖切出独立一条，段数上限 3。
     （★2026-10-08 第十八批 `rev62`：原先是「按换行分段」。）
 
     ★实时显示（`main.py`）与历史重建（`MainWindow._load_chat_history`）**都必须走它** ——
     两边各写一份读法，切页 / 换角色后同一句话就会变样。
     """
-    return _split_display_segments(text, split_on=_split_reply_enabled(cfg))
+    return _split_display_segments(text, split_on=True)
 
 # Qt 的 QWIDGETSIZE_MAX（PySide6 未导出该常量）：setMaximumHeight 用它表示「不限制」
 MAX_WIDGET_H = 16777215
+
+# 全项目统一控件别名：QLineEdit / QMenu 直接换成连续曲率实现；QPushButton
+# 保留类名（测试 / 业务代码里的 isinstance 与 findChildren 仍按 QPushButton 找），
+# 但绘制改走超椭圆底色。
+QLineEdit = SquircleLineEdit
+QMenu = SquircleMenu
+
+
+class QPushButton(_QPushButton):
+    """连续曲率按钮：底色 / 边框自绘，文字与图标仍由 QPushButton 画。
+
+    ★只接管「有明确皮肤映射」的按钮（outlineBtn / confirmBtn / navBtn ...）；
+      圆形头像按钮、问号按钮与窗口控制按钮仍走原 QSS（圆 / 直角不能被掰成方角）。
+    """
+
+    _SURFACE_MARK = "/* ignotus-squircle-surface */"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._squircle_ready = True
+
+    def setObjectName(self, name):  # noqa: N802 (Qt 命名)
+        super().setObjectName(name)
+        if getattr(self, "_squircle_ready", False):
+            self._ensure_surface_qss()
+
+    def setStyleSheet(self, qss):  # noqa: N802 (Qt 命名)
+        _QPushButton.setStyleSheet(self, qss)
+        if getattr(self, "_squircle_ready", False):
+            self._ensure_surface_qss()
+
+    def showEvent(self, event):  # noqa: N802 (Qt 命名)
+        self._ensure_surface_qss()
+        super().showEvent(event)
+
+    def enterEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().leaveEvent(event)
+        self.update()
+
+    def _surface(self):
+        """返回 (fill, border, radius)；`None` = 这个按钮不参与连续曲率映射。"""
+        name = self.objectName()
+        hover = self.underMouse() and self.isEnabled()
+        down = self.isDown() and self.isEnabled()
+        disabled = not self.isEnabled()
+        checked = self.isCheckable() and self.isChecked()
+        if name == "confirmBtn":
+            return ("#2F74BF" if (hover or down) else "#378ADD", None, 8.0)
+        if name == "cancelBtn":
+            fill = "#F1F5F9" if (hover or down) and not disabled else None
+            return (fill, "#CBD5E1", 8.0)
+        if name == "outlineBtn":
+            fill = "#E6F1FB" if (hover or down) and not disabled else None
+            return (fill, "#CBD5E1" if disabled else "#378ADD", 8.0)
+        if name == "dangerBtn":
+            fill = "#FDEDEC" if (hover or down) and not disabled else None
+            return (fill, "#C0392B", 8.0)
+        if name == "presetViewBtn":
+            return ("#2F74BF" if (hover or down) else "#378ADD", None, 8.0)
+        if name == "navBtn":
+            if checked:
+                return ("#FFFFFF", "#FFFFFF", 16.0)
+            if hover or down:
+                return ("#378ADD", None, 16.0)
+            return (None, None, 16.0)
+        if name == "leftNavBtn":
+            if checked:
+                return ("#378ADD", None, 15.0)
+            if hover or down:
+                return ("#E6F1FB", None, 15.0)
+            return (None, None, 15.0)
+        if name == "floatActionBtn":
+            return ("#C7E1FB" if (hover or down) else "#E6F1FB", None, 8.0)
+        return None
+
+    def _surface_qss(self, name: str) -> str:
+        color = {
+            "outlineBtn": "#378ADD",
+            "cancelBtn": "#64748B",
+            "confirmBtn": "#FFFFFF",
+            "dangerBtn": "#C0392B",
+            "presetViewBtn": "#FFFFFF",
+        }.get(name)
+        rules = [f"QPushButton#{name}{{background:transparent; border:none;"
+                 + (f" color:{color};" if color else "") + "}"]
+        if name == "outlineBtn":
+            rules.append("QPushButton#outlineBtn:disabled{color:#94A3B8;}")
+        if name in ("navBtn", "leftNavBtn", "floatActionBtn"):
+            rules.insert(0, "QPushButton{background:transparent; border:none;}")
+        return "\n".join(rules)
+
+    def _ensure_surface_qss(self):
+        surface = self._surface()
+        if surface is None:
+            return
+        qss = self.styleSheet()
+        if self._SURFACE_MARK in qss:
+            return
+        name = self.objectName()
+        extra = self._surface_qss(name)
+        _QPushButton.setStyleSheet(self, (qss + "\n" if qss else "") + self._SURFACE_MARK + "\n" + extra)
+
+    def paintEvent(self, event):  # noqa: N802 (Qt 命名)
+        surface = self._surface()
+        if surface is not None:
+            fill, border, radius = surface
+            paint_continuous_rect(
+                self, QRectF(self.rect()), radius,
+                fill, border, 1.0 if border is not None else 0.0,
+            )
+        super().paintEvent(event)
 
 # 危险操作倒计时弹窗（DangerCountdownDialog）：尺寸 / 配色 / 节奏。
 # **这张卡片是自绘的**（要整卡缩放，QSS + 子控件做不到 —— 见 design.md 4.5 与 docs/02 §8.7），
@@ -83,6 +208,16 @@ DLG_BTN_GHOST_BORDER = "#CBD5E1"        # 「取消」= 透明底灰边（= 那�
 DLG_BTN_GHOST_HOVER = "#F1F5F9"
 DLG_BTN_RUN_TEXT = "立刻执行"       # 通用文案：关机 / 重启 / 注销…都用它
 DLG_BTN_CANCEL_TEXT = "取消"
+
+# ---- 管理 / 设置页卡片：连续曲率半径（2026-11-21）----
+# 调整前记录（要恢复原观感时改回这两个数）：
+#   卡片外框 = 10px；卡片内行 / 标题内圆角 = 9px。
+# 连续曲率（n=4）在相同半径下比普通圆弧「收得更快」，观感偏小 / 偏方；
+# 外框与内行各 +2px，让管理（API / 唤醒词 / 预设 / 权限）与设置页更接近
+# 改造前 10px 圆角的圆润度，同时仍走连续曲率。
+# ★管理 API「当前 API」表单卡 / 信息框原本就是 12px，本次保持 12px，不在 10/9→12/11 范围内。
+PAGE_CARD_RADIUS = 12
+PAGE_CARD_INNER_RADIUS = 11
 
 from .config import (DEFAULT_BASE_URL, DEFAULT_MODEL, PET_SIDES, apis_for, current_api_name,
                      get_current_api, is_role_switchable, pet_default_side, resolve_persona_text,
@@ -249,7 +384,7 @@ class HoverComboBox(QComboBox):
         #     走 item 渲染的，右边 30px 是留给箭头不被文字压住的。
         pad_r = 12 if self.isEditable() else 30
         self.setStyleSheet(
-            "QComboBox { background:#F6FAFF; border:1px solid #7DD3FC; border-radius:15px; "
+            "QComboBox { background:transparent; border:none; "
             f"padding:6px {pad_r}px 6px 12px; }}"
             "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; "
             f"width:30px; height:30px; border:none; border-radius:15px; background:{bg}; margin-right:0; }}"
@@ -265,6 +400,14 @@ class HoverComboBox(QComboBox):
             "border-radius:8px; color:#334155; "
             "selection-background-color:#E6F1FB; selection-color:#0C447C; }"
         )
+
+    def paintEvent(self, event):  # noqa: N802 (Qt 命名)
+        # 外框底色 / 描边走连续曲率；右侧箭头圆形按钮仍由 QSS 画（它是圆的，不参与）。
+        paint_continuous_rect(
+            self, QRectF(self.rect()), 15.0,
+            "#F6FAFF", "#7DD3FC", 1.0,
+        )
+        super().paintEvent(event)
 
     def setEditable(self, editable: bool):
         super().setEditable(editable)
@@ -633,6 +776,10 @@ TAIL_GAP = 4        # 滚动区与消息行之间的间距
 TAIL_BOTTOM = 4     # 面板底边距（消息行下方）
 TAIL_H = MSG_ROW_H + TAIL_GAP + TAIL_BOTTOM     # 24px
 
+# 聊天区仅保留的两条**启动状态**灰字（2026-12-04 用户口径）。
+# 其余由开关 / 错误 / 指令反馈产生的系统灰字全部下线；桌宠贴图上方的状态提示不走这里。
+STARTUP_STATUS_TEXTS = ("语音识别已就绪", "语音模型已就绪")
+
 
 def _panel_bottom(parent_lay):
     """底部「滚动区 + 消息行」区：返回 `(scroll, body, body_lay, msg_label)`。
@@ -863,7 +1010,7 @@ class ConfirmDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(24, 24, 24, 20)
@@ -925,7 +1072,7 @@ class ChoiceDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(24, 24, 24, 20)
@@ -987,7 +1134,7 @@ class InputDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(24, 24, 24, 20)
@@ -1071,7 +1218,7 @@ class PresetViewDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")        # ★沿用四款弹窗那张卡片的 objectName
         card.setFixedSize(self.CARD_W, self.CARD_H)
         self._card = card
@@ -1132,7 +1279,7 @@ class PresetViewDialog(_CardDialog):
         head.setStyleSheet("font-weight:bold; color:#334155; background:transparent;")
         v.addWidget(head)
 
-        box = QFrame()
+        box = SquircleFrame("#F6FAFF", "#7DD3FC", 12.0)
         box.setObjectName("presetFieldBox")
         box_lay = QVBoxLayout(box)
         box_lay.setContentsMargins(12, 8, 12, 8)
@@ -1238,10 +1385,10 @@ class FirstRunDialog(_CardDialog):
     - 宽度 360（design.md 4.5 的常规档）。
     - 两项的 ✓/✗ 由 `health.guide_items()` **现算** ⇒ 重新打开时显示的是**当前**进度，
       不是一张写死的说明图。
-    - ★2026-10-06（`rev55`）用户口径：正文 = 前言 + 两项 + 结束语（「显示✓则为配置完成。」，
-      那个 ✓ 与两项前缀**同一个**）；每项右侧一颗**镂空**「去设置」（`#outlineBtn`，与设置页
-      `_setting_outline_button` 同一份 QSS）；卡片右下**只留**「稍后再说」（原来那颗 primary
-      「去设置」删掉 —— 两项各有各的落点，一颗按钮送不了两个地方）。
+    - ★2026-10-06（`rev55`）用户口径：正文 = 前言 + 两项；每项右侧一颗**镂空**「去设置」
+      （`#outlineBtn`，与设置页 `_setting_outline_button` 同一份 QSS）；卡片右下只留一颗按钮。
+    - ★2026-12-04：结束语「显示✓则为配置完成。」删除；两项**全部完成**时，右下按钮文字由
+      「稍后再说」改为「关闭」，按钮尺寸保持 88×34，卡片高度继续随正文自适应收紧。
     - ★点某一项的「去设置」= 先关掉本卡、再跳那一项的落点（`_go` + `_FIRST_RUN_TARGETS`）。
     """
 
@@ -1259,7 +1406,7 @@ class FirstRunDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")          # ★沿用五款弹窗那张卡片
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(24, 24, 24, 20)
@@ -1280,22 +1427,11 @@ class FirstRunDialog(_CardDialog):
         for item in items:
             card_lay.addWidget(self._build_item(item))
 
-        # 结束语：那个 ✓ 与两项「配置完成」时前缀的 ✓ **同一个**（同字形 `✓` + `#1E8E3E` 加粗，
-        # 色值取 `_HL_COLORS["ok"]` 那张表）—— 用户口径「这里的 ✓ 和上面两项配置前的 ✓ 一样」，
-        # 所以这一小段走**富文本**写死。灰字 12px：它是「图例」，不是第 3 步。
-        outro = QLabel(
-            '显示<span style="color:%s; font-weight:bold;">✓</span>则为配置完成。'
-            % _HL_COLORS["ok"]
-        )
-        outro.setTextFormat(Qt.RichText)
-        outro.setWordWrap(True)
-        outro.setStyleSheet("color:#64748B; font-size:12px; background:transparent;")
-        card_lay.addWidget(outro)
-
+        all_done = bool(items) and all(item.level == health.LEVEL_OK for item in items)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         btn_row.addStretch(1)
-        later = QPushButton("稍后再说")
+        later = QPushButton("关闭" if all_done else "稍后再说")
         later.setObjectName("cancelBtn")
         later.setCursor(Qt.PointingHandCursor)
         later.setFixedSize(self.BTN_W, self.BTN_H)
@@ -1454,6 +1590,7 @@ class _SpinnerButton(QPushButton):
         box = QRectF(self.LEFT - r, cy - r, 2 * r, 2 * r)
         p.setPen(QPen(QColor("#94A3B8"), self.PEN_W, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(box, -self._deg * 16, -self.SPAN_DEG * 16)
+        p.end()
 
 
 class SelfCheckDialog(_CardDialog):
@@ -1495,7 +1632,7 @@ class SelfCheckDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         card.setFixedSize(self.CARD_W, self.CARD_H)
         card_lay = QVBoxLayout(card)
@@ -1550,7 +1687,8 @@ class SelfCheckDialog(_CardDialog):
         _clear_body(self._body_lay)
         self._rows = []
         # 六条 = **一张**分组卡（`_SettingGroupCard`：§4.13 那张卡；行间无缝、行 hover 变色）
-        _card = _SettingGroupCard()
+        # 自检弹窗不属于管理 / 设置页：继续用调整前的 10px 外框 + 行内 9px。
+        _card = _SettingGroupCard(radius=10)
         # ★`on_go` 只在**真有落点**时才给：直接传 `self._go` 等于「每行都可能挂按钮」，
         #   而 `_on_target is None` 这条路（拿它当只读清单用）要求**一颗都不挂**——
         #   挂不挂由 `_CheckRow` 再按「检查级别 == fail」+ 落点表决定。
@@ -1660,7 +1798,7 @@ class UpdateDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         card.setFixedSize(self.CARD_W, self.CARD_H)
         card_lay = QVBoxLayout(card)
@@ -2023,17 +2161,17 @@ class DangerCountdownDialog(QDialog):
         key = "run" if primary else "cancel"
         active = self._hover == key or self._pressed == key
         if primary:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(DLG_BTN_PRIMARY_HOVER if active else DLG_BTN_PRIMARY))
             ink = QColor("#FFFFFF")
         else:
-            p.setPen(QPen(QColor(DLG_BTN_GHOST_BORDER), 1))
-            p.setBrush(QColor(DLG_BTN_GHOST_HOVER if active else "#FFFFFF"))
             ink = QColor(DLG_MUTED)
-        r = QRectF(rect)
-        if not primary:
-            r = r.adjusted(0.5, 0.5, -0.5, -0.5)   # 笔宽居中 -> 内缩半个笔宽
-        p.drawRoundedRect(r, DLG_BTN_RADIUS, DLG_BTN_RADIUS)
+        draw_continuous_rect(
+            p, QRectF(rect), DLG_BTN_RADIUS,
+            QColor(DLG_BTN_PRIMARY_HOVER if primary and active else
+                   DLG_BTN_PRIMARY if primary else
+                   DLG_BTN_GHOST_HOVER if active else "#FFFFFF"),
+            None if primary else QColor(DLG_BTN_GHOST_BORDER),
+            0.0 if primary else 1.0,
+        )
         p.setPen(ink)
         p.setFont(self._btn_font_bold if primary else self._btn_font)
         p.drawText(rect, Qt.AlignCenter, text)
@@ -2058,10 +2196,10 @@ class DangerCountdownDialog(QDialog):
         p.scale(k, k)
         p.translate(-cx, -base)
 
-        card = QRectF(0.0, 0.0, w, h).adjusted(0.5, 0.5, -0.5, -0.5)   # 1px 边框居中
-        p.setPen(QPen(QColor(self._border_color()), 1))
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawRoundedRect(card, DLG_CARD_RADIUS, DLG_CARD_RADIUS)
+        card = QRectF(0.0, 0.0, w, h)
+        draw_continuous_rect(
+            p, card, DLG_CARD_RADIUS, "#FFFFFF", self._border_color(), 1.0,
+        )
 
         p.setPen(QColor(self._title_color()))
         p.setFont(self._title_font)
@@ -2135,6 +2273,266 @@ class _Segment(QWidget):
 
     def minimumSizeHint(self):
         return QSize(0, 32)
+
+
+# ---- 顶部导航 / 两段式切换件的「液态」滑块（2026-11-21）----
+
+LIQUID_LAG = 0.18       # 后缘比前缘晚多少比例的时间出发（越大拉得越长）
+
+
+def _clamp01(t: float) -> float:
+    return 0.0 if t < 0.0 else (1.0 if t > 1.0 else float(t))
+
+
+def _smoothstep01(t: float) -> float:
+    t = _clamp01(t)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _liquid_rect(src: QRectF, dst: QRectF, t: float, *, lag: float = LIQUID_LAG) -> QRectF:
+    """滑块从 `src` 移到 `dst` 的中间帧：**前缘先走、后缘后跟**。
+
+    ⇒ 移动途中横向拉长，`t=1` 时回到原宽并精确落在 `dst`。两端都走 smoothstep，
+    调用方不用再叠一层缓动。只处理水平伸缩；纵向按 `t` 线性插值。
+    """
+    t = _clamp01(t)
+    lag = min(0.8, max(0.0, float(lag)))
+    span = 1.0 - lag
+    lead = _smoothstep01(min(1.0, t / span)) if span > 0 else t
+    trail = _smoothstep01(max(0.0, (t - lag) / span)) if span > 0 else t
+    moving_right = dst.center().x() >= src.center().x()
+    if moving_right:
+        x0 = src.left() + (dst.left() - src.left()) * trail
+        x1 = src.right() + (dst.right() - src.right()) * lead
+    else:
+        x0 = src.left() + (dst.left() - src.left()) * lead
+        x1 = src.right() + (dst.right() - src.right()) * trail
+    y0 = src.top() + (dst.top() - src.top()) * t
+    h = src.height() + (dst.height() - src.height()) * t
+    return QRectF(x0, y0, x1 - x0, h)
+
+
+def _bounce_offset(p: float, px: float, direction: int = 1) -> float:
+    """弹动偏移：0 → 沿目标方向多走 `px` → 0（正弦半波，两端都精确归零）。"""
+    p = _clamp01(p)
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    return math.sin(math.pi * p) * float(px) * (1 if direction >= 0 else -1)
+
+
+class _NavButton(QPushButton):
+    """顶部导航按钮：**只画文字**；白底胶囊与滑动由 `_NavGroup` 统一负责。
+
+    ★文字必须**先画白、再裁剪到滑块里画蓝**：滑块跨过某个字时，这个字会一半白一半蓝，
+      即用户要的「字体颜色按滑块边界实时变化」。
+    """
+
+    RADIUS = 16.0
+    BASE_INK = "#FFFFFF"
+    ON_INK = "#378ADD"
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._slider_path = QPainterPath()
+        self._group = None
+
+    def set_slider_path(self, path: QPainterPath) -> None:
+        self._slider_path = path
+        self.update()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self._group is not None:
+            self._group.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._group is not None:
+            self._group.update()
+
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            p.setFont(self.font())
+            rect = QRectF(self.rect())
+            p.setPen(QColor(self.BASE_INK))
+            p.drawText(rect, Qt.AlignCenter, text)
+            if not self._slider_path.isEmpty():
+                p.save()
+                p.setClipPath(self._slider_path)
+                p.setPen(QColor(self.ON_INK))
+                p.drawText(rect, Qt.AlignCenter, text)
+                p.restore()
+        finally:
+            p.end()
+
+
+class _NavGroup(_Segment):
+    """三个导航按钮 + 一颗在它们之间移动的白底胶囊。
+
+    ★滑动 = `_liquid_rect`（前缘先走、后缘后跟，中途拉长再收回）；
+    ★到达目标后再弹一下 = `_bounce_offset`（向目标方向多走 `BOUNCE_PX` 再回来）。
+    """
+
+    RADIUS = 16.0
+    SLIDE_MS = 240
+    BOUNCE_MS = 140
+    BOUNCE_PX = 3.0
+    SPACING = 8
+
+    def __init__(self, buttons, parent=None):
+        super().__init__(parent)
+        self._buttons = list(buttons)
+        self._index = 0
+        self._rect = QRectF()
+        self._src_rect = QRectF()
+        self._dst_rect = QRectF()
+        self._bounce_dir = 1
+        self._active = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(self.SPACING)
+        lay.addStretch(1)
+        for btn in self._buttons:
+            btn._group = self
+            lay.addWidget(btn)
+        lay.addStretch(1)
+
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(self.SLIDE_MS)
+        self._slide.setEasingCurve(QEasingCurve.Linear)
+        self._slide.setStartValue(0.0)
+        self._slide.setEndValue(1.0)
+        self._slide.valueChanged.connect(self._on_slide)
+        self._slide.finished.connect(self._on_slide_done)
+
+        self._bounce = QVariantAnimation(self)
+        self._bounce.setDuration(self.BOUNCE_MS)
+        self._bounce.setEasingCurve(QEasingCurve.Linear)
+        self._bounce.setStartValue(0.0)
+        self._bounce.setEndValue(1.0)
+        self._bounce.valueChanged.connect(self._on_bounce)
+        self._bounce.finished.connect(self._on_bounce_done)
+
+    # ---- 几何 ----
+
+    def _button_rect(self, index: int) -> QRectF:
+        return QRectF(self._buttons[index].geometry())
+
+    def _apply(self) -> None:
+        """滑块几何变了 → 重画自己，并把裁剪路径同步给三颗按钮（文字换色用）。"""
+        self.update()
+        if self._rect.isNull() or self._rect.width() <= 0:
+            path = QPainterPath()
+        else:
+            path = continuous_rect_path(self._rect, self.RADIUS)
+        for btn in self._buttons:
+            local = path.translated(-btn.x(), -btn.y()) if not path.isEmpty() else QPainterPath()
+            btn.set_slider_path(local)
+
+    def _snap(self) -> None:
+        target = self._button_rect(self._index)
+        if target.width() > 0 and target.height() > 0:
+            self._rect = QRectF(target)
+            self._apply()
+
+    def _stop(self) -> None:
+        self._slide.stop()
+        self._bounce.stop()
+        self._active = False
+
+    # ---- 对外 ----
+
+    def set_index(self, index, animate=True) -> None:
+        """把胶囊拨到第 `index` 颗按钮；同一项重复同步不重放动画。"""
+        if not self._buttons:
+            return
+        index = max(0, min(len(self._buttons) - 1, int(index)))
+        target = self._button_rect(index)
+        same = index == self._index
+        self._index = index
+        if target.width() <= 0 or target.height() <= 0:
+            self._rect = QRectF()
+            self._apply()
+            return
+        if not animate:
+            self._stop()
+            self._rect = QRectF(target)
+            self._apply()
+            return
+        if same:
+            if self._active:
+                return
+            self._rect = QRectF(target)
+            self._apply()
+            return
+        src = QRectF(self._rect) if not self._rect.isNull() else QRectF(target)
+        if src == target:
+            self._rect = QRectF(target)
+            self._apply()
+            return
+        self._stop()
+        self._src_rect = QRectF(src)
+        self._dst_rect = QRectF(target)
+        self._bounce_dir = 1 if target.center().x() >= src.center().x() else -1
+        self._active = True
+        self._slide.start()
+
+    # ---- 动画 ----
+
+    def _on_slide(self, value) -> None:
+        self._rect = _liquid_rect(self._src_rect, self._dst_rect, float(value))
+        self._apply()
+
+    def _on_slide_done(self) -> None:
+        self._rect = QRectF(self._dst_rect)
+        self._apply()
+        if self.BOUNCE_PX > 0:
+            self._bounce.start()
+        else:
+            self._active = False
+
+    def _on_bounce(self, value) -> None:
+        self._rect = QRectF(self._dst_rect).translated(
+            _bounce_offset(float(value), self.BOUNCE_PX, self._bounce_dir), 0.0,
+        )
+        self._apply()
+
+    def _on_bounce_done(self) -> None:
+        self._rect = QRectF(self._dst_rect)
+        self._active = False
+        self._apply()
+
+    # ---- 绘制 ----
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        # 1) hover 底色先铺（在滑块**下面**，滑块跨过去时不会被它盖住）
+        for btn in self._buttons:
+            if btn.underMouse() and not btn.isChecked():
+                paint_continuous_rect(
+                    self, QRectF(btn.geometry()), self.RADIUS, "#378ADD", None, 0.0,
+                )
+        # 2) 选中态白胶囊（可能正处于拉伸 / 平移 / 弹动途中）
+        if not self._rect.isNull() and self._rect.width() > 0:
+            paint_continuous_rect(
+                self, self._rect, self.RADIUS, "#FFFFFF", None, 0.0,
+            )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self._active:
+            self._snap()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._active:
+            self._snap()
 
 
 class _ShadowBar(QWidget):
@@ -2313,13 +2711,11 @@ class _ToolTip(QLabel):
         self.hide()
 
     def paintEvent(self, event):
-        # 画底 + 边 + 圆角文本框
+        # 画底 + 边 + 连续曲率文本框
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(self._border, 1))
-        p.setBrush(self._bg)
-        r = self._radius
-        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), r, r)
+        draw_continuous_rect(
+            p, QRectF(self.rect()), self._radius, self._bg, self._border, 1.0,
+        )
         p.end()
         super().paintEvent(event)  # 画文字
 
@@ -2378,12 +2774,12 @@ class _ActionButton(QPushButton):
     def __init__(self, icon_path, tip, parent=None):
         super().__init__(parent)
         self._tip = tip
+        self.setObjectName("floatActionBtn")
         self.setIcon(QIcon(icon_path))
         self.setIconSize(QSize(20, 20))
         self.setFixedSize(36, 36)
         self.setStyleSheet(
-            "QPushButton{background:#E6F1FB; border:none; border-radius:8px;}"
-            "QPushButton:hover{background:#C7E1FB;}"
+            "QPushButton{background:transparent; border:none; border-radius:8px;}"
         )
         self._tooltip = _ToolTip(parent)
         # 悬停 0.6s 后再显示提示
@@ -2556,6 +2952,44 @@ class _HoverRow:
         anim.valueChanged.connect(self._apply_bg)
         return anim
 
+    def _set_surface(self, fill, border=None, radius=10.0, *, round_top=None,
+                     round_bottom=None):
+        """记录连续曲率底色 / 边框；`paintEvent` 用它覆盖 QSS 的普通圆角。"""
+        self._surface_fill = QColor(fill)
+        self._surface_border = QColor(border) if border is not None else None
+        if isinstance(radius, (tuple, list)):
+            self._surface_radii = tuple(float(v) for v in radius)
+        else:
+            r = float(radius)
+            # ★三态：两个关键字都不传 = 独立卡片，四角全圆；只要传了任意一个 =
+            #   合并列表的行，按 True 的边裁角（连传两个 False 也意味着四角全方）。
+            #   不能把“未传”和“显式 False”混为一谈，否则 flat 中间行会被误变圆角。
+            if round_top is None and round_bottom is None:
+                self._surface_radii = (r, r, r, r)
+            else:
+                top = bool(round_top)
+                bottom = bool(round_bottom)
+                self._surface_radii = (
+                    r if top else 0.0,
+                    r if top else 0.0,
+                    r if bottom else 0.0,
+                    r if bottom else 0.0,
+                )
+        self.update()
+
+    def paintEvent(self, event):
+        # 先让 QFrame 画完（QSS 背景也已在 paintEvent 之前落过一次），再用连续曲率
+        # 覆盖掉普通圆角；子控件仍由 Qt 在本函数返回后绘制。
+        super().paintEvent(event)
+        fill = getattr(self, "_surface_fill", None)
+        if fill is None:
+            return
+        paint_continuous_rect(
+            self, QRectF(self.rect()), self._surface_radii,
+            fill, getattr(self, "_surface_border", None),
+            1.0 if getattr(self, "_surface_border", None) is not None else 0.0,
+        )
+
     def set_round_bottom(self, flag=True):
         """标记为内容区末行：底部圆角，与外框圆角对齐（否则 hover 色块会顶出圆角）。"""
         self._round_bottom = bool(flag)
@@ -2643,8 +3077,9 @@ class _ApiRow(_HoverRow, QFrame):
         r = int(255 + (230 - 255) * t)
         g = int(255 + (241 - 255) * t)
         b = 255
+        self._set_surface(QColor(r, g, b), "#CBD5E1", PAGE_CARD_RADIUS)
         self.setStyleSheet(
-            f"QFrame#apiRow{{background:rgb({r},{g},{b}); border:1px solid #CBD5E1; border-radius:10px;}}"
+            f"QFrame#apiRow{{background:rgb({r},{g},{b}); border:1px solid #CBD5E1; border-radius:{PAGE_CARD_RADIUS}px;}}"
             "QFrame#apiRow QLabel{background:transparent;}"
             "QFrame#apiRow QWidget{background:transparent;}"
             "QPushButton#outlineBtn{background:transparent; color:#378ADD; border:1px solid #378ADD; border-radius:8px; padding:4px 12px;}"
@@ -2748,7 +3183,7 @@ class ApiHelpDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         cl = QVBoxLayout(card)
         cl.setContentsMargins(24, 24, 24, 20)
@@ -2861,7 +3296,7 @@ class ModelSetupDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         cl = QVBoxLayout(card)
         cl.setContentsMargins(24, 24, 24, 20)
@@ -3035,7 +3470,7 @@ class ApiPanel(_MessagePanel, QWidget):
         lay.addLayout(title_row)
 
         # 卡片：当前 API
-        current_card = QFrame()
+        current_card = SquircleFrame("#F6FAFF", "#7DD3FC", 12.0)
         current_card.setObjectName("card")
         cl = QVBoxLayout(current_card)
         cl.setContentsMargins(16, 14, 16, 14)
@@ -3056,10 +3491,10 @@ class ApiPanel(_MessagePanel, QWidget):
         self.api_combo.currentIndexChanged.connect(self._on_api_select)
         cl.addWidget(self.api_combo)
         info_row = QHBoxLayout()
-        self.api_info_label = QLabel("")
+        self.api_info_label = SquircleLabel("", fill="#F6FAFF", border="#7DD3FC", radius=12.0)
         self.api_info_label.setWordWrap(True)
         self.api_info_label.setStyleSheet(
-            "background:#F6FAFF; border:1px solid #7DD3FC; border-radius:12px; padding:8px 12px; color:#334155;"
+            "background:transparent; padding:8px 12px; color:#334155;"
         )
         info_row.addWidget(self.api_info_label, 1)
         self.toggle_key_btn = QPushButton("显示 Key")
@@ -3332,8 +3767,9 @@ class _WakeRow(_HoverRow, QFrame):
         r = int(255 + (230 - 255) * t)
         g = int(255 + (241 - 255) * t)
         b = 255
+        self._set_surface(QColor(r, g, b), "#CBD5E1", PAGE_CARD_RADIUS)
         self.setStyleSheet(
-            f"QFrame#wakeRow{{background:rgb({r},{g},{b}); border:1px solid #CBD5E1; border-radius:10px;}}"
+            f"QFrame#wakeRow{{background:rgb({r},{g},{b}); border:1px solid #CBD5E1; border-radius:{PAGE_CARD_RADIUS}px;}}"
             "QFrame#wakeRow QLabel{background:transparent;}"
             "QPushButton#dangerBtn{background:transparent; color:#C0392B; border:1px solid #C0392B; border-radius:8px; padding:4px 12px;}"
             "QPushButton#dangerBtn:hover{background:#FDEDEC;}"
@@ -3639,12 +4075,13 @@ class _PresetDot(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(_fade_color(self.ON, t))
             p.drawEllipse(inner)             # 实心圆：随进度淡入 / 淡出
+        p.end()
 
 
 class _PresetCard(_HoverRow, QFrame):
     """「预设」区块里的一张预设卡（2026-09-30）。
 
-    用户口径：卡片样式**类似设置界面**（= `_SettingRow` 那张卡：白底 / 圆角 10 / 1px `#CBD5E1` /
+    用户口径：卡片样式**类似设置界面**（= `_SettingRow` 那张卡：白底 / 圆角 12 / 1px `#CBD5E1` /
     高 58px），自左向右依次是「实心圆单选 → 预设命名 → 蓝底白字『查看』」。
 
     - ★★**整张卡可点 = 切换到这张预设**（2026-09-30 晚用户口径：「点整张卡或圆点都可以切换，
@@ -3715,15 +4152,16 @@ class _PresetCard(_HoverRow, QFrame):
         """把 hover 强度 `t`（0 = 白 → 1 = 淡蓝）落到样式表上。
 
         ★**与 `_ApiRow._apply_bg` / `_WakeRow._apply_bg` 是同一条插值**（白 `#FFFFFF` →
-          `#E6F1FB`）、**描边一律 `#CBD5E1`**（hover 不染蓝）、圆角同为 10px ——
+          `#E6F1FB`）、**描边一律 `#CBD5E1`**（hover 不染蓝）、圆角同为 12px ——
           三处必须保持一致，改一处等于改三处。
         """
         self._hover = float(t)
         r = int(255 + (230 - 255) * t)
         g = int(255 + (241 - 255) * t)
         b = 255
+        self._set_surface(QColor(r, g, b), "#CBD5E1", PAGE_CARD_RADIUS)
         self.setStyleSheet(
-            f"QFrame#presetCard{{background:rgb({r},{g},{b}); border:1px solid #CBD5E1; border-radius:10px;}}"
+            f"QFrame#presetCard{{background:rgb({r},{g},{b}); border:1px solid #CBD5E1; border-radius:{PAGE_CARD_RADIUS}px;}}"
             "QFrame#presetCard QLabel{background:transparent;}"
             "QPushButton#presetViewBtn{background:#378ADD; color:#FFFFFF; border:none;"
             " border-radius:8px; padding:4px 12px; font-size:12px;}"
@@ -4012,15 +4450,19 @@ class _PermRow(_HoverRow, QFrame):
         g = int(255 + (241 - 255) * t)
         b = 255
         if self._flat:
+            self._set_surface(QColor(r, g, b), None, PAGE_CARD_INNER_RADIUS,
+                              round_bottom=self._round_bottom)
             radius = (
-                "border-bottom-left-radius:9px; border-bottom-right-radius:9px;"
+                "border-bottom-left-radius:%dpx; border-bottom-right-radius:%dpx;"
+                % (PAGE_CARD_INNER_RADIUS, PAGE_CARD_INNER_RADIUS)
                 if self._round_bottom else ""
             )
             frame = f"QFrame#permRow{{background:rgb({r},{g},{b}); border:none; {radius}}}"
         else:
+            self._set_surface(QColor(r, g, b), "#CBD5E1", PAGE_CARD_RADIUS)
             frame = (
                 f"QFrame#permRow{{background:rgb({r},{g},{b});"
-                " border:1px solid #CBD5E1; border-radius:10px;}"
+                f" border:1px solid #CBD5E1; border-radius:{PAGE_CARD_RADIUS}px;}}"
             )
         self.setStyleSheet(
             frame
@@ -4225,33 +4667,36 @@ class _ToggleSwitch(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        # 先铺满所在行的底色：本控件会整体透明（未 hover 时），缺了这步会露出
-        # 未初始化的黑块（子控件 backing store 不保证有父级内容）。
-        p.setPen(Qt.NoPen)
-        p.setBrush(self._bg)
-        p.drawRect(self.rect())
-        if self._opacity <= 0.0:
-            return
-        p.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        radius = r.height() / 2.0
-        if self._locked:
-            track = self.TRACK_LOCKED
-        elif self._checked:
-            track = self.TRACK_ON_HOVER if self._hover else self.TRACK_ON
-        else:
-            track = self.TRACK_OFF_HOVER if self._hover else self.TRACK_OFF
-        track_c = QColor(track)
-        track_c.setAlphaF(self._opacity)
-        p.setBrush(track_c)
-        p.drawRoundedRect(r, radius, radius)
-        d = r.height() - 2 * self.PAD          # 圆钮直径
-        x0 = r.left() + self.PAD               # 关：靠左
-        x1 = r.right() - self.PAD - d          # 开：靠右
-        knob_c = QColor(self.KNOB)
-        knob_c.setAlphaF(self._opacity)
-        p.setBrush(knob_c)
-        p.drawEllipse(QRectF(x0 + (x1 - x0) * self._t, r.top() + self.PAD, d, d))
+        try:
+            # 先铺满所在行的底色：本控件会整体透明（未 hover 时），缺了这步会露出
+            # 未初始化的黑块（子控件 backing store 不保证有父级内容）。
+            p.setPen(Qt.NoPen)
+            p.setBrush(self._bg)
+            p.drawRect(self.rect())
+            if self._opacity <= 0.0:
+                return
+            p.setRenderHint(QPainter.Antialiasing, True)
+            r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            radius = r.height() / 2.0
+            if self._locked:
+                track = self.TRACK_LOCKED
+            elif self._checked:
+                track = self.TRACK_ON_HOVER if self._hover else self.TRACK_ON
+            else:
+                track = self.TRACK_OFF_HOVER if self._hover else self.TRACK_OFF
+            track_c = QColor(track)
+            track_c.setAlphaF(self._opacity)
+            p.setBrush(track_c)
+            p.drawRoundedRect(r, radius, radius)
+            d = r.height() - 2 * self.PAD          # 圆钮直径
+            x0 = r.left() + self.PAD               # 关：靠左
+            x1 = r.right() - self.PAD - d          # 开：靠右
+            knob_c = QColor(self.KNOB)
+            knob_c.setAlphaF(self._opacity)
+            p.setBrush(knob_c)
+            p.drawEllipse(QRectF(x0 + (x1 - x0) * self._t, r.top() + self.PAD, d, d))
+        finally:
+            p.end()
 
 
 class _PermToggleRow(_HoverRow, QFrame):
@@ -4304,16 +4749,20 @@ class _PermToggleRow(_HoverRow, QFrame):
         r = int(255 + (230 - 255) * t)
         g = int(255 + (241 - 255) * t)
         if self._flat:
+            self._set_surface(QColor(r, g, 255), None, PAGE_CARD_INNER_RADIUS,
+                              round_bottom=self._round_bottom)
             radius = (
-                "border-bottom-left-radius:9px; border-bottom-right-radius:9px;"
+                "border-bottom-left-radius:%dpx; border-bottom-right-radius:%dpx;"
+                % (PAGE_CARD_INNER_RADIUS, PAGE_CARD_INNER_RADIUS)
                 if self._round_bottom else ""
             )
             frame = f"QFrame#permToggleRow{{background:rgb({r},{g},255); border:none; {radius}}}"
             self._btn.set_bg(QColor(r, g, 255))
             self._btn.set_opacity(t)
         else:
+            self._set_surface(QColor("#FFFFFF"), "#CBD5E1", PAGE_CARD_RADIUS)
             frame = ("QFrame#permToggleRow{background:#FFFFFF;"
-                     " border:1px solid #CBD5E1; border-radius:10px;}")
+                     f" border:1px solid #CBD5E1; border-radius:{PAGE_CARD_RADIUS}px;}}")
         self.setStyleSheet(frame + "QFrame#permToggleRow QLabel{background:transparent;}")
 
 class _HeadFrame(QFrame):
@@ -4346,28 +4795,17 @@ class _HeadFrame(QFrame):
     def bg_rgb(self):
         return self._bg.rgb()
 
-    def _arc(self, path, x, y, radius, start, sweep):
-        if radius > 0:
-            path.arcTo(QRectF(x, y, 2 * radius, 2 * radius), start, sweep)
-
     def paintEvent(self, e):
         r = QRectF(self.rect())
         tl = tr = self._r_top
         bl = br = self._r_bottom
-        path = QPainterPath()
-        path.moveTo(r.left() + tl, r.top())
-        path.lineTo(r.right() - tr, r.top())
-        self._arc(path, r.right() - 2 * tr, r.top(), tr, 90, -90)
-        path.lineTo(r.right(), r.bottom() - br)
-        self._arc(path, r.right() - 2 * br, r.bottom() - 2 * br, br, 0, -90)
-        path.lineTo(r.left() + bl, r.bottom())
-        self._arc(path, r.left(), r.bottom() - 2 * bl, bl, 270, -90)
-        path.lineTo(r.left(), r.top() + tl)
-        self._arc(path, r.left(), r.top(), tl, 180, -90)
-        path.closeSubpath()
+        path = continuous_rect_path(r, (tl, tr, br, bl))
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillPath(path, self._bg)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.fillPath(path, self._bg)
+        finally:
+            p.end()
 
 
 class _CollapsibleGroup(QWidget):
@@ -4378,7 +4816,7 @@ class _CollapsibleGroup(QWidget):
     展开时显示**（200ms 淡入淡出）。标题行底色由 `_HeadFrame` 自绘（hover 渐变不能走
     QSS，否则子控件每帧被 polish → 小字看起来在重新渲染）。
 
-    卡片自带 `1px` 边框与 10px 圆角，展开时随高度动画**一起被拉长**，内容行自上而下
+    卡片自带 `1px` 边框与 12px 圆角，展开时随高度动画**一起被拉长**，内容行自上而下
     逐条露出（超出卡片的部分会被裁掉）。默认收起。
 
     标题行（大字 + 小字）**全程贴在卡片上边框**：展开 / 收起时只有边框向下拉长 / 缩短，
@@ -4409,8 +4847,8 @@ class _CollapsibleGroup(QWidget):
     HEAD_ROW_H = 28      # 首行高度 = 添加按钮高度：让「有无添加按钮」的分组标题行等高
     HEAD_MIN_H = 60      # 标题行**最小**高度：小字删掉之后仍保留原来的两行高度（文字垂直居中，卡片 62px）
     TICK_MS = 16
-    RADIUS = 10          # 卡片外框圆角
-    INNER_RADIUS = 9     # 内部色块圆角 = 外框圆角 − 1px 边框
+    RADIUS = PAGE_CARD_RADIUS          # 卡片外框圆角（2026-11-21：10 → 12）
+    INNER_RADIUS = PAGE_CARD_INNER_RADIUS  # 内部色块圆角 = 外框圆角 − 1px 边框（9 → 11）
     CARD_BORDER = 1      # 卡片边框宽度（QSS 值，仅用于高度换算）
 
     toggled = Signal(bool)   # 参数：切换后的「是否收起」
@@ -4425,7 +4863,7 @@ class _CollapsibleGroup(QWidget):
         lay.setSpacing(6)
 
         # 1) 卡片：外框边框随高度动画拉长，内部自上而下是 标题行 → 内容区
-        self._card = QFrame()
+        self._card = SquircleFrame("#FFFFFF", "#CBD5E1", self.RADIUS)
         self._card.setObjectName("permGroupBox")
         self._card.setStyleSheet(
             "QFrame#permGroupBox{background:#FFFFFF; border:1px solid #CBD5E1;"
@@ -4473,18 +4911,18 @@ class _CollapsibleGroup(QWidget):
         self._add_btn = None
         self._add_btn_eff = None
         self._add_anim = None
+        self._live_add_effect = None
         if add_text:
             self._add_btn = QPushButton(add_text)
             self._add_btn.setObjectName("outlineBtn")
             self._add_btn.setCursor(Qt.PointingHandCursor)
             self._add_btn.setFixedHeight(self.HEAD_ROW_H)   # 与首行同高（等高）
             self._add_btn.clicked.connect(lambda _=False: on_add())
+            # ★透明度状态镜像：**不挂到按钮上**。真正的 QGraphicsOpacityEffect 只在
+            #   200ms 淡入 / 淡出期间临时挂载，动画结束就摘掉 —— 否则滚动区滚动时
+            #   effect 的离屏 pixmap 会留在原地，表现为「添加按钮不跟着卡片走」。
             self._add_btn_eff = QGraphicsOpacityEffect(self._add_btn)
             self._add_btn_eff.setOpacity(0.0)   # 默认收起 → 初始全透明
-            self._add_btn.setGraphicsEffect(self._add_btn_eff)
-            self._add_anim = QPropertyAnimation(self._add_btn_eff, b"opacity", self)
-            self._add_anim.setDuration(self.ADD_FADE_MS)
-            self._add_anim.finished.connect(self._on_add_fade_done)
             btns.addWidget(self._add_btn, 0, Qt.AlignVCenter)
         self._chevron = QLabel()
         self._chevron.setFixedSize(14, 14)
@@ -4761,23 +5199,59 @@ class _CollapsibleGroup(QWidget):
 
         用 `QGraphicsOpacityEffect` + `QPropertyAnimation` 做 200ms 淡入淡出；
         免动画（首次构建 / 面板尚未显示）时直接落到终态。
+
+        ★effect **只在动画期间挂载**，结束立刻 `setGraphicsEffect(None)`：常驻 effect 会让
+          滚动区里的按钮在滚动时留下固定残影（2026-12-04 用户报障）。
         """
         if self._add_btn is None:
             return
-        self._add_anim.stop()   # stop 不触发 finished，不会误隐藏
+        self._stop_add_fade()
         if not animate or not self.isVisible():
             self._add_btn_eff.setOpacity(1.0 if visible else 0.0)
             self._add_btn.setVisible(visible)
             return
+        start = self._add_btn_eff.opacity()
         if visible:
             self._add_btn.setVisible(True)
-        self._add_anim.setStartValue(self._add_btn_eff.opacity())
+        live = QGraphicsOpacityEffect(self._add_btn)
+        live.setOpacity(start)
+        self._live_add_effect = live
+        self._add_btn.setGraphicsEffect(live)
+        self._add_anim = QPropertyAnimation(live, b"opacity", self)
+        self._add_anim.setDuration(self.ADD_FADE_MS)
+        self._add_anim.finished.connect(
+            lambda v=1.0 if visible else 0.0: self._finish_add_fade(v)
+        )
+        self._add_anim.setStartValue(start)
         self._add_anim.setEndValue(1.0 if visible else 0.0)
         self._add_anim.start()
 
-    def _on_add_fade_done(self):
-        """淡出结束后把按钮真正隐藏（否则透明按钮仍占位、仍可点击）。"""
-        if self._add_btn is not None and self._collapsed:
+    def _stop_add_fade(self):
+        """停掉在途动画并摘掉临时 effect；把当前透明度记回状态镜像。"""
+        if self._add_anim is not None:
+            self._add_anim.stop()
+            self._add_anim = None
+        if self._add_btn is not None:
+            live = self._live_add_effect
+            if live is not None:
+                self._add_btn_eff.setOpacity(live.opacity())
+                if self._add_btn.graphicsEffect() is live:
+                    self._add_btn.setGraphicsEffect(None)
+            elif self._add_btn.graphicsEffect() is not None:
+                self._add_btn.setGraphicsEffect(None)
+        self._live_add_effect = None
+
+    def _finish_add_fade(self, final_opacity):
+        """动画结束：摘下 effect，记录终值；淡出到 0 时真正隐藏按钮。"""
+        if self._add_btn is None:
+            return
+        self._add_anim = None
+        live = self._live_add_effect
+        if live is not None and self._add_btn.graphicsEffect() is live:
+            self._add_btn.setGraphicsEffect(None)
+        self._live_add_effect = None
+        self._add_btn_eff.setOpacity(final_opacity)
+        if final_opacity <= 0.0:
             self._add_btn.setVisible(False)
 
     # ---- 交互 ----
@@ -4867,6 +5341,9 @@ class PermPanel(_MessagePanel, QWidget):
             p[key] = list(eff.get(key, []))
         p["danger_delay"] = int(eff.get("danger_delay", 30))
         p["custom_apps"] = dict(eff.get("custom_apps") or {})
+        # 从这里开始，空列表就是用户真正的选择（例如删掉最后一个允许目录）。
+        # 没有这个标记时 `tools._pick_list()` 会把空列表当旧配置、回退到内置默认。
+        p["explicit_lists"] = True
         return p
 
     def _commit(self, msg=None, error=False, rebuild=True):
@@ -5326,15 +5803,11 @@ class PermPanel(_MessagePanel, QWidget):
         if not ConfirmDialog.confirm(self, "确定要恢复默认权限设置吗？自定义的目录、软件和禁止词都会被清空。"):
             return
         had_no_uac = bool(self._perms().get("no_uac"))
-        self.cfg["permissions"] = {
-            "allowed_dirs": [],
-            "allowed_apps": [],
-            "allowed_actions": [],
-            "blocked_keywords": [],
-            "danger_delay": 30,
-            "custom_apps": {},
-            "no_uac": [],
-        }
+        from .tools import default_permissions
+        self.cfg["permissions"] = default_permissions()
+        # 恢复默认要写入**真实的默认列表**，不能靠「空列表 ⇒ 默认」的兼容分支；
+        # 否则用户之后清空列表时，权限层又会把默认值填回来。
+        self.cfg["permissions"]["explicit_lists"] = True
         # 自定义软件全清 → 它们的免 UAC 计划任务都成了孤儿，一次性清掉（要一次管理员授权；
         # 取消授权也不影响使用，只是任务还挂在任务计划里，无触发器、不会被自动触发）。
         extra = ""
@@ -5360,9 +5833,8 @@ def _setting_outline_button(text):
     btn.setFixedHeight(28)
     btn.setStyleSheet(
         "QPushButton#outlineBtn{background:transparent; color:#378ADD;"
-        " border:1px solid #378ADD; border-radius:8px; padding:4px 12px; font-size:12px;}"
-        "QPushButton#outlineBtn:hover{background:#E6F1FB;}"
-        "QPushButton#outlineBtn:disabled{color:#94A3B8; border-color:#CBD5E1; background:transparent;}"
+        " border:none; border-radius:8px; padding:4px 12px; font-size:12px;}"
+        "QPushButton#outlineBtn:disabled{color:#94A3B8; background:transparent;}"
     )
     return btn
 
@@ -5371,7 +5843,7 @@ class _SettingRow(_HoverRow, QFrame):
     """设置行基类：左「标题 13px #0C447C + **可选**说明 12px #64748B」，右侧挂控件。
 
     高 58px。**两种形态**：
-    - `flat=False`（默认，独立卡片）：圆角 10px、`1px solid #CBD5E1` 边框（同 4.11 权限行视觉）。
+    - `flat=False`（默认，独立卡片）：圆角 12px、`1px solid #CBD5E1` 边框（同 4.11 权限行视觉）。
     - `flat=True`（合并进 `_SettingGroupCard` 分组卡）：**无边框、无圆角、行间无缝**，
       只给首 / 末行补上与卡片内圆角对齐的圆角（`set_round_top` / `set_round_bottom`）。
 
@@ -5394,7 +5866,7 @@ class _SettingRow(_HoverRow, QFrame):
     """
 
     HOVER_MS = 200        # hover 渐变时长（与全项目 hover 同一档）
-    FLAT_RADIUS = 9       # flat 行贴卡片内侧的圆角（卡片 10px − 1px 边框）
+    FLAT_RADIUS = PAGE_CARD_INNER_RADIUS  # flat 行贴卡片内侧（外框 12 − 1px 边框）
 
     def __init__(self, title, hint, parent=None, flat=False):
         super().__init__(parent)
@@ -5440,6 +5912,9 @@ class _SettingRow(_HoverRow, QFrame):
         b = 255
         self._bg = QColor(r, g, b)
         if self._flat:
+            self._set_surface(self._bg, None, self.FLAT_RADIUS,
+                              round_top=self._round_top,
+                              round_bottom=self._round_bottom)
             radius = ""
             if self._round_top:
                 radius += ("border-top-left-radius:%dpx; border-top-right-radius:%dpx;"
@@ -5450,8 +5925,10 @@ class _SettingRow(_HoverRow, QFrame):
             frame = ("QFrame#settingRow{background:rgb(%d,%d,%d); border:none; %s}"
                      % (r, g, b, radius))
         else:
+            self._set_surface(self._bg, "#CBD5E1", PAGE_CARD_RADIUS)
             frame = ("QFrame#settingRow{background:rgb(%d,%d,%d);"
-                     " border:1px solid #CBD5E1; border-radius:10px;}" % (r, g, b))
+                     " border:1px solid #CBD5E1; border-radius:%dpx;}"
+                     % (r, g, b, PAGE_CARD_RADIUS))
         self.setStyleSheet(
             frame
             + "QFrame#settingRow QLabel{background:transparent;}"
@@ -5637,9 +6114,10 @@ class _SideSwitch(QWidget):
       ★用户括号里那句「与软件窗口顶端切换页面的效果相反」对比的是**形状** —— 顶部导航
       （`_build_left_nav_page`）的选中态**也是**蓝底白字，只是形状是 15px 胶囊。**别照着括号把两档
       颜色翻过来**（design.md §4.13 有记）。
-    ★切换动画 `DURATION`(140ms) OutCubic（与 `_ToggleSwitch` 的圆钮同一档）：蓝底滑块**平移到选中的
-      那一半**，两段文字色用 `_blend_hex` **交叉淡入 / 淡出**（见 design.md §5）。
-    ★**必须自绘**：「同底两段 + 会平移的滑块 + 交叉淡入的文字」QSS 做不出来；而且它所在的行高钉死
+    ★切换动画（2026-11-21 用户口径）：蓝底滑块**前缘先走、后缘后跟**（`_liquid_rect`）—— 移动途中
+      会横向拉长，末帧回到原宽；两段文字不再交叉淡入，而是**按滑块边界实时换色**（先画深字、再把
+      同一段字裁剪到滑块里画白字 ⇒ 一个字可以一半深一半白，见 design.md §5）。
+    ★**必须自绘**：「同底两段 + 会伸缩的滑块 + 按边界换色的文字」QSS 做不出来；而且它所在的行高钉死
       58px，每帧 `setStyleSheet` 会闪（与 `_ToggleSwitch` / `_PresetDot` 同一条理由）。
     """
 
@@ -5649,7 +6127,8 @@ class _SideSwitch(QWidget):
     HEIGHT = 28          # 控件高（与行内其他右侧控件同档）
     PAD = 2              # 滑块与控件内边缘的留白
     RADIUS = 8           # 圆角矩形（与 #outlineBtn 同档）
-    DURATION = 140
+    DURATION = 220       # 拉长 → 收回的完整时长（`_liquid_rect` 驱动）
+    LAG = 0.18           # 后缘滞后比例（与顶部导航同一档）
 
     TRACK = "#FFFFFF"    # 未选中段的底 = 界面底色
     BORDER = "#CBD5E1"
@@ -5662,11 +6141,26 @@ class _SideSwitch(QWidget):
         self.setFixedSize(self.SEG_W * 2 + self.PAD * 2, self.HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self._value = value if value in PET_SIDES else "right"
-        self._t = 0.0 if self._value == "left" else 1.0   # 滑块归一化位置：0=左 1=右
+        self._src = self._knob_rect(self._value)
+        self._dst = QRectF(self._src)
+        self._rect = QRectF(self._src)          # 当前帧的滑块矩形（会拉长 / 平移）
+        self._active = False
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(self.DURATION)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.setEasingCurve(QEasingCurve.Linear)   # 伸缩曲线在 `_liquid_rect` 里
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
         self._anim.valueChanged.connect(self._on_anim)
+        self._anim.finished.connect(self._on_anim_done)
+
+    # ---- 几何 ----
+
+    def _knob_rect(self, value) -> QRectF:
+        r = QRectF(self.rect())
+        x0 = r.left() + self.PAD
+        x1 = r.right() - self.PAD - self.SEG_W
+        x = x0 if value == "left" else x1
+        return QRectF(x, r.top() + self.PAD, self.SEG_W, r.height() - 2 * self.PAD)
 
     # ---- 状态 ----
 
@@ -5676,20 +6170,38 @@ class _SideSwitch(QWidget):
     def set_value(self, value, animate=True):
         """把滑块拨到 `"left"` / `"right"`。★**只动视觉**，不发 `changed`（外部同步用）。"""
         v = value if value in PET_SIDES else "right"
+        target = self._knob_rect(v)
+        if v == self._value and not self._active and self._rect == target:
+            return
         self._value = v
-        target = 0.0 if v == "left" else 1.0
         if not animate:
             self._anim.stop()
-            self._t = target
+            self._active = False
+            self._src = QRectF(target)
+            self._dst = QRectF(target)
+            self._rect = QRectF(target)
+            self.update()
+            return
+        if self._rect == target:
+            self._anim.stop()
+            self._active = False
+            self._src = QRectF(target)
+            self._dst = QRectF(target)
             self.update()
             return
         self._anim.stop()
-        self._anim.setStartValue(self._t)
-        self._anim.setEndValue(target)
+        self._src = QRectF(self._rect)
+        self._dst = QRectF(target)
+        self._active = True
         self._anim.start()
 
     def _on_anim(self, value):
-        self._t = float(value)
+        self._rect = _liquid_rect(self._src, self._dst, float(value), lag=self.LAG)
+        self.update()
+
+    def _on_anim_done(self):
+        self._rect = QRectF(self._dst)
+        self._active = False
         self.update()
 
     # ---- 交互 ----
@@ -5707,26 +6219,34 @@ class _SideSwitch(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(QColor(self.BORDER), 1))
-        p.setBrush(QColor(self.TRACK))
-        p.drawRoundedRect(r, self.RADIUS, self.RADIUS)
-        x0 = r.left() + self.PAD
-        x1 = r.right() - self.PAD - self.SEG_W
-        knob = QRectF(x0 + (x1 - x0) * self._t, r.top() + self.PAD,
-                      self.SEG_W, r.height() - 2 * self.PAD)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(self.ON_BG))
-        p.drawRoundedRect(knob, self.RADIUS - self.PAD, self.RADIUS - self.PAD)
-        f = QFont(self.font())
-        f.setPixelSize(12)
-        p.setFont(f)
-        for i, text in enumerate(("左侧", "右侧")):
-            cell = QRectF(x0 + i * self.SEG_W, r.top(), self.SEG_W, r.height())
-            p.setPen(QColor(_blend_hex(self.OFF_INK, self.ON_INK,
-                                       (1.0 - self._t) if i == 0 else self._t)))
-            p.drawText(cell, Qt.AlignCenter, text)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            r = QRectF(self.rect())
+            draw_continuous_rect(p, r, self.RADIUS, self.TRACK, self.BORDER, 1.0)
+            knob = QRectF(self._rect)
+            draw_continuous_rect(
+                p, knob, self.RADIUS - self.PAD, self.ON_BG, None, 0.0,
+            )
+            f = QFont(self.font())
+            f.setPixelSize(12)
+            p.setFont(f)
+            x0 = r.left() + self.PAD
+            cells = [QRectF(x0 + i * self.SEG_W, r.top(), self.SEG_W, r.height())
+                     for i in range(2)]
+            # 先画未选中态深字，再把同一段字裁剪到滑块里画白字 ⇒ 一个字的左右两半可以
+            # 分别是深 / 白，边界随滑块实时移动（不再做整段交叉淡入）。
+            for cell, text in zip(cells, ("左侧", "右侧")):
+                p.setPen(QColor(self.OFF_INK))
+                p.drawText(cell, Qt.AlignCenter, text)
+            p.save()
+            p.setClipPath(continuous_rect_path(knob, self.RADIUS - self.PAD))
+            p.setPen(QColor(self.ON_INK))
+            for cell, text in zip(cells, ("左侧", "右侧")):
+                p.drawText(cell, Qt.AlignCenter, text)
+            p.restore()
+        finally:
+            p.end()
 
 
 class _SettingSideRow(_SettingRow):
@@ -5922,7 +6442,9 @@ class _SettingVolumeRow(_SettingRow):
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(8)                     # 按钮与音量条之间留 8px
         self._minus = VolumeStepButton(-1)
-        self._slider = VolumeSlider()
+        # 设置页滚轮只滚动页面：停在音量条上滑动不该顺手改音量（2026-10-20）。
+        # 桌宠右键菜单里那条仍用默认的 `wheel_adjust=True`，保留滚轮微调。
+        self._slider = VolumeSlider(wheel_adjust=False)
         self._slider.setFixedSize(self.SLIDER_W, self.SLIDER_H)
         self._plus = VolumeStepButton(+1)
         self._minus.clicked.connect(lambda _=False: self._step(-1))
@@ -5955,32 +6477,42 @@ class _SettingVolumeRow(_SettingRow):
         self._slider.setValue(max(0, min(100, self._slider.value() + sign * self.STEP)))
 
 
-class _SettingGroupCard(QFrame):
+class _SettingGroupCard(SquircleFrame):
     """通用设置的分组卡：把同一小标题下的多行合并进**一张**带边框的卡（2026-10-06 用户口径）。
 
-    - 卡片：白底 + `1px solid #CBD5E1` + 圆角 **10px**（与 4.11 `_CollapsibleGroup` 那张卡同规格）；
+    - 卡片：白底 + `1px solid #CBD5E1` + 圆角 **12px**（与 4.11 `_CollapsibleGroup` 那张卡同规格）；
     - 行：一律以 `flat=True` 建（**无边框、无圆角、行间无缝**），加完行调 `finish()` 给首 / 末行
-      补上与卡片内圆角对齐的 9px 圆角（`_PermRow.set_round_bottom` 同一手法）；
+      补上与卡片内圆角对齐的 11px 圆角（`_PermRow.set_round_bottom` 同一手法）；
+      ★自检弹窗复用本类时显式传 `radius=10`（其 `_CheckRow` 仍是 9px），不属于管理 / 设置页。
     - hover：行底色白 → 淡蓝渐变由 `_SettingRow._apply_bg` 负责，与别的卡片同一条。
 
     用法：`card = _SettingGroupCard(); card.add_row(...); card.finish()`。
     """
 
-    RADIUS = 10
+    RADIUS = PAGE_CARD_RADIUS
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, *, radius=None):
+        _radius = self.RADIUS if radius is None else int(radius)
+        super().__init__("#FFFFFF", "#CBD5E1", _radius, parent=parent)
+        self._radius = _radius
         self.setObjectName("settingGroup")
         self.setStyleSheet(
             "QFrame#settingGroup{background:#FFFFFF; border:1px solid #CBD5E1;"
-            " border-radius:%dpx;}" % self.RADIUS
+            " border-radius:%dpx;}" % self._radius
         )
         self.body_lay = QVBoxLayout(self)
         self.body_lay.setContentsMargins(0, 0, 0, 0)
         self.body_lay.setSpacing(0)      # 行间无缝：相邻两行的 hover 色块正好拼满整张卡
         self._rows = []
 
-    def add_row(self, row):
+    def add_row(self, row, setting_key=None):
+        """把一行挂进卡片；`setting_key` 是它与 `settings_registry` 共用的稳定主键。
+
+        通用设置的每一行都必须带这个主键：语音落地后要靠它找到要同步的控件，
+        完整性测试也会用同一份键双向核对「设置页有的项 / 注册表有的项」。
+        """
+        if setting_key:
+            row.setting_key = str(setting_key)
         self._rows.append(row)
         self.body_lay.addWidget(row)
         return row
@@ -6107,6 +6639,9 @@ class _CheckRow(_HoverRow, QFrame):
         if self._round_bottom:
             radius += ("border-bottom-left-radius:%dpx; border-bottom-right-radius:%dpx;"
                        % (self.FLAT_RADIUS, self.FLAT_RADIUS))
+        self._set_surface(QColor(r, g, b), None, self.FLAT_RADIUS,
+                          round_top=self._round_top,
+                          round_bottom=self._round_bottom)
         self.setStyleSheet(
             "QFrame#checkRow{background:rgb(%d,%d,%d); border:none; %s}" % (r, g, b, radius)
             + "QFrame#checkRow QLabel{background:transparent;}"
@@ -6147,6 +6682,11 @@ class GeneralPanel(_MessagePanel, QWidget):
     """
 
     DOWNLOAD_POLL_MS = 200      # 进度刷新间隔（再快只是白刷，下载本身的粒度比这粗）
+    # ★2026-11-16 用户口径：小标题到它下方卡片仍保持原来的 8px；**不同分组之间**拉大到 30px。
+    #   滚动区本身 spacing=8，所以这里只补差额（`addSpacing` 与相邻项之间只会再叠一次
+    #   布局 spacing，不是两次 —— 实测见 devlog）。
+    SECTION_GAP = 30
+    BODY_SPACING = 8
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
@@ -6154,6 +6694,8 @@ class GeneralPanel(_MessagePanel, QWidget):
         # 主窗口：**构造时就记住** —— 面板会被放进 QStackedWidget，那以后 parent() 就不再是主窗口了。
         # 「重置角色位置」要请主窗口去命令桌宠（桌宠不归设置面板管）。
         self._win = parent
+        # setting_key → 行。语音 / 右键菜单改完设置后，主窗口按这个表只同步对应那一行。
+        self._rows_by_key = {}
         self._dl_timer = QTimer(self)
         self._dl_timer.setInterval(self.DOWNLOAD_POLL_MS)
         self._dl_timer.timeout.connect(self._poll_download)
@@ -6191,6 +6733,17 @@ class GeneralPanel(_MessagePanel, QWidget):
         self._body_lay.addWidget(card)
         return card
 
+    def _section_header(self, name):
+        """通用设置的分组小标题：第一组贴顶，后续组之间补到 `SECTION_GAP`。"""
+        if self._section_count:
+            self._body_lay.addSpacing(self.SECTION_GAP - self.BODY_SPACING)
+        self._section_count += 1
+        _group_header(self._body_lay, name)
+
+    def setting_row(self, key):
+        """按 `settings_registry` 的主键取当前页面里的那一行（没建 / 不存在 ⇒ None）。"""
+        return self._rows_by_key.get(str(key or ""))
+
     def refresh(self):
         """按注册表实际状态重建（配置里的 auto_start 只作缓存）。"""
         from .autostart import is_enabled
@@ -6199,11 +6752,13 @@ class GeneralPanel(_MessagePanel, QWidget):
         self._general()["auto_start"] = actual
 
         _clear_body(self._body_lay)
+        self._rows_by_key = {}
+        self._section_count = 0
 
         # 每个小标题下的行**合并进一张分组卡**（2026-10-06 用户口径）：卡内行间无缝，
         # 鼠标悬停时该行底色白 → 淡蓝渐变（与 API / 权限 / 设定卡同一套变色）。
         # 所有 `hint=""` = 这一行**不要**说明小字（见 `_SettingRow` 文档）。
-        _group_header(self._body_lay, "启动")
+        self._section_header("启动")
         card = self._add_group_card()
         self._autostart_row = card.add_row(_SettingToggleRow(
             "开机自启",
@@ -6211,12 +6766,12 @@ class GeneralPanel(_MessagePanel, QWidget):
             enabled=actual,
             on_toggle=self._toggle_autostart,
             flat=True,
-        ))
+        ), "auto_start")
         card.finish()
 
         # 「语音模型」分组（2026-09-22）：这一行**紧贴**它要锁死的「静音模式」（就在下一个分组），
         # 用户才看得出因果。
-        _group_header(self._body_lay, "语音模型")
+        self._section_header("语音模型")
         card = self._add_group_card()
         self._model_row = card.add_row(_SettingDownloadRow(
             "音色克隆模型下载",
@@ -6225,7 +6780,7 @@ class GeneralPanel(_MessagePanel, QWidget):
             on_download=self._download_model,
             on_uninstall=self._uninstall_model,
             flat=True,
-        ))
+        ), "voice_model_download")
         self._model_dir_row = card.add_row(_SettingPathRow(
             "安装位置",
             hint="",
@@ -6233,10 +6788,10 @@ class GeneralPanel(_MessagePanel, QWidget):
             button_text="更改",
             on_click=self._change_model_dir,
             flat=True,
-        ))
+        ), "voice_model_dir")
         card.finish()
 
-        _group_header(self._body_lay, "模式切换")
+        self._section_header("模式切换")
         card = self._add_group_card()
         self._mute_row = card.add_row(_SettingToggleRow(
             "静音模式",
@@ -6244,18 +6799,7 @@ class GeneralPanel(_MessagePanel, QWidget):
             enabled=bool(self._general().get("mute_mode", False)),
             on_toggle=self._toggle_mute_mode,
             flat=True,
-        ))
-        # 分段回复（2026-10-08，第十七批 `rev61`）：开着 = 允许把一条回复分几次吐出来
-        # （模型侧按换行分段 + 显示层拆成多条气泡 + 音频按段插停顿）。
-        # ★位置是用户点名的「模式切换第 2 条」：静音模式之后、patpat 之前。
-        # ★落盘的偏好（与静音同一套）；关掉 = 完全走改动前的整段路径（含口癖也不拆）。
-        self._split_row = card.add_row(_SettingToggleRow(
-            "分段回复",
-            hint="",
-            enabled=bool(self._general().get("split_reply", False)),
-            on_toggle=self._toggle_split_reply,
-            flat=True,
-        ))
+        ), "mute_mode")
         # patpat 模式（2026-09-20）：左键点贴图摸一下她。与静音模式同一套写法（只同步这一行、
         # 不整页重建），但★**不是同一份记忆**：静音已在 2026-09-29 改成落盘，patpat 仍是纯运行时。
         # **不做素材门禁**：`pet/patpat/` 缺图时也允许打开（用户口径「可直接打开」）。
@@ -6265,10 +6809,10 @@ class GeneralPanel(_MessagePanel, QWidget):
             enabled=bool(self._general().get("patpat_mode", False)),
             on_toggle=self._toggle_patpat_mode,
             flat=True,
-        ))
+        ), "patpat_mode")
         card.finish()
 
-        _group_header(self._body_lay, "关闭行为")
+        self._section_header("关闭行为")
         card = self._add_group_card()
         card.add_row(_SettingChoiceRow(
             "关闭主界面时",
@@ -6277,10 +6821,10 @@ class GeneralPanel(_MessagePanel, QWidget):
             current=self._general().get("close_action", "tray"),
             on_pick=self._set_close_action,
             flat=True,
-        ))
+        ), "close_action")
         card.finish()
 
-        _group_header(self._body_lay, "桌宠调整")
+        self._section_header("桌宠调整")
         # 桌宠固定（2026-09-22）：开着 = 角色贴图**不能被拖动**（只锁「拖」，单击抚摸 / 思考气泡照旧）。
         # ★与静音 / patpat 那两行**不同**：这一项是**落盘的偏好**（用户口径「记住选择」），
         #   所以 `refresh()` 里按 cfg 初始化就行，不用像它们那样每次启动强制回「关」。
@@ -6291,7 +6835,7 @@ class GeneralPanel(_MessagePanel, QWidget):
             enabled=bool(self._general().get("lock_pet", True)),
             on_toggle=self._toggle_pet_lock,
             flat=True,
-        ))
+        ), "lock_pet")
         # 「音量」排在「重置角色位置」之上：常驻设置在前、一次性动作在后。
         self._volume_row = card.add_row(_SettingVolumeRow(
             "音量",
@@ -6299,14 +6843,14 @@ class GeneralPanel(_MessagePanel, QWidget):
             value=float(self.cfg.get("volume", 0.5)),
             on_change=self._set_volume,
             flat=True,
-        ))
+        ), "volume")
         self._reset_pos_row = card.add_row(_SettingActionRow(
             "重置角色位置",
             hint="",
             button_text="重置位置",
             on_click=self._reset_pet_pos,
             flat=True,
-        ))
+        ), "reset_pet_pos")
         # 「角色默认位置」（2026-10-06 第十四批 `rev57`）：★排在**一次性动作之下** —— 先定「默认在
         # 哪一边」，再给一颗「重置位置」立刻回去看效果。★与「桌宠固定」同类：**落盘的偏好**，
         # `refresh()` 里按 cfg 初始化即可（不像静音 / patpat 那样每次启动强制回某个值）。
@@ -6316,26 +6860,32 @@ class GeneralPanel(_MessagePanel, QWidget):
             value=pet_default_side(self.cfg),
             on_pick=self._set_pet_side,
             flat=True,
-        ))
+        ), "pet_default_side")
         card.finish()
 
         # 「帮助」分组（P2，2026-10-02）：三件都是**点一下就走**的一次性动作，所以都用
         # `_SettingActionRow`（右侧一颗蓝色镂空按钮，无状态）。★三行各自弹的卡片都在
         # gui.py 里（首引 / 自检 / 更新），判据在 app/health.py 与 app/update.py。
-        _group_header(self._body_lay, "帮助")
+        self._section_header("帮助")
         card = self._add_group_card()
         card.add_row(_SettingActionRow("使用引导", hint="", button_text="打开引导",
-                                       on_click=self._open_guide, flat=True))
+                                       on_click=self._open_guide, flat=True), "help_guide")
         card.add_row(_SettingActionRow("一键自检", hint="", button_text="开始自检",
-                                       on_click=self._run_self_check, flat=True))
+                                       on_click=self._run_self_check, flat=True), "help_self_check")
         # ★2026-10-06（第十四批 `rev57`）用户口径：这一行**左侧**改叫「版本更新」，右侧动作按钮
         #   仍是「检查更新」—— 左侧说的是**这一栏管什么**，右侧说的是**点一下做什么**。
         card.add_row(_SettingActionRow("版本更新", hint="", button_text="检查更新",
-                                       on_click=self._check_update, flat=True))
+                                       on_click=self._check_update, flat=True), "help_update")
         card.finish()
 
         # 行全部建好之后，再按**模型是否就位**刷新「下载行」与「静音滑块」的锁死状态。
         # 必须放在这里而不是各行新建时：锁死要动 `_mute_row`，它得先存在。
+        self._rows_by_key = {
+            row.setting_key: row
+            for card in self._body.findChildren(_SettingGroupCard)
+            for row in card._rows
+            if getattr(row, "setting_key", "")
+        }
         self._apply_model_state()
         self._body_lay.addStretch(1)
 
@@ -6389,27 +6939,6 @@ class GeneralPanel(_MessagePanel, QWidget):
         self._refresh_health(False)     # 静音开关也影响顶上那条「静音模式」提示
         self._msg("已开启静音模式：回复只输出中文，不再合成语音（已记住，重启后仍是开启）。"
                   if on else "已关闭静音模式：恢复日语语音。（已记住，重启后仍是关闭）")
-
-    def _toggle_split_reply(self):
-        """「分段回复」开关（滑块已经先切了视觉状态，这里只把它落到配置里）。
-
-        与静音模式**同一套写法与同一条记忆规则**：只同步这一行、不整页重建；落盘持久化
-        （用户 2026-10-08 拍板「与静音模式同类」，见方案 §10.2 #15）。
-        ★本开关**只管输出节奏**（分不分次、口癖拆不拆）：关掉就是「完全走改动前的整段路径」，
-          不会动任何人设 / 语音 / 历史口径，所以出问题能一键关。
-        """
-        row = getattr(self, "_split_row", None)
-        if row is None:
-            return
-        if row.is_locked():
-            return
-        on = bool(row.is_enabled())
-        self._general()["split_reply"] = on
-        save_config(self.cfg)
-        self._msg("已开启分段回复：回复可能分成几条依次出现（含桌宠气泡里的口癖）。"
-                  "（已记住，重启后仍是开启）"
-                  if on else
-                  "已关闭分段回复：回复恢复整段一次性显示。（已记住，重启后仍是关闭）")
 
     def _toggle_patpat_mode(self):
         """patpat 模式开关（滑块已经先切了视觉状态，这里只把它落到配置里）。
@@ -6766,6 +7295,246 @@ class GeneralPanel(_MessagePanel, QWidget):
 
 # ========== 聊天气泡 ==========
 
+# ---- 聊天区角色文字的逐字水墨动画（2026-11-21）----
+
+INK_STAGGER_MS = 30       # 相邻两个字开始显影的间隔（2026-12-04 四改）
+INK_FOCUS_MS = 150        # 单个字从高斯模糊到完全清晰的对焦时长（同上）
+INK_BLUR_RADIUS = 4.0     # 高斯模糊半径（像素）
+INK_TICK_MS = 16          # 动画刷新节拍
+INK_HALO_ALPHA = 0.82     # 晕染层最高不透明度
+INK_HALO_SPREAD = 2.5     # 晕染层初始外扩（像素）
+
+
+def _ink_total_ms(count: int) -> int:
+    """`count` 个可见字全部完成对焦所需的总时长。"""
+    count = max(0, int(count))
+    return 0 if count == 0 else (count - 1) * INK_STAGGER_MS + INK_FOCUS_MS
+
+
+def _ink_layers_at(index: int, elapsed_ms: float) -> tuple[float, float, float]:
+    """第 `index` 个可见字的 (晕染层不透明度, 清晰层不透明度, 晕染外扩量)。
+
+    每个字独立从 0 开始；清晰层用 cubic-out 快速对焦，晕染层在开头短暂增强、
+    随后随清晰层出现而衰减 —— 视觉上就是「先散开、再瞬间收紧」。
+    """
+    start = max(0, int(index)) * INK_STAGGER_MS
+    q = (float(elapsed_ms) - start) / INK_FOCUS_MS
+    if q <= 0.0:
+        return 0.0, 0.0, INK_HALO_SPREAD
+    if q >= 1.0:
+        return 0.0, 1.0, 0.0
+    sharp = 1.0 - (1.0 - q) ** 3.0
+    halo = INK_HALO_ALPHA * min(1.0, q / 0.18) * (1.0 - q) ** 2
+    return halo, sharp, INK_HALO_SPREAD * (1.0 - q)
+
+
+class _InkLabel(QLabel):
+    """聊天气泡里的文字标签：静止时走 QLabel 原生绘制，首次出现时逐字水墨显影。
+
+    ★只有**聊天页当前可见、窗口在前台且用户仍跟随最新消息时**新增的角色回复会开启
+      （`ink=True`）；用户消息、思考提示、切页重建的历史消息、隐藏 / 其他页期间产生的
+      消息，以及事后才滚动进视口的旧消息都保持原生即时绘制。
+    ★动画时钟在控件创建时启动，不等第一次 `paintEvent`：否则气泡先建好、几秒后才第一次
+      被绘制时，会把早已过去的实时输出补播成一轮完整水墨动画。
+    ★清晰文字仍用 `QPainter.drawText()` 矢量绘制；晕染层是按字预生成的
+      `QGraphicsBlurEffect` 高斯模糊位图，缓存后逐帧只做淡出 / 外扩，避免每帧重算模糊。
+    """
+
+    PAD = 2
+
+    def __init__(self, text="", parent=None, *, ink=False):
+        super().__init__(text, parent)
+        # QLabel 默认 indent=-1 会按字体产生隐式缩进；自绘从 contentsRect 左缘开始，
+        # 不归零的话动画结束切回原生绘制时会整段向右跳几像素。
+        self.setIndent(0)
+        self._ink_enabled = bool(ink)
+        self._ink_done = not self._ink_enabled
+        self._ink_clock = QElapsedTimer()
+        self._ink_layout_key = None
+        self._ink_glyphs = []
+        self._ink_art_cache = {}
+        self._ink_timer = QTimer(self)
+        self._ink_timer.setTimerType(Qt.PreciseTimer)
+        self._ink_timer.setInterval(INK_TICK_MS)
+        self._ink_timer.timeout.connect(self._ink_tick)
+        if self._ink_enabled:
+            self._ink_clock.start()
+
+    @property
+    def ink_enabled(self) -> bool:
+        return self._ink_enabled
+
+    @property
+    def ink_done(self) -> bool:
+        return self._ink_done
+
+    def finish_ink(self) -> None:
+        """立即结束显影（截图 / 测试可跳过等待）。"""
+        if not self._ink_enabled:
+            return
+        self._ink_timer.stop()
+        self._ink_done = True
+        self.update()
+
+    def _ink_tick(self) -> None:
+        if not self._ink_enabled or self._ink_done:
+            self._ink_timer.stop()
+            return
+        total = _ink_total_ms(len(self._ink_glyphs))
+        if self._ink_clock.elapsed() >= total:
+            self.finish_ink()
+        else:
+            self.update()
+
+    def _ink_layout(self):
+        """按 QLabel 当前内容区宽度排一遍文字，返回每个非空白字的绘制数据。"""
+        text = self.text()
+        cr = self.contentsRect()
+        key = (text, cr.width(), self.font().toString())
+        if key == self._ink_layout_key:
+            return self._ink_glyphs
+        self._ink_layout_key = key
+        self._ink_glyphs = []
+        if not text or cr.width() <= 0:
+            return self._ink_glyphs
+
+        layout = QTextLayout(text, self.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        line_top = 0.0
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(float(cr.width()))
+            line_x = float(line.x())
+            line_h = float(line.height())
+            ascent = float(line.ascent())
+            descent = float(line.descent())
+            # QTextLine 的行框比字身略高。QLabel 原生绘制会把字身在行框里居中；
+            # 自绘也按同一基线放，结束后切回原生绘制才不会向下跳 1px。
+            baseline = ascent + (line_h - ascent - descent) / 2.0
+            line.setPosition(QPointF(line_x, line_top))
+            start = int(line.textStart())
+            end = start + int(line.textLength())
+            for i in range(start, end):
+                ch = text[i]
+                if ch.isspace():
+                    continue
+                x_raw = line.cursorToX(i)
+                x1_raw = line.cursorToX(i + 1)
+                x0 = float(x_raw[0] if isinstance(x_raw, tuple) else x_raw)
+                x1 = float(x1_raw[0] if isinstance(x1_raw, tuple) else x1_raw)
+                self._ink_glyphs.append({
+                    "ch": ch,
+                    "x": line_x + x0,
+                    "adv": max(1.0, x1 - x0),
+                    "y": line_top,
+                    "h": line_h,
+                    "baseline": baseline,
+                    "order": len(self._ink_glyphs),
+                })
+            line_top += line_h
+        layout.endLayout()
+        return self._ink_glyphs
+
+    def _ink_art(self, glyph):
+        """返回 (`晕染后的 QImage`, `模糊外扩像素`)，按字形 / 颜色 / 字号缓存。"""
+        color = self.palette().color(self.foregroundRole())
+        key = (
+            glyph["ch"], round(glyph["adv"], 3), round(glyph["h"], 3),
+            round(glyph["baseline"], 3), self.font().toString(), color.name(),
+        )
+        cached = self._ink_art_cache.get(key)
+        if cached is not None:
+            return cached
+
+        pad = self.PAD
+        w = max(1, int(math.ceil(glyph["adv"]))) + pad * 2
+        h = max(1, int(math.ceil(glyph["h"]))) + pad * 2
+        crisp = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+        crisp.fill(Qt.transparent)
+        painter = QPainter(crisp)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setFont(self.font())
+        painter.setPen(color)
+        painter.drawText(QPointF(float(pad), float(pad) + glyph["baseline"]), glyph["ch"])
+        painter.end()
+
+        blur_pad = int(math.ceil(INK_BLUR_RADIUS))
+        bw = w + blur_pad * 2
+        bh = h + blur_pad * 2
+        scene = QGraphicsScene()
+        scene.setSceneRect(0.0, 0.0, float(bw), float(bh))
+        item = scene.addPixmap(QPixmap.fromImage(crisp))
+        item.setPos(float(blur_pad), float(blur_pad))
+        effect = QGraphicsBlurEffect()
+        effect.setBlurRadius(INK_BLUR_RADIUS)
+        effect.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
+        item.setGraphicsEffect(effect)
+        blurred = QImage(bw, bh, QImage.Format_ARGB32_Premultiplied)
+        blurred.fill(Qt.transparent)
+        painter = QPainter(blurred)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        scene.render(painter, QRectF(0.0, 0.0, float(bw), float(bh)),
+                     QRectF(0.0, 0.0, float(bw), float(bh)))
+        painter.end()
+        cached = (blurred, blur_pad)
+        self._ink_art_cache[key] = cached
+        return cached
+
+    def _paint_ink(self, elapsed_ms: float) -> None:
+        glyphs = self._ink_glyphs
+        if not glyphs:
+            return
+        cr = self.contentsRect()
+        color = self.palette().color(self.foregroundRole())
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
+            painter.setFont(self.font())
+            painter.setPen(color)
+            for glyph in glyphs:
+                halo, sharp, spread = _ink_layers_at(glyph["order"], elapsed_ms)
+                if halo <= 0.0 and sharp <= 0.0:
+                    continue
+                x = float(cr.left()) + glyph["x"]
+                y = float(cr.top()) + glyph["y"]
+                if halo > 0.0:
+                    image, blur_pad = self._ink_art(glyph)
+                    painter.setOpacity(halo)
+                    painter.drawImage(
+                        QRectF(x - self.PAD - blur_pad - spread,
+                               y - self.PAD - blur_pad - spread,
+                               image.width() + spread * 2.0,
+                               image.height() + spread * 2.0),
+                        image,
+                    )
+                if sharp > 0.0:
+                    painter.setOpacity(sharp)
+                    painter.drawText(QPointF(x, y + glyph["baseline"]), glyph["ch"])
+        finally:
+            painter.end()
+
+    def paintEvent(self, event):
+        if (not self._ink_enabled or self._ink_done
+                or self.textFormat() == Qt.RichText or not self.text()):
+            super().paintEvent(event)
+            return
+        self._ink_layout()
+        now = float(self._ink_clock.elapsed())
+        if now >= _ink_total_ms(len(self._ink_glyphs)):
+            self.finish_ink()
+            super().paintEvent(event)
+            return
+        if not self._ink_timer.isActive():
+            self._ink_timer.start()
+        self._paint_ink(now)
+
+
 class _Bubble(QWidget):
     """聊天气泡：纯圆角文本框（无尾巴）。
 
@@ -6779,12 +7548,13 @@ class _Bubble(QWidget):
     RADIUS = 12             # 圆角半径
     FALLBACK_MAX_W = 400    # 聊天区宽度未知时的兜底上限
 
-    def __init__(self, text, role, parent=None, dim=False, max_width=None):
+    def __init__(self, text, role, parent=None, dim=False, max_width=None, ink=False):
         super().__init__(parent)
         self._role = role  # "assistant"(左) 或 "user"(右)
         self._max_w = int(max_width) if max_width else self.FALLBACK_MAX_W
         self._fit_w = 0     # 已钉下的实际宽度（0 = 还没钉过）
-        self._lbl = QLabel(text)
+        self._lbl = _InkLabel(text, ink=bool(ink))
+        self._lbl.setTextFormat(Qt.PlainText)
         self._lbl.setWordWrap(True)
         self._lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
@@ -6807,9 +7577,7 @@ class _Bubble(QWidget):
         w = self.width()
         h = self.height()
         body = QRectF(0, 0, w, h)
-        p.setPen(Qt.NoPen)  # 无边框线
-        p.setBrush(self._body)
-        p.drawRoundedRect(body, self.RADIUS, self.RADIUS)
+        draw_continuous_rect(p, body, self.RADIUS, self._body, None, 0.0)
         p.end()
         super().paintEvent(event)  # 画子 QLabel 文字
 
@@ -6960,7 +7728,8 @@ class ChatView(QWidget):
             self._avatar_cache[role_key] = _load_avatar(role_key, self.AVATAR_W)
         return self._avatar_cache[role_key]
 
-    def add_bubble(self, role: str, name: str, text: str, role_key: str = "") -> "_Bubble":
+    def add_bubble(self, role: str, name: str, text: str, role_key: str = "",
+                   ink=False) -> "_Bubble":
         """role: 'user'(右) 或 'assistant'(左)；返回气泡控件。
 
         ★这是**单条**行的入口（用户消息 / 系统消息 / 独立一条的角色消息）。一条回复
@@ -6971,13 +7740,13 @@ class ChatView(QWidget):
         row.setSpacing(self.AVATAR_GAP)  # 头像与气泡间留空隙
         if role == "assistant":
             row.addWidget(self._avatar_label(role_key), 0, Qt.AlignTop)
-            bubble = _Bubble(text, role="assistant")
+            bubble = _Bubble(text, role="assistant", ink=ink)
             self._fit_bubble(bubble)   # 定宽后再进布局，第一遍 layout 就是对的
             row.addWidget(bubble, 0, Qt.AlignTop)
             row.addStretch(1)  # 右侧占满，气泡紧贴文字
         else:
             row.addStretch(1)  # 左侧占满，气泡靠右
-            bubble = _Bubble(text, role="user")
+            bubble = _Bubble(text, role="user", ink=ink)
             self._fit_bubble(bubble)
             row.addWidget(bubble, 0, Qt.AlignTop)
         # 插入到 stretch 之上
@@ -7016,8 +7785,13 @@ class ChatView(QWidget):
             )
         return self._line_pad_cache
 
-    def begin_reply_group(self, role_key: str, name: str, text: str) -> "_Bubble":
-        """建出**一条角色回复**的组（第 1 段，恒带头像），返回第 1 段的气泡。"""
+    def begin_reply_group(self, role_key: str, name: str, text: str, *,
+                          ink=False) -> "_Bubble":
+        """建出**一条角色回复**的组（第 1 段，恒带头像），返回第 1 段的气泡。
+
+        ★`ink` 默认关闭，必须由实时可见路径显式 opt-in；不要按 `role == "assistant"`
+          自动开启，否则隐藏窗口 / 其他页期间创建的气泡会在事后第一次绘制时补播动画。
+        """
         self._reply_group = None
         col = QVBoxLayout()
         # 组内行的**竖直**外边距被清零了（见 `_seg_line_holder`），所以首尾各补一个
@@ -7025,12 +7799,12 @@ class ChatView(QWidget):
         _pad_v = self._line_pad()[1]
         col.setContentsMargins(0, _pad_v, 0, _pad_v)
         col.setSpacing(0)          # 组内间距**全部**由 `_add_seg_to_col` 显式给（6 / 14）
-        bubble = self._add_seg_to_col(col, role_key, text, first=True)
+        bubble = self._add_seg_to_col(col, role_key, text, first=True, ink=ink)
         self._append_row(self._wrap(col))
         self._reply_group = {"col": col, "role_key": role_key}
         return bubble
 
-    def add_segment(self, role_key: str, name: str, text: str):
+    def add_segment(self, role_key: str, name: str, text: str, *, ink=False):
         """分次输出：把**下一段**并进当前这条回复的组里（组不在 ⇒ 退化成另起一组）。
 
         带不带头像、间距多少，全由 `split_reply.segment_avatar` 这一个纯函数说了算 ——
@@ -7040,8 +7814,8 @@ class ChatView(QWidget):
             return None
         group = self._reply_group
         if group is None:
-            return self.begin_reply_group(role_key, name, text)
-        return self._add_seg_to_col(group["col"], role_key, text, first=False)
+            return self.begin_reply_group(role_key, name, text, ink=ink)
+        return self._add_seg_to_col(group["col"], role_key, text, first=False, ink=ink)
 
     def _seg_line_holder(self, line: QHBoxLayout) -> QWidget:
         """把组内一行的 HBox 装进透明容器，并把**竖直**外边距清 0。
@@ -7065,7 +7839,8 @@ class ChatView(QWidget):
         """
         return self.ROW_GAP + 2 * self._line_pad()[1]
 
-    def _add_seg_to_col(self, col, role_key: str, text: str, *, first: bool) -> "_Bubble":
+    def _add_seg_to_col(self, col, role_key: str, text: str, *, first: bool,
+                        ink: bool = False) -> "_Bubble":
         """组内加**一行**：`[头像或等宽占位][gap][气泡][stretch]`，并补上它上面的间距。
 
         间距：带头像的那一行 = `_avatar_row_gap()`（= 现有的行间距 32），其余 `GROUP_GAP`(6)。
@@ -7083,8 +7858,12 @@ class ChatView(QWidget):
             # ★占位要含 `AVATAR_GAP`：Qt **不会**在显式 `addSpacing` 与下一项之间再加
             #   layout spacing（实测：只占 `AVATAR_W` ⇒ 气泡跑到 45，比带头像那行少 10px）。
             line.addSpacing(self.AVATAR_W + self.AVATAR_GAP)
-        bubble = _Bubble(text, role="assistant")
+        bubble = _Bubble(text, role="assistant", ink=ink)
         self._fit_bubble(bubble)            # 定宽后再进布局，第一遍 layout 就是对的
+        if avatar:
+            # 头像 36px 比单行气泡（约 35px）高；不补齐的话，多出的 1px 会留在
+            # 气泡下沿，下一段的 6px 间距被量成 7px（Rebuild 时字体/换行一变就复现）。
+            bubble.setMinimumHeight(self.AVATAR_W)
         line.addWidget(bubble, 0, Qt.AlignTop)
         line.addStretch(1)                  # 右侧占满，气泡紧贴文字
         col.addWidget(self._seg_line_holder(line), 0, Qt.AlignLeft)
@@ -7167,6 +7946,11 @@ class ChatView(QWidget):
         w.setLayout(layout)
         w.setStyleSheet("background:transparent;")
         return w
+
+    @property
+    def follows_latest(self) -> bool:
+        """用户是否仍停在最新消息附近（粘底）；向上翻看旧消息时为 False。"""
+        return self._sticky_bottom
 
     def _on_scroll_value_changed(self, value):
         # 用户滚轮/拖动滚动时实时更新粘底状态：靠近底部则粘底，向上离开则不粘底
@@ -7307,7 +8091,7 @@ class ApiFormDialog(_CardDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = QFrame()
+        card = SquircleFrame("#FFFFFF", "#E6F1FB", 16.0)
         card.setObjectName("confirmCard")
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(24, 24, 24, 20)
@@ -8023,19 +8807,12 @@ class MainWindow(QWidget):
             panel.start_download(confirm=False)
 
     def notify_permission_denied(self):
-        """权限被拒 ⇒ 在聊天区出一条**可点**的灰字（点「去添加」跳权限管理）。
+        """兼容旧调用点：聊天区灰字提示已全部下线（2026-12-04）。
 
-        ★这是用户点三要的「出路」：以前只有角色把 `[权限拦截] …` 复述一遍，
-          技术词漏出来、却**不告诉老师去哪加白名单**。
-        ★★**不进聊天记录**：它是一次性的界面指路（重启后那条链接也没了），
-          写进历史只会在下次启动时变成一句没有链接的干巴巴的灰字。
-        ★返回那条 `QLabel`（测试要拿它发 `linkActivated` 验"点了真能跳"）。
+        权限被拒时仍由角色把 `PERMISSION_DENIED_HINT` 用人话复述；这里不再额外写一条
+        带「去添加」链接的系统灰字。保留空方法只为让 `main.py` 的旧调用点不必改线。
         """
-        return self._chat_view.add_system(
-            "这条指令被权限设置挡住了。",
-            link_text="去添加",
-            on_link=lambda: self.open_health_target(health.PAGE_PERMISSIONS),
-        )
+        return None
 
     def _build_divider(self):
         """左栏与右栏之间的分界：向右 3px 渐变阴影。"""
@@ -8053,10 +8830,12 @@ class MainWindow(QWidget):
         h.addWidget(self._title_label)
 
         # 中间导航栏：聊天 / 管理 / 设置（PCL 风格胶囊按钮）
-        self._nav_chat_btn = QPushButton("聊天")
-        self._nav_manage_btn = QPushButton("管理")
-        self._nav_settings_btn = QPushButton("设置")
+        # ★2026-11-21：按钮只画文字；白底胶囊由 `_NavGroup` 统一画（会伸缩 / 平移 / 弹动）
+        self._nav_chat_btn = _NavButton("聊天")
+        self._nav_manage_btn = _NavButton("管理")
+        self._nav_settings_btn = _NavButton("设置")
         for btn in (self._nav_chat_btn, self._nav_manage_btn, self._nav_settings_btn):
+            btn.setObjectName("navBtn")
             btn.setFixedSize(72, 32)
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
@@ -8064,24 +8843,19 @@ class MainWindow(QWidget):
         self._nav_chat_btn.clicked.connect(lambda: self._select_nav(0))
         self._nav_manage_btn.clicked.connect(lambda: self._select_nav(1))
         self._nav_settings_btn.clicked.connect(lambda: self._select_nav(2))
-        # PCL 风格导航按钮：未选中蓝底白字、hover 略亮蓝；选中白底蓝字+边框
+        # 字体仍走 QSS（`_NavButton.paintEvent` 读 `self.font()`）；文字颜色由自绘控制
         nav_qss = (
-            "QPushButton{background:transparent; color:#FFFFFF; border:1px solid transparent; "
+            "QPushButton{background:transparent; color:#FFFFFF; border:none; "
             "border-radius:16px; font-size:13px; font-weight:bold;}"
-            "QPushButton:hover{background:#378ADD;}"
-            "QPushButton:checked{background:#FFFFFF; color:#378ADD; border:1px solid #FFFFFF;}"
+            "QPushButton:hover{color:#FFFFFF;}"
+            "QPushButton:checked{color:#378ADD;}"
         )
         self._nav_chat_btn.setStyleSheet(nav_qss)
         self._nav_manage_btn.setStyleSheet(nav_qss)
         self._nav_settings_btn.setStyleSheet(nav_qss)
-        # nav 容器（_Segment，sizeHint=0，stretch=1 均分；内部 stretch 让按钮组居中）
-        nav_w = _Segment()
-        nav_lay = QHBoxLayout(nav_w); nav_lay.setContentsMargins(0, 0, 0, 0); nav_lay.setSpacing(8)
-        nav_lay.addStretch(1)
-        nav_lay.addWidget(self._nav_chat_btn)
-        nav_lay.addWidget(self._nav_manage_btn)
-        nav_lay.addWidget(self._nav_settings_btn)
-        nav_lay.addStretch(1)
+        # nav 容器：三颗按钮 + 同一颗在它们之间移动的白色胶囊
+        nav_w = _NavGroup((self._nav_chat_btn, self._nav_manage_btn, self._nav_settings_btn))
+        self._nav_group = nav_w
 
         # 右侧窗口控制按钮
         self._min_btn = QPushButton()
@@ -8171,18 +8945,23 @@ class MainWindow(QWidget):
         return self._right_stack.currentIndex() == self.PAGE_CHAT
 
     def is_chat_visible(self) -> bool:
-        """聊天区**用户现在真的看得到**吗：窗口显示着、没最小化、而且停在聊天页。
+        """聊天区**用户现在真的看得到**吗：窗口显示着、没最小化、停在聊天页，**且是前台窗口**。
 
         最小化到任务栏时 `isVisible()` 仍是 True，但聊天区谁都看不见 —— 桌宠气泡的出现条件里
         必须把这一档算进去（否则「最小化着聊天页」时她的回复既没字也没气泡）。
+        `打开 XXX` / `搜索 XXX` 会把软件 / 浏览器带到前台；主窗口仍开着但已被盖住，
+        这时聊天区同样不可见，必须让桌宠气泡接管。
         """
-        return self.isVisible() and not self.isMinimized() and self.is_chat_page()
+        return (self.isVisible() and not self.isMinimized() and self.is_chat_page()
+                and self.isActiveWindow())
 
     def changeEvent(self, event):
-        """窗口**最小化 / 还原**也要重判一次桌宠气泡 —— 换页会发通知，窗口状态变化同样会。"""
+        """窗口**最小化 / 还原 / 前后台切换**都要重判一次桌宠气泡。"""
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange:
             self._notify_page_change()
+        elif event.type() == QEvent.ActivationChange:
+            self._notify_bubble_visibility()
 
     def set_page_change_cb(self, cb):
         """设置「右栏换页后」的通知（main.py 注入，用来重判桌宠气泡）。"""
@@ -8197,6 +8976,10 @@ class MainWindow(QWidget):
           否则它一直写着旧结论，比不显示还误导。
         """
         self.refresh_health(recompute_facts=False)
+        self._notify_bubble_visibility()
+
+    def _notify_bubble_visibility(self):
+        """只通知「聊天区是否可见」这一个结论（激活变化不需要重算提示区）。"""
         if self._page_change_cb is not None:
             self._page_change_cb()
 
@@ -8245,13 +9028,22 @@ class MainWindow(QWidget):
             return self.LEFT_MODE_MANAGE
         return self.LEFT_MODE_ROLE
 
-    def _update_nav_state(self, current_index=None):
-        """根据右栏当前页面，同步顶部三个导航按钮的选中态。"""
+    def _update_nav_state(self, current_index=None, animate=True):
+        """根据右栏当前页面，同步顶部三个导航按钮的选中态与滑动胶囊。"""
         if current_index is None:
             current_index = self._right_stack.currentIndex()
         self._nav_chat_btn.setChecked(current_index == self.PAGE_CHAT)
         self._nav_manage_btn.setChecked(self._is_manage_page(current_index))
         self._nav_settings_btn.setChecked(self._is_settings_page(current_index))
+        if current_index == self.PAGE_CHAT:
+            nav_index = 0
+        elif self._is_manage_page(current_index):
+            nav_index = 1
+        else:
+            nav_index = 2
+        group = getattr(self, "_nav_group", None)
+        if group is not None:
+            group.set_index(nav_index, animate=animate)
 
     def _show_settings_page(self, index):
         """切到设置区某个页面（index 为右栏页索引，>=SETTINGS_BASE）。"""
@@ -8308,12 +9100,14 @@ class MainWindow(QWidget):
 
         # 危险操作倒计时提示（胶囊，默认隐藏）：挂在左栏底部而非角色页内，
         # 这样切到管理 / 设置区时倒计时依然可见，不会漏掉关机前的取消时机。
-        self._notice_label = QLabel("")
+        self._notice_label = SquircleLabel(
+            "", fill="#FAEEDA", border="#FAC775", radius=10.0,
+        )
         self._notice_label.setWordWrap(True)
         self._notice_label.setMaximumWidth(self.LEFT_WIDTH - 32)
         self._notice_label.setStyleSheet(
-            "color:#854F0B; background:#FAEEDA; border:1px solid #FAC775;"
-            " border-radius:10px; padding:4px 10px; font-size:12px;"
+            "color:#854F0B; background:transparent;"
+            " padding:4px 10px; font-size:12px;"
         )
         self._notice_label.setAlignment(Qt.AlignCenter)
         self._notice_label.setVisible(False)
@@ -8374,9 +9168,9 @@ class MainWindow(QWidget):
         v.addWidget(self._name_label, 0, Qt.AlignHCenter)
 
         # 状态标签（胶囊）
-        self._status_label = QLabel("待机")
+        self._status_label = SquircleLabel("待机", fill="#E6F1FB", radius=10.0)
         self._status_label.setStyleSheet(
-            "color:#185FA5; background:#E6F1FB; border-radius:10px; padding:4px 12px; font-size:12px;"
+            "color:#185FA5; background:transparent; padding:4px 12px; font-size:12px;"
         )
         self._status_label.setAlignment(Qt.AlignCenter)
         v.addWidget(self._status_label, 0, Qt.AlignHCenter)
@@ -8443,14 +9237,15 @@ class MainWindow(QWidget):
         btns = []
         for page_index, name in items:
             btn = QPushButton(name)
+            btn.setObjectName("leftNavBtn")
             btn.setFixedHeight(40)
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setStyleSheet(
                 "QPushButton{background:transparent; color:#0C447C; border:1px solid transparent;"
                 " border-radius:15px; font-size:13px;}"
-                "QPushButton:hover{background:#E6F1FB;}"
-                "QPushButton:checked{background:#378ADD; color:#FFFFFF; font-weight:bold;}"
+                "QPushButton:hover{color:#0C447C;}"
+                "QPushButton:checked{color:#FFFFFF; font-weight:bold;}"
             )
             btn.clicked.connect(lambda _=False, idx=page_index: on_pick(idx))
             row = QHBoxLayout()
@@ -8666,9 +9461,8 @@ class MainWindow(QWidget):
         QTimer.singleShot(0, animate_combo)
         # 灰色默认头像
         self._set_avatar_default()
-        # 右侧切换到空聊天界面（清空）
+        # 右侧切换到空聊天界面（清空）。不再落「请选择要切换的角色」灰字。
         self._chat_view.clear()
-        self._chat_view.add_system("请选择要切换的角色")
         # 只显示下拉框，不自动弹出下拉列表（用户手动点击下拉框再选择）
 
     def _on_switch_combo_activated(self, idx):
@@ -8790,10 +9584,10 @@ class MainWindow(QWidget):
             # 同步左栏管理导航的选中态（同上，先被 _set_left_mode 清空）
             self._sync_manage_nav(index)
         if self._right_stack.currentIndex() == index:
-            self._update_nav_state(index)
+            self._update_nav_state(index, animate=animate)
             return
         # 同步顶部导航栏选中态（聊天=0；管理=1/2；设置=3 起）
-        self._update_nav_state(index)
+        self._update_nav_state(index, animate=animate)
         target = self._right_stack.widget(index)
         if not animate:
             self._right_stack.setCurrentIndex(index)
@@ -8859,9 +9653,8 @@ class MainWindow(QWidget):
         )
 
     def _apply_rounded_corners(self):
-        """给窗口设置圆角遮罩（无边框窗口默认是方角）。"""
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), 16, 16)
+        """给窗口设置连续曲率遮罩（无边框窗口默认是方角）。"""
+        path = continuous_rect_path(QRectF(self.rect()), 16.0)
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def resizeEvent(self, event):
@@ -8955,23 +9748,45 @@ class MainWindow(QWidget):
             return None
         return getattr(panel, attr, None)
 
+    def sync_setting(self, key: str, value) -> None:
+        """按 `settings_registry` 的主键同步通用设置里的**那一行**。
+
+        语音、右键菜单、设置页自身都可能改同一个值；这里不区分入口，也不整页重建，
+        只按行的**类型**调用它已有的同步接口。新增普通设置只要在
+        `settings_registry.py` 与 `GeneralPanel` 里使用同一个 `setting_key`，这条同步自动生效。
+        """
+        panel = self._settings_panels.get("general")
+        if panel is None or not hasattr(panel, "setting_row"):
+            return
+        row = panel.setting_row(key)
+        if row is None:
+            return
+        if isinstance(row, _SettingToggleRow):
+            row.set_enabled(bool(value), animate=True)
+        elif isinstance(row, _SettingChoiceRow):
+            row.set_current(value, animate=True)
+        elif isinstance(row, _SettingVolumeRow):
+            row.set_value(float(value), notify=False)
+        elif isinstance(row, _SettingSideRow):
+            row.set_value(value, animate=True)
+        elif hasattr(row, "set_value"):
+            row.set_value(value)
+
     def sync_mute_mode(self, on: bool) -> None:
         """语音开关切了静音模式后，把通用设置里那一行的**滑块**同步过来。
 
         **只同步这一行、不整页重建** —— 与设置页里点滑块的处理一致（重建会打断
         正在进行的动画，也可能销毁别处正在用的控件）。面板若还没建好就跳过。
         """
-        row = self._general_setting_row("_mute_row")
-        if row is not None:
-            row.set_enabled(bool(on), animate=True)
+        self.sync_setting("mute_mode", bool(on))
 
     def append_log(self, text: str):
-        """兼容旧接口：作为系统提示显示。"""
-        self._chat_view.add_system(text)
+        """兼容旧接口：聊天区系统灰字已全部下线（2026-12-04），这里只吞掉文本。"""
 
     def add_assistant_message(self, role_key: str, name: str, text: str):
         """AI 回复气泡（角色头像 + 气泡，靠左）。**整条**一次性给出，并落进聊天记录。"""
-        self._chat_view.begin_reply_group(role_key, name, text)
+        self._chat_view.begin_reply_group(
+            role_key, name, text, ink=self._live_ink_enabled())
         self._save_chat_message(role_key, "assistant", text)
 
     # ---- 回复气泡：**一次性**出现（文字与声音同刻）----
@@ -8984,9 +9799,14 @@ class MainWindow(QWidget):
         """这条回复在界面上要显示成几条（**与历史重建共用同一个纯函数**）。"""
         return display_segments(self.cfg, text)
 
+    def _live_ink_enabled(self) -> bool:
+        """实时回复是否播逐字水墨：聊天区确实可见，且用户没翻离最新消息。"""
+        return self.is_chat_visible() and self._chat_view.follows_latest
+
     def begin_assistant_message(self, role_key: str, name: str, text: str):
         """建出这条回复的**组**（第 1 段恒带头像）。分次时后面几段用 `add_assistant_segment`。"""
-        self._chat_view.begin_reply_group(role_key, name, text)
+        self._chat_view.begin_reply_group(
+            role_key, name, text, ink=self._live_ink_enabled())
 
     def add_assistant_segment(self, role_key: str, name: str, text: str):
         """分次输出：再冒一个同属这一轮的气泡（**只画，不落历史** —— 历史只存一条）。
@@ -8995,7 +9815,8 @@ class MainWindow(QWidget):
         （第 1 段与短句带头像、其余段等宽占位对齐、组内 6px）—— 这里只负责转交。
         """
         if (text or "").strip():
-            self._chat_view.add_segment(role_key, name, text)
+            self._chat_view.add_segment(
+                role_key, name, text, ink=self._live_ink_enabled())
 
     def finish_assistant_message(self, role_key: str, text: str):
         """回复结束：把最终中文落进聊天记录。"""
@@ -9008,6 +9829,25 @@ class MainWindow(QWidget):
         self._save_chat_message(self._current_role_key, "user", text)
 
     def add_system_message(self, text: str):
+        """兼容旧调用点：普通系统灰字不再显示、也不写聊天记录（2026-12-04）。
+
+        开关反馈、语音/API 错误、危险操作结果、唤醒提示等一律不占聊天区；
+        桌宠贴图上方的状态提示走 `pet.set_state_toast` / `flash_toast`，不受影响。
+        启动时就绪信息改走 `add_startup_status`。
+        """
+
+    def add_startup_status(self, text: str):
+        """启动状态灰字：只接受 `STARTUP_STATUS_TEXTS` 里的两条，并写入聊天记录。
+
+        这样「关着窗口时初始化完成」也能在下次打开聊天页时看到，但不会把其他
+        系统反馈重新带回界面。
+        """
+        text = str(text or "").strip()
+        if text not in STARTUP_STATUS_TEXTS:
+            return
+        hist = self._chat_history.get(self._current_role_key, [])
+        if any(m.get("role") == "system" and m.get("text") == text for m in hist):
+            return
         self._chat_view.add_system(text)
         self._save_chat_message(self._current_role_key, "system", text)
 
@@ -9077,9 +9917,7 @@ class MainWindow(QWidget):
 
         与 `sync_mute_mode` 同一套写法：**只同步这一行、不整页重建**。面板若还没建好就跳过。
         """
-        row = self._general_setting_row("_patpat_row")
-        if row is not None:
-            row.set_enabled(bool(on), animate=True)
+        self.sync_setting("patpat_mode", bool(on))
 
     def set_pet_lock_cb(self, cb):
         """设置「桌宠固定被切换」的通知（通用设置里那个滑块）。
@@ -9100,9 +9938,7 @@ class MainWindow(QWidget):
 
         与 `sync_patpat_mode` 同一套写法：**只同步这一行、不整页重建**。面板若还没建好就跳过。
         """
-        row = self._general_setting_row("_lock_row")
-        if row is not None:
-            row.set_enabled(bool(on), animate=True)
+        self.sync_setting("lock_pet", bool(on))
 
     def set_volume_cb(self, cb):
         """设置「通用设置 → 音量」改动后的回调（main.py 注入）。
@@ -9124,9 +9960,7 @@ class MainWindow(QWidget):
         与 `sync_mute_mode` 同一套写法：不整页重建 —— 重建会打断正在进行的动画，
         也可能销毁别处正在用的控件。`notify=False` 保证不会回环。
         """
-        row = self._general_setting_row("_volume_row")
-        if row is not None:
-            row.set_value(float(value), notify=False)
+        self.sync_setting("volume", float(value))
 
     def set_pet_side_cb(self, cb):
         """设置「角色默认位置被切换」的通知（通用设置里那颗两段式切换件，2026-10-06 `rev57`）。
@@ -9148,9 +9982,7 @@ class MainWindow(QWidget):
           「以后右键菜单 / 语音也能改侧别」留的**同一个出口** —— 真接上第二条入口时，那一行必须
           跟着动，别再各写一份同步。
         """
-        row = self._general_setting_row("_side_row")
-        if row is not None:
-            row.set_value(str(side), animate=True)
+        self.sync_setting("pet_default_side", str(side))
 
     def close_action(self):
         """关闭主界面时的行为：tray=最小化到托盘，quit=关闭软件。"""
@@ -9183,7 +10015,6 @@ class MainWindow(QWidget):
         self._chat_view.clear()
         hist = self._chat_history.get(self._current_role_key, [])
         if not hist:
-            self._chat_view.add_system("还没聊天记录，唤醒角色开始对话吧～")
             return
         for m in hist:
             if m["role"] == "assistant":
@@ -9195,12 +10026,14 @@ class MainWindow(QWidget):
                 _name = role.get("name", "")
                 for i, seg in enumerate(display_segments(self.cfg, m["text"])):
                     if i == 0:
-                        self._chat_view.begin_reply_group(self._current_role_key, _name, seg)
+                        self._chat_view.begin_reply_group(
+                            self._current_role_key, _name, seg, ink=False)
                     else:
-                        self._chat_view.add_segment(self._current_role_key, _name, seg)
+                        self._chat_view.add_segment(
+                            self._current_role_key, _name, seg, ink=False)
             elif m["role"] == "user":
-                self._chat_view.add_bubble("user", "你", m["text"])
-            else:
+                self._chat_view.add_bubble("user", "你", m["text"], ink=False)
+            elif m["text"] in STARTUP_STATUS_TEXTS:
                 self._chat_view.add_system(m["text"])
 
     def mark_quitting(self):

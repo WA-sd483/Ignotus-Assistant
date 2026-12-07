@@ -437,6 +437,7 @@ def shoot_chat_reply():
         "今天天气不错，很适合出门走走。不过午后可能有阵雨，记得带把伞。",
         role_key=key,
     )
+    bubble._lbl.finish_ink()   # 文档图要完整文字，不等逐字显影
     settle(500)
     path = OUT_DIR / "chat-reply.png"
     win.grab().save(str(path))

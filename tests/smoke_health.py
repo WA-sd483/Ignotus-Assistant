@@ -550,18 +550,10 @@ _app.processEvents()
 win.open_nav_page(0)                      # 先回聊天页
 _app.processEvents()
 _hint = win.notify_permission_denied()
-check("★权限被拒 ⇒ 出一条**带链接**的灰字（正文 + 可点的「去添加」）",
-      _hint is not None and "去添加" in _hint.text() and "href" in _hint.text(),
-      _hint.text() if _hint is not None else "None")
-_hint.linkActivated.emit("#go")
-_app.processEvents()
-check("★★点「去添加」真的跳到权限管理页",
-      win._right_stack.currentIndex() == win._settings_index["permissions"],
-      str(win._right_stack.currentIndex()))
-win.open_nav_page(0)
-_app.processEvents()
+check("★权限被拒不再往聊天区写灰色链接（2026-12-04 起系统灰字全部下线）",
+      _hint is None)
 
-# ---- 首次引导卡（★第十二批 rev55：正文三段 + 每项右侧镂空「去设置」+ 右下只留「稍后再说」）----
+# ---- 首次引导卡（正文 = 前言 + 两条；每项右侧镂空「去设置」；右下按钮随完成度改名）----
 def _guide_texts(dlg):
     """卡里所有 QLabel 的文字（断言文案用）。"""
     return [l.text() for l in dlg.findChildren(QLabel)]
@@ -593,15 +585,19 @@ def _guide_go_btn(dlg, title):
 _items = health.guide_items(_cfg_real)
 _calls = []
 _d1 = FirstRunDialog(win, _items, on_target=lambda p, e=None: _calls.append((p, e)))
+_d1.show()
+_app.processEvents()
 check("首引卡：宽 360（design.md 4.5 常规档）", _d1.width() == 360)
 check("首引卡：两条（API / 白名单）", len(_items) == 2)
 check("★首引卡**标题不变**（用户口径「标题不变」）",
       "欢迎使用 Ignotus Assistant" in _guide_texts(_d1), str(_guide_texts(_d1)))
 check("★正文前言逐字：「软件本体已安装，需进行配置才能正常使用：」",
       "软件本体已安装，需进行配置才能正常使用：" in _guide_texts(_d1), str(_guide_texts(_d1)))
-check("★★结束语「显示✓则为配置完成。」—— 那个 ✓ 与两项前缀**同一个**（同字形 + #1E8E3E 加粗）",
-      any("则为配置完成。" in t and "✓" in t and "#1E8E3E" in t for t in _guide_texts(_d1)),
+check("★★结束语「显示✓则为配置完成。」已删除（正文只留前言与两条）",
+      not any("则为配置完成" in t for t in _guide_texts(_d1)),
       str(_guide_texts(_d1)))
+check("★删除结束语后高度随内容收紧（没有给已删文字留空）",
+      _d1.height() == _d1.sizeHint().height(), f"{_d1.height()} / {_d1.sizeHint().height()}")
 _go_btns = [b for b in _d1.findChildren(QPushButton) if b.text() == "去设置"]
 check("★★每项右侧一颗「去设置」，共两颗；且是**镂空**（objectName=outlineBtn + 透明底 + 蓝边）",
       len(_go_btns) == 2 and all(b.objectName() == "outlineBtn" for b in _go_btns)
@@ -614,6 +610,26 @@ check("★★卡片右下**只剩**「稍后再说」一颗（原来那颗 prima
       and all(b.objectName() == "cancelBtn" for b in _bottom),
       str([(b.text(), b.objectName()) for b in _bottom]))
 _d1.close()
+
+_ok_items = [
+    health.Check("api", "API 配置", health.LEVEL_OK, "已配置。", ""),
+    health.Check("whitelist", "权限白名单", health.LEVEL_OK, "已允许 1 个目录。", ""),
+]
+_d_done = FirstRunDialog(win, _ok_items, on_target=lambda p, e=None: None)
+_d_done.show()
+_app.processEvents()
+_bottom_done = [b for b in _d_done.findChildren(QPushButton) if b.objectName() != "outlineBtn"]
+check("★★两项均完成时，右下按钮文字改为「关闭」",
+      [b.text() for b in _bottom_done] == ["关闭"],
+      str([(b.text(), b.objectName()) for b in _bottom_done]))
+check("★「关闭」按钮尺寸保持 88×34",
+      bool(_bottom_done) and _bottom_done[0].size().width() == 88
+      and _bottom_done[0].size().height() == 34,
+      str([(b.width(), b.height()) for b in _bottom_done]))
+check("★全部完成时高度仍按内容自适应（不额外留空）",
+      _d_done.height() == _d_done.sizeHint().height(),
+      f"{_d_done.height()} / {_d_done.sizeHint().height()}")
+_d_done.close()
 
 _d1b = FirstRunDialog.show_guide(win, _items, on_target=lambda p, e=None: None)
 check("★★show_guide 是**非阻塞**的（open() 而不是 exec()）—— exec 会在 main() 里嵌模态循环，"
@@ -757,6 +773,9 @@ check("★★六条并进**一张** `_SettingGroupCard`（不再是六个 #prese
       len(_cards) == 1 and len(_cards[0]._rows) == 6 and not _boxes,
       "cards=%d rows=%d boxes=%d" % (len(_cards), len(_cards[0]._rows) if _cards else -1,
                                     len(_boxes)))
+check("自检弹窗卡片保留调整前的 10px 外框（不随管理 / 设置页放大）",
+      _cards[0]._radius == 10 and "border-radius:10px" in _cards[0].styleSheet(),
+      str((_cards[0]._radius, _cards[0].styleSheet())))
 check("★★每行都是 `_HoverRow`（hover 白 → #E6F1FB、200ms，与通用设置那批行**同一条**）",
       all(isinstance(r, gui._HoverRow) for r in _d2._rows)
       and gui._CheckRow.HOVER_MS == 200
@@ -798,7 +817,8 @@ _d3._finish_reveal()        # 直接落到终态（免等 1.2s）
 check("★★收尾：每条都到定案色、停圈、**按钮放回可用**（忘了放回去这张卡就点不动了）",
       all(r.reveal() == 1.0 for r in _d3._rows)
       and not _d3._recheck_btn.is_spinning() and _d3._recheck_btn.isEnabled()
-      and not _d3._recheck_btn.styleSheet()
+      and "padding-left" not in _d3._recheck_btn.styleSheet()
+      and "#94A3B8" not in _d3._recheck_btn.styleSheet()
       and gui._HL_COLORS["ok"] in _d3._rows[0]._name.styleSheet(),
       "spin=%r en=%r ss=%r" % (_d3._recheck_btn.is_spinning(),
                                _d3._recheck_btn.isEnabled(),
@@ -1121,13 +1141,11 @@ check("★★show_startup_notices 排在 `_apply_model_gate()` **之后**"
 # ---- 权限给出路（点三）----
 _npd = _class_func(_gui_tree, "MainWindow", "notify_permission_denied")
 _npd_cn = _called(_npd) if _npd is not None else set()
-check("★notify_permission_denied 走 add_system 的**带链接**那一支（link_text / on_link）",
-      _npd is not None and "add_system" in _npd_cn
-      and {"link_text", "on_link"} <= {k.arg for c in ast.walk(_npd)
-                                       if isinstance(c, ast.Call) for k in c.keywords},
+check("★notify_permission_denied 已不再调用 add_system（保留空方法兼容 main.py）",
+      _npd is not None and "add_system" not in _npd_cn,
       str(sorted(_npd_cn)))
-check("★提示文案里有「去添加」三个字（就是用户点三要求的那个链接文字）",
-      "去添加" in _const_strs(_npd) if _npd is not None else False)
+check("★旧的「去添加」链接文案已删除",
+      "去添加" not in _const_strs(_npd) if _npd is not None else False)
 
 _hint_calls = [n.lineno for n in ast.walk(_main_tree)
                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
@@ -1416,6 +1434,36 @@ _tray = [n.args[0].value for n in ast.walk(_main_tree)
          and isinstance(n.args[0], ast.Constant)]
 check("托盘菜单里有「使用引导 / 一键自检 / 检查更新」三项",
       {"使用引导", "一键自检", "检查更新"} <= set(_tray), str(_tray))
+
+# ---- ★rev73：托盘菜单的功能与浅色样式 ----
+_tray_calls = {}
+for _n in ast.walk(_main_tree):
+    if (isinstance(_n, ast.Call) and isinstance(_n.func, ast.Attribute)
+            and _n.func.attr == "addAction" and _n.args
+            and isinstance(_n.args[0], ast.Constant)):
+        _tray_calls[_n.args[0].value] = _n
+_act_home = _tray_calls.get("打开主界面")
+_act_set = _tray_calls.get("设置")
+_act_quit = _tray_calls.get("退出")
+check("★托盘「打开主界面」= 聊天界面（与桌宠菜单「主界面」同一条路：open_pet_nav(0)）",
+      _act_home is not None and len(_act_home.args) > 1
+      and "open_pet_nav(0)" in ast.unparse(_act_home.args[1]),
+      ast.unparse(_act_home.args[1]) if _act_home is not None and len(_act_home.args) > 1 else "缺项")
+check("★托盘在「退出」上方新增「设置」（= 通用设置：open_pet_nav(2)；行号必须更小）",
+      _act_set is not None and _act_quit is not None and len(_act_set.args) > 1
+      and "open_pet_nav(2)" in ast.unparse(_act_set.args[1])
+      and _act_set.lineno < _act_quit.lineno,
+      f"set={getattr(_act_set, 'lineno', None)} quit={getattr(_act_quit, 'lineno', None)}")
+_tray_qss = ""
+for _n in ast.walk(_main_tree):
+    if (isinstance(_n, ast.Call) and isinstance(_n.func, ast.Attribute)
+            and _n.func.attr == "setStyleSheet" and isinstance(_n.func.value, ast.Name)
+            and _n.func.value.id == "tray_menu" and _n.args
+            and isinstance(_n.args[0], ast.Constant)):
+        _tray_qss = _n.args[0].value
+check("★★托盘菜单**钉死浅色**（白底 / 浅蓝选中 / 正文色 / 深蓝选中字 / 禁用灰 —— 不跟随系统深色模式）",
+      all(c in _tray_qss for c in ("#FFFFFF", "#E6F1FB", "#334155", "#0C447C", "#94A3B8")),
+      _tray_qss[:240])
 
 _gp_ref = _class_func(_gui_tree, "GeneralPanel", "refresh")
 _act_labels = [n.args[0].value for n in ast.walk(_gp_ref)

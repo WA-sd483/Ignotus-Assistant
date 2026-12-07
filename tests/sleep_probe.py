@@ -7,7 +7,8 @@
     SLEEP_PROBE_OUT   结果 JSON 的写出路径（必填）
     SLEEP_PROBE_MODE  "stream"   = 走流式主路径（`chat_stream`）
                       "fallback" = 走非流式回退路径（`chat_stream` 报 truncated → `chat_once`）
-                      "rewake"   = ★「醒着时再喊一次唤醒词」（2026-09-27 修的「反复被唤醒」）
+                      "rewake"   = ★第一句已可见后，再喊一次唤醒词（正常交流）
+                      "rewake_early" = ★首唤招呼还没可见时，再喊一次唤醒词（必须被忽略）
 
 三条路径要分别验的原因（很关键）：
   - 流式路径：`go_idle` 能把在途流水线 `cancel()` 掉，`on_finished` 根本不会发 →
@@ -42,7 +43,7 @@ MODE = os.environ.get("SLEEP_PROBE_MODE", "stream")
 #   `listening["active"]` 是 False；不模拟它，「醒着再喊唤醒词」这条路走不到。
 #   ★其它模式**必须保持 0**：`stream`/`fallback` 两条路径的脚本是按毫秒卡着写的
 #   （「休息吧」要落在说话态还没结束的时候），多一秒延迟会把它们的时序全改掉。
-AI_DELAY = 1.0 if MODE == "rewake" else 0.0
+AI_DELAY = 1.0 if MODE in ("rewake", "rewake_early") else 0.0
 
 
 def _stub(name, **attrs):
@@ -90,14 +91,15 @@ _stub(
 from app import ai as aimod  # noqa: E402
 from app import autostart  # noqa: E402
 
-# 回复文本刻意开短：静音态时长 = max(1.2s, 0.22×字数) → 日语 3 字 ⇒ 恒为下限 1.2s，
-# 让脚本节奏短而确定（探针只需保证「睡下」发生在 silent_hold 还没走完的时候）。
-REPLY_ZH = "老师好呀！爱丽丝在的哦。"
+# 回复文本刻意开短且**保持一句话**：2026-12-04 起分段回复固定开启，两句会被拆成两个气泡、
+# 分次期间 `_split_speaking()` 会按既有口径拦住「休息吧」；本探针只验睡眠，故用单句。
+REPLY_ZH = "老师好呀，爱丽丝在的哦。"
 REPLY_JA = "はい！"
 
 
 def _fake_chat_stream(api, persona, history, user_text, action_result=None,
-                      on_event=None, zh_only=False, split_reply=False):
+                      on_event=None, zh_only=False, split_reply=False,
+                      should_stop=None, ja_retry_limit=None):
     CALLS["stream"] += 1
     # ★`rewake` 模式：先把「想」这一步拖住 —— 这 1 秒里 `listening["active"]` 是 False，
     #   正是「醒着但不在聆听」那个窗口（脚本要在这个窗口里再喊一次唤醒词）。
@@ -237,17 +239,25 @@ class _ScriptedApp(QApplication):
 
     def exec(self):
         loop = QEventLoop()
-        if MODE == "rewake":
-            # ★「醒着时再喊一次唤醒词」：第一次唤醒 → 主动打招呼；趁她还在「想」
-            #   （`ai_delay` 撑开的那个窗口、`listening["active"]` 仍是 False）**再喊一次**。
-            #   期望：**不再唤醒**（「已唤醒」只出现 1 次），第二次被当成一句普通的话 →
-            #   多一条用户消息 + 多一条回复。改之前这里会 wake_msgs=2 且 user 还是 0。
-            QTimer.singleShot(150, lambda: _feed("爱丽丝"))        # 第一次唤醒（只有名字）
+        if MODE == "rewake_early":
+            # ★首次招呼尚未可见：重复纯唤醒词必须被吞掉（不写用户消息、不再开一轮）。
+            QTimer.singleShot(150, lambda: _feed("爱丽丝"))
             QTimer.singleShot(500, lambda: _snap("after_first_wake"))
-            QTimer.singleShot(600, lambda: _feed("爱丽丝"))        # ★窗口内再喊一次
+            QTimer.singleShot(600, lambda: _feed("爱丽丝"))
             QTimer.singleShot(900, lambda: _snap("after_second_wake"))
             QTimer.singleShot(2600, lambda: _snap("settled"))
             QTimer.singleShot(2900, loop.quit)
+            loop.exec()
+            return 0
+        if MODE == "rewake":
+            # ★第一句已经可见后，再喊一次唤醒词：这是 2026-09-27 拍板的「正常交流」，
+            #   不能被新的首唤去重误伤。第一次招呼在 ~1.15s 完成并上屏，这里等到 1.6s。
+            QTimer.singleShot(150, lambda: _feed("爱丽丝"))        # 第一次唤醒（只有名字）
+            QTimer.singleShot(500, lambda: _snap("after_first_wake"))
+            QTimer.singleShot(1600, lambda: _feed("爱丽丝"))       # 第一句已可见
+            QTimer.singleShot(1900, lambda: _snap("after_second_wake"))
+            QTimer.singleShot(3400, lambda: _snap("settled"))
+            QTimer.singleShot(3700, loop.quit)
             loop.exec()
             return 0
         QTimer.singleShot(150, lambda: _feed("爱丽丝你好"))    # 唤醒 + 指令 → 静音回复

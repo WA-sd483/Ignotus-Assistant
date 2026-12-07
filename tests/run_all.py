@@ -29,7 +29,7 @@ CHILD_ENV = dict(os.environ, PYTHONIOENCODING="utf-8",
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
-SUITES = ["smoke_settings", "smoke_permissions", "smoke_api", "smoke_tts",
+SUITES = ["smoke_foundation", "smoke_asr_router", "smoke_commands", "smoke_settings", "smoke_permissions", "smoke_api", "smoke_tts",
           "smoke_autostart", "smoke_pipeline", "smoke_pet", "smoke_sleep",
           "reply_probe", "smoke_health"]
 

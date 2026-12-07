@@ -7,6 +7,8 @@ import re
 
 from openai import OpenAI
 
+from .web_guard import normalize_base_url
+
 # 默认端点统一在 config.py 里定义（DeepSeek：模型名 deepseek-flash）
 from .config import DEFAULT_BASE_URL, DEFAULT_MODEL  # noqa: E402
 from .logging_setup import get_logger  # noqa: E402
@@ -17,6 +19,11 @@ LOG = get_logger("ai")
 # 兼容旧引用
 BASE_URL = DEFAULT_BASE_URL
 MODEL = DEFAULT_MODEL
+
+# 网络请求上限：SDK 自己的默认超时很长，后台线程一旦碰上黑洞代理会长期占着一轮回复。
+# 60s 足够普通闲聊；流式生成的总时长另由“是否还在吐字”决定，读超时只针对无数据。
+API_TIMEOUT = 60.0
+API_MAX_RETRIES = 1
 # 「日语不合规时补请求几次」（`rev65`）：加上最初那次流式，**共三次输出**。
 # ★为什么是 2：用户口径 —— 「最多重新输出两次（共三次），三次都失败后再采用不出声 +
 #   界面提示」。实现在 `chat_stream` 收尾（`_JA_RETRY_LIMIT`）。
@@ -352,10 +359,16 @@ def resolve_endpoint(api) -> tuple[str, str, str]:
     """
     if isinstance(api, dict):
         key = str(api.get("api_key", "") or "")
-        base = str(api.get("base_url", "") or "").strip() or DEFAULT_BASE_URL
+        base = normalize_base_url(api.get("base_url", ""), DEFAULT_BASE_URL)
         model = str(api.get("model", "") or "").strip() or DEFAULT_MODEL
         return key, base, model
     return str(api or ""), DEFAULT_BASE_URL, DEFAULT_MODEL
+
+
+def _make_client(api_key: str, base_url: str) -> OpenAI:
+    """统一构造 SDK 客户端，把超时 / 重试次数收在一处。"""
+    return OpenAI(api_key=api_key, base_url=base_url,
+                  timeout=API_TIMEOUT, max_retries=API_MAX_RETRIES)
 
 
 def _thinking_disabled_kwargs(base_url: str) -> dict:
@@ -490,7 +503,7 @@ _SPLIT_REPLY_HINT = (
 
 def _build_messages(persona: str, history: list[dict], user_text: str,
                     action_result: str | None = None, zh_only: bool = False,
-                    split_reply: bool = False) -> list[dict]:
+                    split_reply: bool = True) -> list[dict]:
     """组装 messages（流式 / 非流式共用，避免两条路径的提示词走偏）。
 
     注意：调用方（`main.py::_ask_ai`）**已经把本轮用户消息塞进 `history`** 了
@@ -498,7 +511,7 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
     否则模型会看到同一句话出现两遍，白烧 token 还可能带偏语气。
 
     `zh_only=True`（静音模式）会在用户消息**之前**追加一条 system，要求本轮只出中文。
-    `split_reply=True`（「分段回复」开关开着）再追加一条 system，告诉模型**可以**用换行
+    `split_reply=True`（2026-12-04 起固定开启）再追加一条 system，告诉模型**可以**用换行
     把这一轮分成 1~3 段（分不分、分几段由模型自己判断，见 `_SPLIT_REPLY_HINT`）。
     """
     hist = list(history)
@@ -519,7 +532,7 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
 
 def chat_once(api, persona: str, history: list[dict], user_text: str,
               action_result: str | None = None, zh_only: bool = False,
-              split_reply: bool = False) -> dict:
+              split_reply: bool = True) -> dict:
     """单次对话，返回 {"zh": 中文, "ja": 日语}。
 
     api 可以是 API 配置 dict（推荐，可指定接口地址与模型）或 api_key 字符串。
@@ -533,7 +546,7 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
     本函数作为它的**回退**保留（带"被截断 / 缺日语"的重试保障）。
     """
     api_key, base_url, model = resolve_endpoint(api)
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = _make_client(api_key, base_url)
     extra = _thinking_disabled_kwargs(base_url)
     messages = _build_messages(persona, history, user_text, action_result,
                                zh_only=zh_only, split_reply=split_reply)
@@ -602,7 +615,8 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
 
 def chat_stream(api, persona: str, history: list[dict], user_text: str,
                 action_result: str | None = None, on_event=None,
-                zh_only: bool = False, split_reply: bool = False) -> dict:
+                zh_only: bool = False, split_reply: bool = True,
+                should_stop=None, ja_retry_limit: int | None = None) -> dict:
     """**流式**对话：边生成边把结果交出去，返回 {"zh","ja"}（与 chat_once 一致）。
 
     人设要求「日语在前」，所以**日语段会先吐完** —— 分界符一出现日语就完整了，
@@ -627,9 +641,13 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
 
     返回值比 `chat_once` 多一个 `"truncated"`：为 `True` 表示被 `max_tokens` 截断
     （此时**不会**发 `done`）—— 调用方据此决定要不要在"尚未出声"的前提下回退重试。
+
+    `ja_retry_limit`：收尾时「缺日语 ⇒ 补请求」的次数上限。`None` 保持既有口径
+    （`_JA_RETRY_LIMIT`）；首唤醒招呼传 `0` —— 那一轮宁可只显示中文，也不能为了补日语
+    在没有任何可见文字时串行追加请求（2026-10-21 首唤醒长时间无响应的主因之一）。
     """
     api_key, base_url, model = resolve_endpoint(api)
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = _make_client(api_key, base_url)
     extra = _thinking_disabled_kwargs(base_url)
     # ★流式必须额外要 `include_usage`，否则整条流一帧 `usage` 都没有（见 `_usage_kwargs`）。
     extra.update(_usage_kwargs(base_url))
@@ -645,6 +663,15 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
             # 回调（往 TTS 流水线喂句子 / 发跨线程信号）出错不能把生成线程带崩，
             # 否则整条回复都会丢，用户看到的是"AI 没回复"。
             pass
+
+    def stop_requested():
+        """取消 / 立即执行 / 新指令时，调用方会用 should_stop 把这条流掐掉。"""
+        if should_stop is None:
+            return False
+        try:
+            return bool(should_stop())
+        except Exception:  # noqa: BLE001
+            return False
 
     raw = ""
     ja_sent = False    # 日语整段是否已送出（只送一次）
@@ -677,6 +704,13 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
     finish = None
     usage_total = None
     for chunk in stream:
+        # 取消 / 立即执行 / 新指令：立刻关流，别再继续生成和补请求。
+        if stop_requested():
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return {"zh": "", "ja": "", "truncated": True}
         # 带 `include_usage` 时，最后一帧 `choices` 是空的、只挂 `usage`；
         # ★先取用量再取 choice —— 那一帧进不了下面，漏取就整轮都不记。
         got = _usage_of(chunk)
@@ -715,8 +749,18 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
     #   别在这里再写第二份重试逻辑）。`chat_once` 出错（网络 / 额度）就**继续下一次**，
     #   绝不把已经拿到的中文丢掉。
     #   ★静音模式（`zh_only`）本来就只要中文 ⇒ 不补（否则白烧 API，与 `chat_once` 口径一致）。
-    if not ja_sent and not zh_only and zh:
-        for attempt in range(_JA_RETRY_LIMIT):
+    ja_retries = (_JA_RETRY_LIMIT if ja_retry_limit is None
+                  else max(0, int(ja_retry_limit)))
+    if not ja_sent and not zh_only and zh and ja_retries <= 0:
+        LOG.warning("首唤醒招呼跳过补日语（ja_retry_limit=0）⇒ 先显示中文：%r",
+                    (zh or "")[:40])
+        ja = ""
+    elif not ja_sent and not zh_only and zh:
+        if stop_requested():
+            return {"zh": zh, "ja": "", "truncated": False}
+        for attempt in range(ja_retries):
+            if stop_requested():
+                return {"zh": zh, "ja": "", "truncated": False}
             try:
                 retried = chat_once(api, persona, history, user_text,
                                     action_result=action_result, split_reply=split_reply)
@@ -734,8 +778,12 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
                 emit("ja", ja)
                 break
         else:
-            LOG.warning("三次输出都没有合规日语 ⇒ 本轮不出声（只显示中文）：%r",
-                        (zh or "")[:40])
+            if ja_retries == _JA_RETRY_LIMIT:
+                LOG.warning("三次输出都没有合规日语 ⇒ 本轮不出声（只显示中文）：%r",
+                            (zh or "")[:40])
+            else:
+                LOG.warning("%d 次输出都没有合规日语 ⇒ 本轮不出声（只显示中文）：%r",
+                            ja_retries + 1, (zh or "")[:40])
             ja = ""
     emit("done", {"zh": zh, "ja": ja})
     return {"zh": zh, "ja": ja, "truncated": False}
