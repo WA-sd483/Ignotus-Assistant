@@ -102,43 +102,131 @@ MUTE_LOCKED_HINT = (
     "（不要说自己没听清，也不要提程序、系统、权限这类内部说法。）"
 )
 
-# 「没听清」改为角色台词（中文, 日语）：不经过 AI、不消耗 token，但走同一条角色回复 / 语音流水线。
+# 「没听清」的角色台词池（中文, 日语）。
+# ★2026-12-07（用户口径）：这里只作为**没有 API / 模型不可用**时的兜底；
+#   有 API 时统一交给模型按当前人设组织回答（见 `_reply_not_heard`），
+#   不再让每次都用同一句话。池里放多条，即使离线也尽量不重复。
 # ★爱丽丝不使用「邦邦卡邦」：人设限定它只用于接到任务或获得物品，听不清不是新任务。
 NOT_HEARD_REPLY = {
     "command": {
         "alice": (
-            "那个……爱丽丝没听清，老师能再说一遍吗？",
-            "あの……アリスはよく聞こえなかったの。先生、もう一度言ってくれる？",
+            (
+                "那个……爱丽丝没听清，老师能再说一遍吗？",
+                "あの……アリスはよく聞こえなかったの。先生、もう一度言ってくれる？",
+            ),
+            (
+                "唔……爱丽丝好像听漏了，老师再说一次好不好？",
+                "うーん……アリス、聞き逃しちゃったみたい。先生、もう一回言ってくれる？",
+            ),
+            (
+                "老师，爱丽丝刚才没抓住重点……可以再说一遍吗？",
+                "先生、アリスさっき大事なところを聞き取れなかったの……もう一度お願いしてもいい？",
+            ),
         ),
         "ellen": (
-            "哈啊……没听清，再说一遍。",
-            "ふぁ……よく聞こえなかった。もう一回言って。",
+            (
+                "哈啊……没听清，再说一遍。",
+                "ふぁ……よく聞こえなかった。もう一回言って。",
+            ),
+            (
+                "哈啊……刚才那句没听明白，再说清楚点。",
+                "ふぁ……今の、よく分からなかった。もう少しはっきり言って。",
+            ),
+            (
+                "……没听清。再说一次。",
+                "……聞こえなかった。もう一回。",
+            ),
         ),
     },
     "action": {
         "alice": (
-            "那个……爱丽丝没听清老师要打开什么，能再说一遍吗？",
-            "あの……先生が何を開きたいのか、アリスはよく聞こえなかったの。もう一度言ってくれる？",
+            (
+                "那个……爱丽丝没听清老师要打开什么，能再说一遍吗？",
+                "あの……先生が何を開きたいのか、アリスはよく聞こえなかったの。もう一度言ってくれる？",
+            ),
+            (
+                "老师想打开什么？爱丽丝刚才没听清，再说一遍好不好？",
+                "先生、何を開きたいの？アリス、今の聞こえなかったの。もう一回言ってくれる？",
+            ),
         ),
         "ellen": (
-            "哈啊……要开什么？再说一遍。",
-            "ふぁ……何を開くの？もう一回言って。",
+            (
+                "哈啊……要开什么？再说一遍。",
+                "ふぁ……何を開くの？もう一回言って。",
+            ),
+            (
+                "……没听清要打开什么。再说清楚点。",
+                "……何を開くのか聞こえなかった。もう少しはっきり言って。",
+            ),
         ),
     },
 }
 
 
-# 同名 / 近似候选：不执行、不交给 AI 自由选择，只用角色台词反问。
+# 同名 / 近似候选：有 API 时交给模型按人设反问（见 `_reply_ambiguous`）；
+# 无 API 时才用这里的台词池兜底。**任何情况下都不执行、不让 AI 自己挑一个。**
 AMBIGUOUS_REPLY = {
     "alice": (
-        "老师，是要打开{labels}吗？请说清楚是哪一个。",
-        "先生、{labels}のどれを開くの？もう少しはっきり言って。",
+        (
+            "老师，是要打开{labels}吗？请说清楚是哪一个。",
+            "先生、{labels}のどれを開くの？もう少しはっきり言って。",
+        ),
+        (
+            "唔……{labels}，爱丽丝不知道老师指的是哪一个，再说具体一点好吗？",
+            "うーん……{labels}、先生がどれを指してるのか分からないの。もう少し具体的に言ってくれる？",
+        ),
     ),
     "ellen": (
-        "哈啊……{labels}，到底要开哪个？说清楚一点。",
-        "ふぁ……{labels}、どれを開くの？はっきり言って。",
+        (
+            "哈啊……{labels}，到底要开哪个？说清楚一点。",
+            "ふぁ……{labels}、どれを開くの？はっきり言って。",
+        ),
+        (
+            "……{labels}，你要开哪一个？说具体点。",
+            "……{labels}、どれを開くの？具体的に言って。",
+        ),
     ),
 }
+
+
+# 有 API 时交给模型的「结果说明」（只描述事实，措辞由人设决定）。
+_NOT_HEARD_HINT = {
+    "command": (
+        "[系统提示] 老师刚才说的是「{text}」，但你没能确定老师具体想让你做什么"
+        "（可能是没说完，也可能听起来像指令却不够明确）。系统没有执行任何操作。"
+        "请用你自己的语气请老师再说一遍，或说得更具体一点；"
+        "不要每次都套用同一句「没听清」，也不要提程序、识别、语音、系统、权限这类内部说法。"
+    ),
+    "action": (
+        "[系统提示] 老师说的是「{text}」，听起来像是想打开什么东西，"
+        "但你无法确定要打开的是哪一个。系统没有执行任何操作。"
+        "请用你自己的语气问老师想打开什么，或请老师说得更具体一点；"
+        "不要每次都套用同一句「没听清」，也不要提程序、识别、语音、系统、权限这类内部说法。"
+    ),
+}
+_AMBIGUOUS_HINT = (
+    "[系统提示] 老师说的是「{text}」，本机找到了多个可能的对象：{labels}。"
+    "系统不会擅自挑一个打开，也没有执行任何操作。"
+    "请用你自己的语气问老师指的是哪一个，请老师说得更具体；"
+    "不要提程序、识别、系统、权限这类内部说法。"
+)
+
+
+def _reply_variants(candidates) -> tuple[str, str]:
+    """从「单句 / 多句池」里随机取一条，避免同一句反复出现。
+
+    池里的元素统一是 `(中文, 日语)`；单句也按同一形状处理，调用方无需分支。
+    """
+    if not candidates:
+        return ("", "")
+    if (isinstance(candidates, (list, tuple)) and candidates
+            and isinstance(candidates[0], (list, tuple))):
+        candidates = random.choice(candidates)
+    try:
+        zh, ja = candidates[0], candidates[1]
+    except (TypeError, IndexError, KeyError):
+        return ("", "")
+    return str(zh or "").strip(), str(ja or "").strip()
 
 
 PERSONA_FALLBACKS = {
@@ -233,17 +321,22 @@ def _pending_action_hint(action) -> str:
             status = str(action.get("status") or "")
             if status == "ambiguous":
                 return (f"[将执行] 本机找到多个与「{kw}」有关的本地文件，系统不会擅自打开其中一个。"
-                        "请如实告诉老师找到多个，让老师说得更具体。")
+                        "请如实告诉老师找到多个，让老师说得更具体；"
+                        "换一种自然说法，别重复最近几轮的开头和句式。")
             return (f"[将执行] 本机没有找到与「{kw}」匹配的本地文件，系统不会改去浏览器搜索。"
-                    "请如实告诉老师没有找到这个文件。")
+                    "请如实告诉老师没有找到这个文件；"
+                    "换一种自然说法，别重复最近几轮的开头和句式。")
         return (f"[将执行] 系统在本地和收藏夹里都没有找到「{kw}」这个软件 / 文件夹 / 网址，"
                 f"马上会在浏览器里搜索「{kw}」，与你这句话同时进行。"
-                "请如实告诉老师你没有找到，并说你会帮老师在浏览器里搜索。")
+                "请如实告诉老师你没有找到，并说你会帮老师在浏览器里搜索；"
+                "换一种自然说法，别重复最近几轮的开头和句式。")
     tpl = _PENDING_ACTION_HINT.get(atype)
     if not tpl:
         return ""
     label = str((action or {}).get("label") or "")
-    return "[将执行] " + tpl.format(label=label) + "请用你的语气确认你这就去做。"
+    return ("[将执行] " + tpl.format(label=label)
+            + "请用你的语气确认你这就去做，换一种自然说法，"
+              "别重复最近几轮的开头和句式。")
 
 
 # ---- 唤醒后的「主动打招呼」提示词（2026-09-30 起：轮转换角度 + 回带上次那句，防「每次都同一句」）----
@@ -1886,6 +1979,27 @@ def main() -> int:
         QTimer.singleShot(reply_text_fallback_ms(ja or zh),
                           lambda: _reply_text_fallback(seq_now))
 
+    def _recent_persona_line(key: str) -> str:
+        """取该角色最近一条已显示的中文回复（用于提醒模型换一种说法）。"""
+        for item in reversed(ai_history.get(key) or ()):
+            if str(item.get("role") or "") != "assistant":
+                continue
+            content = str(item.get("content") or "")
+            marker = "中文："
+            if marker in content:
+                line = content.split(marker, 1)[1].split("|||")[0].strip()
+                if line:
+                    return line[:60]
+        return ""
+
+    def _begin_thinking(key: str) -> None:
+        """进入「思考中」界面态（有 API 的台词生成比固定台词慢，不能让她看起来卡住）。"""
+        pet.set_state(State.THINKING.value)
+        win.set_status(State.THINKING)
+        name = str((cfg.get("roles", {}).get(key) or {}).get("name") or "")
+        thinking_ui["pending"] = True
+        QTimer.singleShot(1500, lambda: _show_thinking_delayed(name))
+
     def _ask_ai(key: str, text: str, add_user_to_history: bool = True,
                 action_result: str | None = None, canned: tuple[str, str] | None = None,
                 is_greeting: bool = False):
@@ -2249,20 +2363,34 @@ def main() -> int:
                 canned=_persona_reply("mute_locked", role_key))
 
     def _reply_not_heard(kind: str, text: str) -> None:
-        """用角色自己的固定台词回应“没听清”，不写系统提示、不调用 AI。"""
+        """没听清时的角色回应：有 API 交给模型按人设说，没有才用台词池兜底。
+
+        ★2026-12-07 用户口径：不要每次都说同一句「没听清」。有 API 时把
+        「老师说了什么 + 系统没有执行」交给模型，措辞由当前人设决定；
+        无 API 时从 `NOT_HEARD_REPLY` 的多句池里随机取一条，仍走同一条回复流水线。
+        """
         role_key = str(cfg.get("current_role") or "alice")
         table = NOT_HEARD_REPLY.get(kind) or NOT_HEARD_REPLY["command"]
-        reply = table.get(role_key) or table["alice"]
+        reply = _reply_variants(table.get(role_key) or table["alice"])
         wake_timer.stop()
         listening["active"] = False
         pet.clear_state_toast()
         # 聊天区要留下「她实际听到的那句话」：低置信 / 截断指令同样是一次用户输入，
         # 只显示角色回应会让人看不出她为什么没听懂。
         win.add_user_message(text)
+        api = get_current_api(cfg)
+        if api and api.get("api_key"):
+            hint = (_NOT_HEARD_HINT.get(kind) or _NOT_HEARD_HINT["command"]).replace("{text}", text)
+            prev = _recent_persona_line(role_key)
+            if prev:
+                hint += f"（你上一次说的是「{prev}」，这次换一种说法，别用一样的开头。）"
+            _begin_thinking(role_key)
+            _ask_ai(role_key, text, add_user_to_history=False, action_result=hint)
+            return
         _ask_ai(role_key, "", add_user_to_history=False, canned=reply)
 
     def _reply_ambiguous(action, text: str) -> None:
-        """同名 / 近似候选时让角色反问；绝不执行其中任意一个。"""
+        """同名 / 近似候选时让角色反问；绝不执行，也不让 AI 自己挑一个。"""
         role_key = str(cfg.get("current_role") or "alice")
         labels = []
         for item in (action or {}).get("candidates") or ():
@@ -2281,11 +2409,21 @@ def main() -> int:
         else:
             phrase = "、".join(quoted[:-1]) + "还是" + quoted[-1]
         table = AMBIGUOUS_REPLY.get(role_key) or AMBIGUOUS_REPLY["alice"]
-        reply = (table[0].format(labels=phrase), table[1].format(labels=phrase))
+        base = _reply_variants(table)
+        reply = (base[0].format(labels=phrase), base[1].format(labels=phrase))
         wake_timer.stop()
         listening["active"] = False
         pet.clear_state_toast()
         win.add_user_message(text)
+        api = get_current_api(cfg)
+        if api and api.get("api_key"):
+            hint = _AMBIGUOUS_HINT.replace("{text}", text).replace("{labels}", phrase)
+            prev = _recent_persona_line(role_key)
+            if prev:
+                hint += f"（你上一次说的是「{prev}」，这次换一种说法，别用一样的开头。）"
+            _begin_thinking(role_key)
+            _ask_ai(role_key, text, add_user_to_history=False, action_result=hint)
+            return
         _ask_ai(role_key, "", add_user_to_history=False, canned=reply)
 
     def _apply_setting_intent(intent, raw_text: str = "") -> bool:

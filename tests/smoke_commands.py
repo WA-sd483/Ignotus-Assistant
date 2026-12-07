@@ -652,7 +652,7 @@ check("on_command 的疑似指令拦截在 _ask_ai 之前",
       oc_src.index("uncertain_action") < oc_src.index("_ask_ai("))
 check("on_command 先解析动作，再判疑似控制",
       oc_src.index("detect_action(") < oc_src.index("uncertain_control("))
-check("没听清走角色固定回复（不写系统提示）",
+check("没听清仍走角色回复流水线（不写系统提示）",
       '_reply_not_heard("command", text)' in oc_src
       and '_reply_not_heard("action", text)' in oc_src
       and "canned=reply" in src
@@ -673,13 +673,36 @@ check("同名 / 近似候选在 on_command 里直接反问，不进入疑似指�
 _reply_ambiguous_fn = next(n for n in ast.walk(tree)
                            if isinstance(n, ast.FunctionDef) and n.name == "_reply_ambiguous")
 _ra_src = ast.get_source_segment(src, _reply_ambiguous_fn) or ""
-check("歧义回复只走角色固定台词，不执行动作、不让 AI 自选",
+check("歧义回复不执行动作、不让 AI 自选；固定台词只作离线兜底",
       "win.add_user_message(text)" in _ra_src and "canned=reply" in _ra_src
       and "execute_action(" not in _ra_src and "detect_action(" not in _ra_src)
 _not_heard_src = src[src.index("NOT_HEARD_REPLY = {"):src.index("STRONG_ACTION_TYPES")]
 check("爱丽丝的没听清台词符合设定", "爱丽丝没听清" in _not_heard_src and "老师" in _not_heard_src)
 check("艾莲的没听清台词符合设定", "哈啊……没听清" in _not_heard_src)
 check("没听清台词不滥用「邦邦卡邦」", "邦邦卡邦" not in _not_heard_src)
+check("★没听清：有 API 交给模型按人设生成，无 API 才用台词池兜底",
+      'get_current_api(cfg)' in _rnh_src
+      and "action_result=hint" in _rnh_src
+      and _rnh_src.index('if api and api.get("api_key")') < _rnh_src.index("canned=reply"))
+check("★歧义：有 API 交给模型按人设反问，无 API 才用台词池兜底",
+      'get_current_api(cfg)' in _ra_src
+      and "action_result=hint" in _ra_src
+      and _ra_src.index('if api and api.get("api_key")') < _ra_src.index("canned=reply"))
+_nh_node = next(n for n in tree.body
+                if isinstance(n, ast.Assign)
+                and any(getattr(t, "id", "") == "NOT_HEARD_REPLY" for t in n.targets))
+_nh_value = ast.literal_eval(_nh_node.value)
+check("★没听清台词是多句池：每个角色每种情形至少 2 条（离线也不反复同一句）",
+      all(len(_nh_value[kind][role]) >= 2
+          for kind in ("command", "action") for role in ("alice", "ellen")))
+_amb_node = next(n for n in tree.body
+                 if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", "") == "AMBIGUOUS_REPLY" for t in n.targets))
+_amb_value = ast.literal_eval(_amb_node.value)
+check("★歧义台词是多句池：每个角色至少 2 条",
+      all(len(_amb_value[role]) >= 2 for role in ("alice", "ellen")))
+check("★打开类提示要求每次换一种说法（不重复最近几轮的开头 / 句式）",
+      "别重复最近几轮的开头和句式" in src)
 check("main 里不再用 MUTE_ON_WORDS 做子串匹配",
       "in clean_cmd for w in MUTE_ON_WORDS" not in src)
 check("ASR 回调经 _AsrInbox 收件箱进入 on_asr_chunk（主线程合并）",
