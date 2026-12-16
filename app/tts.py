@@ -569,7 +569,7 @@ def synthesize(role_key: str, text: str, out_path, retries: int = 3, text_langua
                     _log_synth(role_key, text_language, text, attempt + 1, sec, False)
                     return True
         except Exception:
-            pass
+            LOG.debug("单次 TTS 合成尝试失败，继续重试/回退", exc_info=True)
         if attempt < retries - 1:
             time.sleep(1)
     # 重试用尽：偏短的一份也比没有强 —— 交出最长的，保持「有声音」这一既有语义
@@ -599,7 +599,7 @@ def _fire_started(on_started):
         try:
             on_started()
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("播放开始回调异常已忽略", exc_info=True)
 
 
 def _fire_segment(on_segment, index):
@@ -612,7 +612,7 @@ def _fire_segment(on_segment, index):
         try:
             on_segment(int(index))
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("分段播放回调异常已忽略", exc_info=True)
 
 
 def _nearest_valley(audio, pos: int, sr: int, window: float = 0.15,
@@ -746,7 +746,7 @@ def play_wav(path, on_started=None, cuts=None, pauses=None, on_segment=None) -> 
             stream.close()
         return duration
     except Exception:
-        pass
+        LOG.debug("sounddevice 播放失败，回退 winsound", exc_info=True)
 
     # 回退：winsound 一次性播放（异步 + 按时长等待，避免同步播放被拖动打断）
     import winsound
@@ -770,7 +770,7 @@ def play_wav(path, on_started=None, cuts=None, pauses=None, on_segment=None) -> 
         try:
             winsound.PlaySound(None, 0)
         except Exception:
-            pass
+            LOG.debug("停止 winsound 播放异常已忽略", exc_info=True)
         try:
             os.remove(tmp)
         except OSError:
@@ -792,7 +792,7 @@ def synthesize_to_file(role_key: str, text: str, text_language: str = DEFAULT_TE
                 samples = _normalize_to_rms(samples, target_rms)
                 _write_wav_mono(tmp, samples, sr)
             except Exception:
-                pass
+                LOG.debug("临时音频归一化失败，保留原始版本", exc_info=True)
         return tmp
     try:
         os.remove(tmp)

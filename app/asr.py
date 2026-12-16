@@ -701,7 +701,7 @@ class MicListener:
                 self._stream.stop()
                 self._stream.close()
             except Exception:  # noqa: BLE001
-                pass
+                LOG.debug("停止麦克风流时异常已忽略", exc_info=True)
             self._stream = None
 
     def _run(self):
@@ -740,5 +740,5 @@ class MicListener:
                     self._stream.stop()
                     self._stream.close()
                 except Exception:  # noqa: BLE001
-                    pass
+                    LOG.debug("收尾关闭麦克风流异常已忽略", exc_info=True)
                 self._stream = None

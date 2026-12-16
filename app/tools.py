@@ -11,6 +11,10 @@
 2. 危险级：关机/重启/注销/锁屏等 → 延迟 danger_delay 秒执行，期间可语音说「取消」中止；
 3. 禁止级：不在白名单、或命中禁止词 → 拒绝执行，由角色说明原因。
 """
+
+from .logging_setup import get_logger
+LOG = get_logger("tools")
+
 import datetime
 import json
 import os
@@ -395,7 +399,7 @@ def _abort_native_shutdown() -> None:
     try:
         subprocess.run(["shutdown", "/a"], capture_output=True, timeout=10)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.debug("中止等待中的系统关机计划失败已忽略", exc_info=True)
 
 
 def _clear_danger(abort_native: bool = False) -> str | None:
@@ -405,7 +409,7 @@ def _clear_danger(abort_native: bool = False) -> str | None:
         try:
             timer.cancel()
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("取消危险操作计时器异常已忽略", exc_info=True)
     label = _danger.get("label") or None
     _danger.update({"action": None, "label": "", "deadline": 0.0, "timer": None})
     if abort_native:
@@ -467,7 +471,7 @@ def _run_pending_danger() -> None:
         try:
             _run_action_now(action)
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("执行已到期危险动作异常已忽略", exc_info=True)
 
 
 # 打开/启动类动词
@@ -907,7 +911,7 @@ def _get_geo_location() -> str:
         if data.get("status") == "success":
             return _format_region(data)
     except Exception:
-        pass
+        LOG.debug("联网定位失败，返回不可用", exc_info=True)
     return "无法联网定位"
 
 

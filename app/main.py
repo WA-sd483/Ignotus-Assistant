@@ -1,4 +1,6 @@
 """入口：组装主窗口、桌宠、系统托盘，并联动状态。"""
+from .ui.theme import (COLOR_BLACK, COLOR_BLUE_DARK, COLOR_BLUE_LIGHT, COLOR_BORDER, COLOR_TEXT, COLOR_TEXT_SUBTLE, COLOR_WHITE)
+
 import datetime
 import json
 import random
@@ -259,7 +261,7 @@ def _persona_reply(kind: str, role_key: str) -> tuple[str, str]:
         if zh and ja:
             return zh, ja
     except Exception:  # noqa: BLE001 —— 文案文件坏了也不能让桌宠崩
-        pass
+        LOG.debug("读取角色台词回退池失败，使用内置兜底", exc_info=True)
     return fallback
 
 
@@ -734,7 +736,7 @@ def main() -> int:
     app.setFont(QFont("Microsoft YaHei UI", 10))  # 统一字体，消除 QFont 点大小告警
     # 全局 tooltip 样式：黑色文字 + 白底 + 灰边框（避免默认黑背景闪烁）
     app.setStyleSheet(
-        "QToolTip { color:#000000; background:#FFFFFF; border:1px solid #CBD5E1; border-radius:6px; padding:4px 8px; }"
+        ('QToolTip { color:' + COLOR_BLACK + '; background:' + COLOR_WHITE + '; border:1px solid ' + COLOR_BORDER + '; border-radius:6px; padding:4px 8px; }')
     )
 
     # ★★「初次启动」的判据 = **config.json 还不存在**（用户点六）。
@@ -853,7 +855,7 @@ def main() -> int:
                 try:
                     listener.stop()
                 except Exception:  # noqa: BLE001
-                    pass
+                    LOG.debug("初始化失败时停止旧监听器异常已忽略", exc_info=True)
             listener = None
             asr_state["ok"] = False
             asr_state_bridge.changed.emit(False)
@@ -894,11 +896,7 @@ def main() -> int:
     #   原生菜单画成深底，而软件其余界面都是固定浅色 —— 这里用与「铅笔菜单」同一套浅色 QSS
     #   钉死（★别改用 `setPalette()`：`gui.py` 里那条实测写明会被样式表吃掉）。
     tray_menu.setStyleSheet(
-        "QMenu{background:#FFFFFF; color:#334155; border:1px solid #E6F1FB; padding:4px;}"
-        "QMenu::item{padding:8px 20px; color:#334155;}"
-        "QMenu::item:selected{background:#E6F1FB; color:#0C447C;}"
-        "QMenu::item:disabled{color:#94A3B8;}"
-        "QMenu::separator{height:1px; background:#E6F1FB; margin:4px 8px;}"
+        ('QMenu{background:' + COLOR_WHITE + '; color:' + COLOR_TEXT + '; border:1px solid ' + COLOR_BLUE_LIGHT + '; padding:4px;}QMenu::item{padding:8px 20px; color:' + COLOR_TEXT + ';}QMenu::item:selected{background:' + COLOR_BLUE_LIGHT + '; color:' + COLOR_BLUE_DARK + ';}QMenu::item:disabled{color:' + COLOR_TEXT_SUBTLE + ';}QMenu::separator{height:1px; background:' + COLOR_BLUE_LIGHT + '; margin:4px 8px;}')
     )
     # 「打开主界面」= **聊天界面**（与桌宠右键菜单的「主界面」同一条路：切页 + 前置 + 重判气泡）
     tray_menu.addAction("打开主界面", lambda: open_pet_nav(0))
@@ -941,7 +939,7 @@ def main() -> int:
         try:
             pet.close()
         except Exception:
-            pass
+            LOG.debug("退出时关闭桌宠异常已忽略", exc_info=True)
         tray.hide()
         cfg["current_role"] = "alice"
         try:
@@ -954,7 +952,7 @@ def main() -> int:
         try:
             danger_timer.stop()
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("退出时停止危险计时器异常已忽略", exc_info=True)
         QTimer.singleShot(0, app.quit)
 
     # 退出上方放「设置」（与桌宠右键菜单的「设置」同一条路：落到通用设置页）
@@ -1019,7 +1017,7 @@ def main() -> int:
             from .tts import set_volume as set_tts_volume
             set_tts_volume(v)
         except Exception:
-            pass
+            LOG.debug("同步 TTS 音量失败已忽略", exc_info=True)
         pet.set_volume(v)
         win.sync_volume(v)
 
@@ -1033,7 +1031,7 @@ def main() -> int:
             from .tts import set_muted
             set_muted(bool(muted))
         except Exception:
-            pass
+            LOG.debug("同步 TTS 静音状态失败已忽略", exc_info=True)
 
     pet.set_on_mute(on_mute_changed)
 
@@ -1473,7 +1471,7 @@ def main() -> int:
             if mute_mode_on() or is_muted() or float(cfg.get("volume", 0.5)) <= 0.0:
                 return
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("查询语音静音状态失败已忽略", exc_info=True)
         win.add_system_message("（本条的日语没生成成功，这一句就不出声了）")
 
     def on_ai_reply(seq: int, key: str, zh: str, ja: str, api_name: str = ""):
@@ -1564,7 +1562,7 @@ def main() -> int:
                 from .tools import execute_action
                 execute_action(action)
             except Exception:
-                pass
+                LOG.debug("待执行动作执行异常已忽略", exc_info=True)
 
         threading.Thread(target=exec_worker, daemon=True).start()
 
@@ -1903,7 +1901,7 @@ def main() -> int:
         try:
             pipe.cancel()
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("放弃迟到语音时取消流水线异常已忽略", exc_info=True)
         back_to_listening()
 
     def _reply_text_fallback(seq: int):
@@ -2085,7 +2083,7 @@ def main() -> int:
             try:
                 muted = is_muted() or float(cfg.get("volume", 0.5)) <= 0.0
             except Exception:
-                pass
+                LOG.debug("读取静音或音量配置失败，按未静音处理", exc_info=True)
             # 静音模式：AI 只出中文，且**完全不做合成**（连「中文兜底合成」也跳过）。
             # 于是文字在中文吐完（`done` → 放行闸门）的那一刻就出现，不必再等语音。
             # 注意仍要走同一条流水线：`reveal` / `_enter_speaking_ui` 是唯一入口，

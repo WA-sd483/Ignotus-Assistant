@@ -20,6 +20,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from tests._source_compat import source as _source_compat_source  # noqa: E402
 try:  # 控制台重定向时保证中文输出可读
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:  # noqa: BLE001
@@ -918,7 +919,7 @@ def _on_target_arg(tree, cls_name, func_name):
     return None
 
 
-_sc_tree = ast.parse((ROOT / "app" / "gui.py").read_text(encoding="utf-8"))
+_sc_tree = ast.parse(_source_compat_source("app/gui.py"))
 check("★★自检卡与引导卡**共用同一个落点函数**（两处 on_target 的实参都是 self._go_health_target）",
       _on_target_arg(_sc_tree, "MainWindow", "self_check") == "self._go_health_target"
       and _on_target_arg(_sc_tree, "MainWindow", "show_first_run") == "self._go_health_target",
@@ -968,6 +969,8 @@ print("== 4. 源码级守卫（AST）==")
 
 
 def _tree(rel):
+    if rel.replace("\\", "/") in ("app/gui.py", "app/pet.py"):
+        return ast.parse(_source_compat_source(rel))
     return ast.parse((ROOT / rel).read_text(encoding="utf-8"))
 
 
@@ -1455,12 +1458,15 @@ check("★托盘在「退出」上方新增「设置」（= 通用设置：open_
       and _act_set.lineno < _act_quit.lineno,
       f"set={getattr(_act_set, 'lineno', None)} quit={getattr(_act_quit, 'lineno', None)}")
 _tray_qss = ""
+from app.ui import theme as _theme_mod  # noqa: E402
+_theme_ns = {k: v for k, v in vars(_theme_mod).items() if k.startswith("COLOR_")}
 for _n in ast.walk(_main_tree):
     if (isinstance(_n, ast.Call) and isinstance(_n.func, ast.Attribute)
             and _n.func.attr == "setStyleSheet" and isinstance(_n.func.value, ast.Name)
-            and _n.func.value.id == "tray_menu" and _n.args
-            and isinstance(_n.args[0], ast.Constant)):
-        _tray_qss = _n.args[0].value
+            and _n.func.value.id == "tray_menu" and _n.args):
+        # 2026-12-16：QSS 色值迁到 app/ui/theme.py，AST 里是常量名拼接；用同一命名表求值，
+        # 仍然是「最终写进 setStyleSheet 的字符串」必须含齐这五个绝对色值。
+        _tray_qss = eval(compile(ast.Expression(_n.args[0]), "<tray_qss>", "eval"), _theme_ns)
 check("★★托盘菜单**钉死浅色**（白底 / 浅蓝选中 / 正文色 / 深蓝选中字 / 禁用灰 —— 不跟随系统深色模式）",
       all(c in _tray_qss for c in ("#FFFFFF", "#E6F1FB", "#334155", "#0C447C", "#94A3B8")),
       _tray_qss[:240])

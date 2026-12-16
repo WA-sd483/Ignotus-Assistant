@@ -31,6 +31,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 #   ★要验真后端：`IGNOTUS_NO_AUDIO=0 .venv/Scripts/python.exe tests/smoke_pet.py`。
 os.environ.setdefault("IGNOTUS_NO_AUDIO", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tests._source_compat import source as _source_compat_source  # noqa: E402
 try:  # 控制台重定向时保证中文输出可读
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:  # noqa: BLE001
@@ -1536,7 +1537,7 @@ check("单击之后窗口尺寸**一点没变**（不再为音量条让出 10+22
       f"{(pet18.width(), pet18.height())} vs {_size_before}")
 check("单击不再是「切换音量条显示」：源码里没有 _toggle_volume / _set_slider_visible / "
       "_animate_slider_in",
-      all(_n not in (BASE / "app" / "pet.py").read_text(encoding="utf-8")
+      all(_n not in _source_compat_source("app/pet.py")
           for _n in ("_toggle_volume", "_set_slider_visible", "_animate_slider_in")))
 
 # ---- 18b. 弹窗第一行就是音量条（宽度 = MENU_CONTENT_W；无边框；行高 = 菜单项高）----
@@ -1674,7 +1675,7 @@ check("常量：基准宽 `MENU_REF_W` = 150（爱丽丝那一档）、内容宽
 # ⚠️ 结构层（反向）：`_build_menu()` 里**不许再出现 `self._base_w`** —— 写回去菜单立刻又跟角色跑。
 # 走 AST 的 `Attribute` 结点（不是扫源码串）：`_build_menu` 的 docstring 里正提了 `self._base_w`
 # 这个旧写法，扫串会误伤。
-_tree18 = ast.parse((BASE / "app" / "pet.py").read_text(encoding="utf-8"))
+_tree18 = ast.parse(_source_compat_source("app/pet.py"))
 _pw18 = next(n for n in _tree18.body if isinstance(n, ast.ClassDef) and n.name == "PetWindow")
 _bm18 = next(n for n in _pw18.body
              if isinstance(n, ast.FunctionDef) and n.name == "_build_menu")
@@ -1778,7 +1779,7 @@ check("⚠️ 十二改仍有效：动画期间 `render()` 音量条**只画子�
       "DrawChildren" in _src_content14)
 
 # ---- 19a-0. 旧的 QMenu 那套整体删除（八改：换自绘弹窗 `_MenuPopup`）----
-_src19 = (BASE / "app" / "pet.py").read_text(encoding="utf-8")
+_src19 = _source_compat_source("app/pet.py")
 
 
 def _names_used(src):
@@ -2147,7 +2148,7 @@ def _calls_in_func(src, func_name, callee, class_name=None):
 # 1.0」和「动画被提前停掉」，只有结构层能钉住。
 check("⚠️ 结构层：`_on_in_done()` 存在、且函数体里**必须调 `_sync_children()`**"
       "（兜底：末帧不是恰好 1.0 / 动画被提前停 → 否则音量条停在空白）",
-      _calls_in_func((BASE / "app" / "pet.py").read_text(encoding="utf-8"),
+      _calls_in_func(_source_compat_source("app/pet.py"),
                      "_on_in_done", "_sync_children", "_MenuPopup"),
       "no _sync_children call")
 _m19v.close_animated()
@@ -2744,7 +2745,7 @@ pet19._menu_open = False
 # （★淡出那 300ms 全程也算，实测），一级从此收不到真的 mouseMoveEvent / press / release
 # ⇒ 用户实感「二级在的时候，一级既不高亮、点了也不生效」。修法两条：
 # ① 16ms 的 `_hover_poll` 自算 hover；② `eventFilter` 转发一级面板上的左键（按下即生效 + 关整套）。
-_SRC19 = (BASE / "app" / "pet.py").read_text(encoding="utf-8")
+_SRC19 = _source_compat_source("app/pet.py")
 
 
 def _poll_calls_in_func(src, func_name, poll_name):
@@ -3648,9 +3649,9 @@ _pet22.close()
 qapp.processEvents()
 
 # ---- 20h. 结构层：位置公式与接线都钉住（防以后「就地写死」）----
-_SRC20 = (BASE / "app" / "pet.py").read_text(encoding="utf-8")
+_SRC20 = _source_compat_source("app/pet.py")
 _SRC_PP20 = (BASE / "app" / "patpat.py").read_text(encoding="utf-8")
-_src_gui20 = (BASE / "app" / "gui.py").read_text(encoding="utf-8")
+_src_gui20 = _source_compat_source("app/gui.py")
 _src_main20 = (BASE / "app" / "main.py").read_text(encoding="utf-8")
 
 
@@ -3932,7 +3933,7 @@ check("★★结构层（二十二改，反向）：`_patpat_play` 选 normal_pe
 check("★改名层（二十一改）：目录名常量就是 `patpat`（路径拼接只此一处）；"
       "`app/pet.py` / `app/patpat.py` / `app/main.py` 里**没有 petpet 残留**",
       ppmod.PATPAT_DIR_NAME == "patpat"
-      and not any("petpet" in (BASE / "app" / f).read_text(encoding="utf-8").lower()
+      and not any("petpet" in (_source_compat_source(f"app/{f}") if f in ("pet.py", "gui.py") else (BASE / "app" / f).read_text(encoding="utf-8")).lower()
                   for f in ("pet.py", "patpat.py", "main.py", "config.py", "gui.py")),
       f"dir={ppmod.PATPAT_DIR_NAME!r}")
 check("结构层：形变尺寸必须走纯几何 `patpat_squash_size()`（不许就地写死 174 / 215 或 ±35 / ±12），"
@@ -4018,7 +4019,7 @@ qapp.processEvents()
 # **全程为真**，但第一个可见外来窗（Edge）**非置顶**却排在它上面 —— 它其实是个普通窗口。
 print("== 21. 置顶「入带」看门狗：判据 / 修法 / 不许顶到自己的手上面 ==")
 
-_petmod_src21 = inspect.getsource(petmod)
+_petmod_src21 = _source_compat_source("app/pet.py")
 
 # 21a. 纯判据：四种上方窗口各核一遍（这是整个修复的地基，必须先钉死）
 _band = petmod._band_verdict
@@ -4336,7 +4337,7 @@ print()
 print("== 22. 思考气泡：三帧落点 / 逐帧淡入 / 镜像让位 / 只非 patpat 模式弹 ==")
 from app import thinking as thinkmod  # noqa: E402
 
-_think_src = inspect.getsource(petmod)
+_think_src = _source_compat_source("app/pet.py")
 
 # ---- 22a. 素材与常量：**用真实 PNG 重算一遍**（换了素材这里就会红）----
 _PIL_OK = True
@@ -4972,7 +4973,7 @@ check("★★内容池：**整项删除契约** —— `thinking_pool()` 签名�
       and not hasattr(thinkmod, "THINKING_KIND_TOKENS")
       and not hasattr(thinkmod, "_fmt_tokens"),
       str(sorted(inspect.signature(thinkmod.thinking_pool).parameters)))
-_src_pet23 = (BASE / "app" / "pet.py").read_text(encoding="utf-8")
+_src_pet23 = _source_compat_source("app/pet.py")
 check("★★结构：`PetWindow._thinking_content()` 里**不再调** `stats.today_tokens()`"
       "（★「去掉显示」得连**取数**一起摘干净 —— 留着就是每次单击白读一次；"
       "AST 限定在 `PetWindow` 类里找，`pet.py` 里同名方法很多）",

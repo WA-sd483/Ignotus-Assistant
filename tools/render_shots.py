@@ -8,13 +8,14 @@
 """
 import sys
 import time
+import random
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QRect, QTimer  # noqa: E402
-from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtGui import QCursor, QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 from app import gui  # noqa: E402
@@ -26,6 +27,12 @@ WIN_W, WIN_H = 860, 560
 gui.save_config = lambda cfg: None  # 不写回真实 config.json
 
 app = QApplication.instance() or QApplication([])
+# ★确定性基线（2026-12-16）：头像池选图用全局 random、行 hover 看真实光标；不固定这两样，
+#   同一份代码前后跑也会因随机头像 / 当前鼠标停留位置而"截图有差异"。基线对比必须可重复。
+random.seed(20261216)
+# 屏幕左上角：正常窗口不可能覆盖到这里；放右下角时窗口若被系统摆到右下会误触发导航 / 行 hover。
+_PARK = QPoint(0, 0)
+QCursor.setPos(_PARK)
 win = gui.MainWindow(load_config())
 win.resize(WIN_W, WIN_H)
 win.show()
@@ -41,6 +48,8 @@ def settle(ms=700):
 
 
 def shoot(name, index=None):
+    QCursor.setPos(_PARK)
+    app.processEvents()
     if index is None:
         win._select_nav(0)          # 聊天态（左栏角色区）
     else:
@@ -70,7 +79,23 @@ def shoot_mid_frame(name="settings-slide-mid", delay=90):
     win._select_nav(0)
     settle()
     win._select_nav(2)
-    img = grab_after(delay)
+    # ★中途帧用「暂停 + 精确当前时间」而不是真实 sleep(delay)：否则同一份代码两次抓帧
+    #   进度不同，逐像素比对必假红。跑完恢复动画，后续状态照常收尾。
+    anims = []
+    anims += list(getattr(win, "_left_slide_anims", []) or [])
+    anims += list(getattr(win, "_current_anims", []) or [])
+    bg_anim = getattr(win, "_left_bg_anim", None)
+    if bg_anim is not None:
+        anims.append(bg_anim)
+    for a in anims:
+        a.pause()
+    for a in anims:
+        a.setCurrentTime(delay)
+    app.processEvents()
+    img = win.grab()
+    for a in anims:
+        a.resume()
+    app.processEvents()
     path = OUT_DIR / f"{name}.png"
     img.save(str(path))
     cur_right = win._right_stack.currentWidget()

@@ -12,6 +12,8 @@
   * 静音时**只换颜色**（已填充 / 圆钮边框变灰 `#DCDCDC`），滑块位置不动。
   * 音量条本身**没有容器边框** —— 桌宠菜单里那个白底圆角盒是 `pet._VolumeBar` 自己画的壳。
 """
+from .ui.theme import (COLOR_BLUE, COLOR_BLUE_LIGHT, COLOR_SCROLLBAR, COLOR_WHITE)
+
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QAbstractButton, QSlider
@@ -20,15 +22,15 @@ from PySide6.QtWidgets import QAbstractButton, QSlider
 TRACK_H = 6          # 轨道高
 HANDLE_D = 14        # 圆钮直径
 RADIUS = 3           # 轨道与已填充的圆角（2 倍就够画成胶囊）
-FILL = "#378ADD"     # 已填充部分（主蓝）
-GROOVE = "#E6F1FB"   # 轨道底色（浅蓝）
-MUTED = "#DCDCDC"    # 静音时的灰（已填充 + 圆钮边框）
+FILL = COLOR_BLUE     # 已填充部分（主蓝）
+GROOVE = COLOR_BLUE_LIGHT   # 轨道底色（浅蓝）
+MUTED = COLOR_SCROLLBAR    # 静音时的灰（已填充 + 圆钮边框）
 
 # ---- 圆形微调按钮（只给「通用设置 → 音量」用）----
 STEP_D = 22          # 按钮直径
-STEP_GLYPH = "#378ADD"   # 中间那道 `−` / `+` 的颜色（主蓝）
-STEP_BG = "#FFFFFF"      # 静止底色 = 界面底色（行底是白的，静止时与行底融为一体）
-STEP_HOVER = "#E6F1FB"   # hover 底色（浅蓝）
+STEP_GLYPH = COLOR_BLUE   # 中间那道 `−` / `+` 的颜色（主蓝）
+STEP_BG = COLOR_WHITE      # 静止底色 = 界面底色（行底是白的，静止时与行底融为一体）
+STEP_HOVER = COLOR_BLUE_LIGHT   # hover 底色（浅蓝）
 STEP_FADE_MS = 200       # hover 变色时长（与全项目 hover 渐变同一档）
 
 
@@ -45,7 +47,7 @@ def slider_qss(muted=False):
         f" border-radius:{RADIUS}px; }}"
         f"QSlider::sub-page:horizontal {{ background:{sub}; border-radius:{RADIUS}px; }}"
         f"QSlider::handle:horizontal {{ width:{HANDLE_D}px; height:{HANDLE_D}px; margin:-4px 0;"
-        f" border-radius:{HANDLE_D // 2}px; background:#FFFFFF; border:1px solid {edge}; }}"
+        f" border-radius:{HANDLE_D // 2}px; background:{COLOR_WHITE}; border:1px solid {edge}; }}"
     )
 
 

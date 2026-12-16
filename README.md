@@ -54,8 +54,11 @@ python -m venv .venv
 ```
 app/          主程序（GUI / 桌宠 / 语音管线 / 权限 / 工具）
   ├─ main.py      入口与全局编排
-  ├─ gui.py       主界面与设置/管理面板
-  ├─ pet.py       桌宠窗口（状态机 / 气泡 / 摸头 / 右键菜单）
+  ├─ gui.py       兼容门面（旧导入路径 / `gui.X` 私有名全部保留）
+  ├─ ui/          主界面实现：widgets / dialogs / panels / chat / main_window 混入
+  │    └─ theme.py 唯一命名色表
+  ├─ pet/         桌宠实现包：geometry / bubble / toast / overlays / menu / window*
+  ├─ pet.py       历史路径指针（Python 优先加载同目录的 pet/ 包）
   ├─ tts.py       GPT-SoVITS 语音合成
   ├─ asr.py       本地语音识别
   ├─ tools.py     电脑操作（打开/搜索/关机…）与三级权限
@@ -66,7 +69,7 @@ app/          主程序（GUI / 桌宠 / 语音管线 / 权限 / 工具）
   ├─ diagnostics.py 托盘「导出诊断」的脱敏报告
   └─ lifecycle.py 后台停止硬件/音频后端，避免退出卡顿
 tests/        回归测试（离屏运行，不联网、不写真实配置）
-tools/        开发辅助脚本
+tools/        开发辅助脚本（AST / 导入面 / 截图比对 / 私有文档备份）
 persona/      角色人设卡（.md）
 assets/       界面图标与头像
 run.py        源码形态入口

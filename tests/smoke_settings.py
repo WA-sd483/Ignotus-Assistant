@@ -14,6 +14,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tests._source_compat import source as _source_compat_source  # noqa: E402
 try:  # 控制台重定向时保证中文输出可读
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:  # noqa: BLE001
@@ -911,7 +912,7 @@ finally:
     gui.save_config = _real_save
 
 # 结构断言：预设内容必须从 `config.roles[*].presets` 读，不许在 gui 里另写一张名单
-_pres_src = (Path(__file__).resolve().parent.parent / "app" / "gui.py").read_text(encoding="utf-8")
+_pres_src = _source_compat_source("app/gui.py")
 check("★gui 里没有把预设名写死（唯一真值在 config）",
       all(n not in _pres_src for n in
           ("天童爱丽丝（wiki）", "艾莲（wiki）", "天童爱丽丝（局内聊天记录统计）")),
@@ -951,8 +952,7 @@ win.cfg["current_role"] = _prev_role31
 # 结构断言：两个导航页必须都由共用构建器生成（防有人各写一份、样式慢慢分叉）
 import ast  # noqa: E402
 
-_gui_src = ast.parse((Path(__file__).resolve().parent.parent / "app" / "gui.py")
-                     .read_text(encoding="utf-8"))
+_gui_src = ast.parse(_source_compat_source("app/gui.py"))
 _mw = next(n for n in _gui_src.body if isinstance(n, ast.ClassDef) and n.name == "MainWindow")
 
 
@@ -2814,7 +2814,7 @@ check("★通用设置不再有「分段回复」开关行",
 row_patpat = getattr(gen, "_patpat_row", None)
 check("★「模式切换」只剩静音 / patpat 两行（仍同一张分组卡）",
       row_mute.parentWidget() is row_patpat.parentWidget())
-_src_gui5 = Path(gui.__file__).read_text(encoding="utf-8")
+_src_gui5 = _source_compat_source("app/gui.py")
 check("★顺序（源码级）：静音 → patpat（分段行已删除）",
       _src_gui5.index("self._mute_row = card.add_row(")
       < _src_gui5.index("self._patpat_row = card.add_row("))
@@ -3535,7 +3535,7 @@ check("主窗口提供 set_volume_cb / notify_volume / sync_volume 三个注入�
 
 # ---- main.py 侧：三条入口收敛到同一个函数 ----
 _src_vol = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
-_src_gui_vol = (Path(__file__).resolve().parent.parent / "app" / "gui.py").read_text(encoding="utf-8")
+_src_gui_vol = _source_compat_source("app/gui.py")
 _ovc = _src_vol[_src_vol.index("def on_volume_changed"):_src_vol.index("pet.set_on_volume")]
 check("main.py：桌宠那条音量条与设置页那一行**收敛到同一个 on_volume_changed**",
       "pet.set_on_volume(on_volume_changed)" in _src_vol
@@ -5059,7 +5059,7 @@ check("挂常驻提示两处；收常驻提示四处（两个「转思考」入�
       _src_b.count('pet.set_state_toast("待机中", dots=True)') == 2
       and _src_b.count("pet.clear_state_toast()") == 4,
       f"{_src_b.count('pet.set_state_toast(\"待机中\", dots=True)')} / {_src_b.count('pet.clear_state_toast()')}")
-_src_gui = (Path(__file__).resolve().parent.parent / "app" / "gui.py").read_text(encoding="utf-8")
+_src_gui = _source_compat_source("app/gui.py")
 # ⚠️ 切片右端用 `def _toggle_patpat_mode`、**不能**用 `def _set_close_action`：
 # 2026-09-20 十八改把 `_toggle_patpat_mode` 插在 `_toggle_mute_mode` 与 `_set_close_action`
 # 之间，用后者当边界会把它的 `save_config(self.cfg)` 也圈进来（计数 1 → 2，误报）。
@@ -5116,7 +5116,7 @@ check("提示落点是**贴图上方那条状态气泡**（flash_toast），文�
 # ========== 7c. 换页回调（gui.py 侧）：is_chat_page / 通知排在 setCurrentIndex 之后 ==========
 # main.py 的重判靠 gui 在**换页之后**回调一次；顺序错了回调里读到的还是旧页面。
 print("== 7c. 换页回调（gui.py 侧）==")
-_src_gui_b = (Path(__file__).resolve().parent.parent / "app" / "gui.py").read_text(encoding="utf-8")
+_src_gui_b = _source_compat_source("app/gui.py")
 check("MainWindow 提供 is_chat_page()（右栏当前页 == PAGE_CHAT）",
       "def is_chat_page(self)" in _src_gui_b
       and "self._right_stack.currentIndex() == self.PAGE_CHAT" in _src_gui_b)
@@ -5634,11 +5634,15 @@ _ci_runs = [ln.strip() for ln in _ci_txt.splitlines() if ln.strip().startswith("
 check("★★CI **没有**硬跑 `tests/run_all.py` —— runner 上没有音频设备 / 229MB 模型，"
       "硬跑只会得到一片假红，把 CI 变成「永远挂着的红叉」",
       bool(_ci_runs) and not any("run_all" in l for l in _ci_runs), str(_ci_runs))
-check("★CI 的两条 `run:` = 装 ruff + ruff check + compileall（共 3 条）",
-      len(_ci_runs) == 3
+check("★CI 的 `run:` = 静态三条（装 ruff + ruff check + compileall）+ 纯逻辑三条"
+      "（装 pypinyin + foundation + commands，共 6 条）",
+      len(_ci_runs) == 6
       and any("ruff==" in l for l in _ci_runs)
       and any("ruff check" in l for l in _ci_runs)
-      and any("compileall" in l for l in _ci_runs),
+      and any("compileall" in l for l in _ci_runs)
+      and any("pypinyin" in l for l in _ci_runs)
+      and any("smoke_foundation" in l for l in _ci_runs)
+      and any("smoke_commands" in l for l in _ci_runs),
       str(_ci_runs))
 check("★ci.yml 用空格缩进（YAML 禁止 TAB）", "\t" not in _ci_txt)
 check("★ci.yml 钉住了 ruff 版本号（可复现）", "ruff==" in _ci_txt)

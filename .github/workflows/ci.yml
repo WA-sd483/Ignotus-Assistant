@@ -8,9 +8,13 @@
 #
 # 真正的回归仍然在本机跑 `docs/04 §0` 那套收尾流程（离线自检 → revNN → run_all）。
 #
-# 所以这里只做两件**不依赖环境**的事：
+# 所以这里做三件**不依赖真机环境**的事：
 #   ① ruff check —— 静态检查，零运行时风险
 #   ② compileall —— 全量语法编译，★能一次性抓出所有 SyntaxError（几秒跑完，且不需要装 PySide6）
+#   ③ 纯逻辑回归 —— smoke_foundation + smoke_commands（临时目录 / 不启动 Qt / 不联网 / 不读写真实配置）
+#
+# 纯逻辑套件里只有 `smoke_commands` 的同音误识别用例需要纯 Python 依赖 `pypinyin`
+# （见 requirements.txt，锁定 0.55.0）；**不安装 PySide6 / 模型 / 音频依赖**。
 
 name: ci
 
@@ -43,3 +47,29 @@ jobs:
       #   它抓的是「改代码改出语法错」这种最低级、也最容易手滑的问题。
       - name: 语法编译（抓 SyntaxError）
         run: python -m compileall -q app/ run.py
+
+  logic:
+    name: 纯逻辑回归（foundation + commands）
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 装纯 Python 依赖
+        run: pip install pypinyin==0.55.0
+
+      - name: 运行 smoke_foundation（77 项）
+        env:
+          IGNOTUS_NO_AUDIO: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python tests/smoke_foundation.py
+
+      - name: 运行 smoke_commands（226 项，含同音误识别）
+        env:
+          IGNOTUS_NO_AUDIO: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python tests/smoke_commands.py

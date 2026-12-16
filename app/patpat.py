@@ -30,8 +30,13 @@
 本模块只放**常量 + 纯函数 + 音效播放器**（全都能离屏断言）；
 叠加窗与窗口侧的状态机在 `app/pet.py`（`_PatPatOverlay` / `PetWindow`）。
 """
+
+from .logging_setup import get_logger
+LOG = get_logger("patpat")
+
 import os
 import random
+import time
 from pathlib import Path
 
 try:  # QtMultimedia 缺失时**不炸 import**：宠物照常跑，只是抚摸没声音
@@ -146,7 +151,7 @@ def silence_ffmpeg_logs():
 
         QLoggingCategory.setFilterRules("qt.multimedia.*=false")
     except Exception:  # noqa: BLE001 —— 静音失败不影响功能
-        pass
+        LOG.debug("关闭 QtMultimedia 日志失败已忽略", exc_info=True)
     try:  # noqa: SIM105
         import ctypes
         from pathlib import Path
@@ -158,7 +163,7 @@ def silence_ffmpeg_logs():
             ctypes.CDLL(str(dll)).av_log_set_level(_AV_LOG_ERROR)
             break
     except Exception:  # noqa: BLE001 —— 找不到 avutil / 非 Windows：放弃静音，不影响播放
-        pass
+        LOG.debug("关闭 FFmpeg 日志级别失败已忽略", exc_info=True)
 
 
 def patpat_size(nat_w: int, nat_h: int, scale: float):
@@ -277,6 +282,9 @@ class PatPatSound:
         self._out = None
         self._failed = False        # 后端不可用（或无 QtMultimedia）→ 之后不再重试
         self._last = None           # 最近一次**真的播出去**的那一段（冒烟测试用）
+        # Qt FFmpeg 后端在「刚 play 就 stop」的窗口里偶发卡死（体检 P0-3）。记录起播时刻，
+        # 120ms 内不做原生 stop；短音效会自然播完，下一次 play 用 setSource 接管。
+        self._started_at = 0.0
 
     # ---- 素材 ----
     def set_dir(self, sound_dir):
@@ -336,10 +344,13 @@ class PatPatSound:
         if not self._ensure():
             return p
         try:
-            self._player.stop()
+            if (self._player.playbackState() != QMediaPlayer.PlaybackState.StoppedState
+                    and time.monotonic() - self._started_at >= 0.12):
+                self._player.stop()
             self._player.setSource(QUrl.fromLocalFile(str(p)))
             self._player.setPosition(0)
             self._player.play()
+            self._started_at = time.monotonic()
         except Exception:  # noqa: BLE001
             self._failed = True
         return p
@@ -349,6 +360,11 @@ class PatPatSound:
         if self._player is None:
             return
         try:
+            # ★刚起播时 stop 会落到 QtMultimedia FFmpeg 的竞态里（整套 smoke_pet 曾卡在这里）。
+            # 先看状态，且给起播留 120ms 缓冲；短音效自己会收尾，连点由下一次 setSource 覆盖。
+            if (time.monotonic() - self._started_at < 0.12
+                    or self._player.playbackState() == QMediaPlayer.PlaybackState.StoppedState):
+                return
             self._player.stop()
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("停止抚摸音效异常已忽略", exc_info=True)

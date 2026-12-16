@@ -10,6 +10,7 @@
 它负责开关 painter，异常路径也不会把 `QPainter` 漏在控件上。
 """
 from __future__ import annotations
+from .ui.theme import (COLOR_BLUE, COLOR_BLUE_BORDER, COLOR_BLUE_LIGHT, COLOR_BORDER, COLOR_INPUT_BG, COLOR_TEXT, COLOR_WHITE)
 
 import math
 
@@ -151,7 +152,7 @@ def paint_continuous_rect(widget, rect, radius, fill=None, border=None,
 class SquircleFrame(QFrame):
     """带连续曲率底色 / 边框的 QFrame；QSS 仍可保留（用于布局与测试口径）。"""
 
-    def __init__(self, fill="#FFFFFF", border="#CBD5E1", radius=10.0,
+    def __init__(self, fill=COLOR_WHITE, border=COLOR_BORDER, radius=10.0,
                  border_width=1.0, parent=None):
         super().__init__(parent)
         self._surface_fill = QColor(fill) if fill is not None else None
@@ -183,7 +184,7 @@ class SquircleFrame(QFrame):
 class SquircleLabel(QLabel):
     """带连续曲率底色的 QLabel（状态胶囊等）。"""
 
-    def __init__(self, text="", fill="#E6F1FB", border=None, radius=10.0,
+    def __init__(self, text="", fill=COLOR_BLUE_LIGHT, border=None, radius=10.0,
                  border_width=1.0, parent=None):
         super().__init__(text, parent)
         self._surface_fill = QColor(fill) if fill is not None else None
@@ -207,17 +208,16 @@ class SquircleLineEdit(QLineEdit):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setStyleSheet(
-            "QLineEdit{background:transparent; border:none; padding:6px 12px;"
-            " color:#334155;}"
+            ('QLineEdit{background:transparent; border:none; padding:6px 12px; color:' + COLOR_TEXT + ';}')
         )
 
     def paintEvent(self, event):
-        border = "#378ADD" if self.hasFocus() else "#7DD3FC"
+        border = COLOR_BLUE if self.hasFocus() else COLOR_BLUE_BORDER
         if not self.isEnabled():
-            border = "#CBD5E1"
+            border = COLOR_BORDER
         paint_continuous_rect(
             self, QRectF(self.rect()), self.RADIUS,
-            "#F6FAFF", border, 1.0,
+            COLOR_INPUT_BG, border, 1.0,
         )
         super().paintEvent(event)
 
@@ -227,9 +227,9 @@ class SquircleMenu(QMenu):
 
     RADIUS = 8.0
     ITEM_RADIUS = 6.0
-    FILL = "#FFFFFF"
-    BORDER = "#E6F1FB"
-    SELECTED = "#E6F1FB"
+    FILL = COLOR_WHITE
+    BORDER = COLOR_BLUE_LIGHT
+    SELECTED = COLOR_BLUE_LIGHT
     _SURFACE_MARK = "/* ignotus-squircle-menu */"
     _SURFACE_QSS = (
         "QMenu{background:transparent; border:none;}"

@@ -17,6 +17,10 @@
 本模块**不 import `app.ai`**（那会把 openai SDK 拖进来）：端点解析自己来，口径与
 `ai.resolve_endpoint` 一致（留空即 DeepSeek 官方默认）。
 """
+
+from .logging_setup import get_logger
+LOG = get_logger("stats")
+
 import datetime
 import json
 import threading
@@ -68,7 +72,7 @@ def _write(path: Path, data: dict) -> None:
         atomic_write_json(p, data)
     except Exception:  # noqa: BLE001
         # 写不进去（只读盘 / 被占用）不该影响聊天本身 —— 这次只是没记住。
-        pass
+        LOG.debug("写入统计文件失败（只读/占用），本次不记录", exc_info=True)
 
 
 def load_stats(*, path=None, now=None) -> dict:
@@ -273,7 +277,7 @@ def prefetch_balance(api, *, force=False):
         try:
             refresh_balance(api, force=force)
         except Exception:  # noqa: BLE001
-            pass                  # 后台线程里任何异常都不许冒出去
+            LOG.debug("后台刷新余额失败已忽略", exc_info=True)
 
     th = threading.Thread(target=_work, name="balance-prefetch", daemon=True)
     th.start()

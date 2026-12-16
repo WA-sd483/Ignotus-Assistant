@@ -14,6 +14,10 @@
 
 六段流水线与段权重见 `STAGE_WEIGHTS`；总百分比由**纯函数** `overall_percent()` 折算（可离线断言）。
 """
+
+from .logging_setup import get_logger
+LOG = get_logger("voice_download")
+
 import json
 import os
 import shutil
@@ -275,7 +279,7 @@ def _which_py(tag):
             if p and Path(p[-1]).is_file():
                 return p[-1]
     except Exception:  # noqa: BLE001
-        pass
+        LOG.debug("探测 Python 解释器失败，继续其他候选", exc_info=True)
     return None
 
 
@@ -427,7 +431,7 @@ def run_stream(cmd, cwd=None, on_line=None, should_cancel=None) -> int:
         try:
             proc.stdout.close()
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("关闭子进程输出管道异常已忽略", exc_info=True)
     return proc.returncode
 
 
@@ -439,7 +443,7 @@ def _kill(proc):
         except subprocess.TimeoutExpired:
             proc.kill()
     except Exception:  # noqa: BLE001
-        pass
+        LOG.debug("终止下载子进程失败已忽略", exc_info=True)
 
 
 # ---------------------------------------------------------------- 解压

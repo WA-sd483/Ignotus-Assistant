@@ -8,7 +8,9 @@ target-version = "py313"
 
 # 不扫这些目录：`IA_build` 是打包工作区（里面有一份 vendored setuptools，扫了全是噪音）；
 # 其余是虚拟环境 / 下载的运行时 / 模型 / 素材。
-exclude = ["IA_build", ".venv", "runtime", "models", "pet", "voices", "assets", "docs"]
+# ★不能写 `"pet"`：它按目录 basename 也会命中新拆出的 `app/pet/` 实现包，导致 S110 / F821
+#   静默漏扫。根目录 `pet/` 只有贴图素材（无 .py），不靠 exclude 也不会被检查。
+exclude = ["IA_build", ".venv", "runtime", "models", "voices", "assets", "docs"]
 
 [tool.ruff.lint]
 # ★★第一版**只开四条「真错误」规则**，绝不一次全开（理由见 docs/02 §31.3）：

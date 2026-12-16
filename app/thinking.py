@@ -51,6 +51,8 @@
 本模块只放**常量 + 纯函数**（全都能离屏断言）；叠加窗与状态机在 `app/pet.py`
 （`_ThinkingOverlay` / `PetWindow`）。
 """
+from .ui.theme import (COLOR_BLUE_DEEP, COLOR_BLUE_HOVER)
+
 from pathlib import Path
 
 # ---- 素材 ----
@@ -158,8 +160,8 @@ THINKING_TEXT_FONT = "Microsoft YaHei UI"
 #     `tests/smoke_pet.py` §23h 是**动态量**的，不吃这几个数。）
 THINKING_LABEL_PX = 20
 THINKING_VALUE_PX = 26
-THINKING_LABEL_COLOR = "#2F74BF"
-THINKING_VALUE_COLOR = "#084078"
+THINKING_LABEL_COLOR = COLOR_BLUE_HOVER
+THINKING_VALUE_COLOR = COLOR_BLUE_DEEP
 # 文字块（**基准画布坐标**）。落在 `thinking_fin` 那个大椭圆（实测实体 bbox
 # `(12,9)-(235,157)`，中心 `(123.5, 83.0)`）里，取 **192×92 @ (28,37)** ⇒ 块心 `(124, 83)`，
 # 与椭圆同心；宽 192 ≥ 最宽一行 186（留 6px），四角 + 逐行左右端点已用真实 alpha 掩膜验过

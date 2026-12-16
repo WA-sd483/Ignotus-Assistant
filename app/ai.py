@@ -426,7 +426,7 @@ def _report_usage(total):
     try:
         _USAGE_SINK(n)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.debug("用量回调失败已忽略", exc_info=True)
 
 
 def _usage_of(resp):
@@ -663,7 +663,7 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
         except Exception:  # noqa: BLE001
             # 回调（往 TTS 流水线喂句子 / 发跨线程信号）出错不能把生成线程带崩，
             # 否则整条回复都会丢，用户看到的是"AI 没回复"。
-            pass
+            LOG.debug("流式事件回调异常已忽略", exc_info=True)
 
     def stop_requested():
         """取消 / 立即执行 / 新指令时，调用方会用 should_stop 把这条流掐掉。"""
@@ -710,7 +710,7 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
             try:
                 stream.close()
             except Exception:  # noqa: BLE001
-                pass
+                LOG.debug("关闭流时异常已忽略", exc_info=True)
             return {"zh": "", "ja": "", "truncated": True}
         # 带 `include_usage` 时，最后一帧 `choices` 是空的、只挂 `usage`；
         # ★先取用量再取 choice —— 那一帧进不了下面，漏取就整轮都不记。

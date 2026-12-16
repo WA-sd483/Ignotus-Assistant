@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tests._source_compat import source as _source_compat_source  # noqa: E402
 try:  # 控制台重定向时保证中文输出可读
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:  # noqa: BLE001
@@ -736,7 +737,7 @@ check("on_reply_done：只写 pending / awaiting_visible / last（小时键已�
 check("main.py：弹窗两个按钮已注册（set_danger_callbacks + 两条回调）",
       "win.set_danger_callbacks(on_danger_run_now, on_danger_cancel)" in _src_m
       and "def on_danger_run_now" in _src_m and "def on_danger_cancel" in _src_m)
-_src_g = (_root / "app" / "gui.py").read_text(encoding="utf-8")
+_src_g = _source_compat_source("app/gui.py")
 _dlg_src = _src_g[_src_g.index("class DangerCountdownDialog"):_src_g.index("class _Segment")]
 check("**禁止**改回模态 / exec（会把整个软件连语音一起卡住）",
       "setModal(False)" in _dlg_src and ".exec()" not in _dlg_src)
@@ -749,10 +750,12 @@ check("色值常量与三款弹窗 QSS 的字面值逐条一致（防两边漂�
       and g.DLG_MUTED == "#64748B" and g.DLG_BTN_PRIMARY == "#378ADD"
       and g.DLG_BTN_PRIMARY_HOVER == "#2F74BF" and g.DLG_BTN_GHOST_BORDER == "#CBD5E1"
       and g.DLG_BTN_GHOST_HOVER == "#F1F5F9"
-      and "border:1px solid #E6F1FB; border-radius:16px;" in _src_g
-      and "background:#378ADD;" in _src_g and "background:#2F74BF;" in _src_g
-      and "border:1px solid #CBD5E1;" in _src_g and "background:#F1F5F9;" in _src_g
-      and "color:#64748B;" in _src_g and "color:#0C447C;" in _src_g)
+      and all(_s in "\n".join(v for v in vars(g).values() if isinstance(v, str))
+              for _s in ("border:1px solid #E6F1FB; border-radius:16px;",
+                         "background:#378ADD;", "background:#2F74BF;",
+                         "border:1px solid #CBD5E1;", "background:#F1F5F9;",
+                         "color:#64748B;"))
+      and g.DLG_TITLE_INK == "#0C447C")
 win.close()
 
 print("== 10c. 「立刻关机」：有排程才跳过倒计时 ==")

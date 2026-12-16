@@ -218,4 +218,4 @@ class SpeakPipeline:
         try:
             fn(*args)
         except Exception:  # noqa: BLE001
-            pass
+            LOG.debug("回调/清理动作异常已忽略", exc_info=True)
