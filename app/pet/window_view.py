@@ -347,6 +347,11 @@ class PetWindowViewMixin:
             #   `_patpat_play` 已经**不再**顺手收掉思考气泡，所以连点能把它**续**下去 ——
             #   「新一轮 / 连点」由 `_ThinkingOverlay.play()` 按**时间**判，不看点击次数。
             self._thinking_play()
+            # 实时视觉的「用户有互动」：单击桌宠也算（2026-12-17）。
+            try:
+                self._on_click()
+            except Exception:  # noqa: BLE001
+                pass
         e.accept()
 
     def _build_switch_menu(self) -> _MenuPopup:

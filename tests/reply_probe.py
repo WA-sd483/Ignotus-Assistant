@@ -441,16 +441,22 @@ check("三轮对话各留下一条助手回复（兜底路径不会落两遍）"
 check("界面聊天记录存的是中文（界面只出中文）",
       all(not ai._has_kana(h["text"]) for h in asst), str(asst))
 
-check("第一轮请求是 persona + 分段提示 + 一条用户消息（用户消息不重复）",
-      bool(api_calls) and len(api_calls[0]) == 3
-      and [mm.get("role") for mm in api_calls[0]] == ["system", "user", "system"]
+check("★第一轮请求：persona + 一条用户消息 + 分段提示 + HANDS_HINT + LEARN_HINT（★手恒开：每轮用户话都带）",
+      bool(api_calls) and len(api_calls[0]) == 5
+      and [mm.get("role") for mm in api_calls[0]]
+      == ["system", "user", "system", "system", "system"]
       and api_calls[0][1].get("content") == COMMANDS[0]
-      and api_calls[0][-1].get("content", "").startswith("[分段回复]"),
+      and api_calls[0][2].get("content", "").startswith("[分段回复]")
+      and api_calls[0][3].get("content") == ai.HANDS_HINT
+      and api_calls[0][4].get("content") == m.hands_protocol.LEARN_HINT,
       str([len(c) for c in api_calls]))
-check("第二轮请求带上了历史（persona + 用户 + 助手 + 用户 + 分段提示）",
-      len(api_calls) >= 2 and len(api_calls[1]) == 5
+check("★第二轮请求：persona + 历史 + 分段提示 + HANDS_HINT + LEARN_HINT",
+      len(api_calls) >= 2 and len(api_calls[1]) == 7
       and [mm.get("role") for mm in api_calls[1]] ==
-      ["system", "user", "assistant", "user", "system"],
+      ["system", "user", "assistant", "user", "system", "system", "system"]
+      and api_calls[1][4].get("content", "").startswith("[分段回复]")
+      and api_calls[1][5].get("content") == ai.HANDS_HINT
+      and api_calls[1][6].get("content") == m.hands_protocol.LEARN_HINT,
       str([len(c) for c in api_calls]))
 check("第三轮也发起了请求（带了历史与本轮用户话）",
       len(api_calls) == 3 and any(mm.get("content") == COMMANDS[2] for mm in api_calls[2]),

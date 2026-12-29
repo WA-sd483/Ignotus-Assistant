@@ -16,6 +16,7 @@ from .panels import api as _m_11
 from .panels import preset as _m_12
 from .panels import permissions as _m_13
 from .panels import general as _m_14
+from .panels import memory as _m_21
 from .chat import chat as _m_15
 from . import main_window_core as _m_16
 from . import main_window_nav as _m_17
@@ -23,7 +24,7 @@ from . import main_window_actions as _m_18
 from . import main_window_state as _m_19
 from . import main_window as _m_20
 
-_FACADE_MODULES = (_m_0, _m_1, _m_2, _m_3, _m_4, _m_5, _m_6, _m_7, _m_8, _m_9, _m_10, _m_11, _m_12, _m_13, _m_14, _m_15, _m_16, _m_17, _m_18, _m_19, _m_20,)
+_FACADE_MODULES = (_m_0, _m_1, _m_2, _m_3, _m_4, _m_5, _m_6, _m_7, _m_8, _m_9, _m_10, _m_11, _m_12, _m_13, _m_14, _m_21, _m_15, _m_16, _m_17, _m_18, _m_19, _m_20,)
 _ORIGINAL_EXPORTS = (
     'APP_VERSION',
     'ASSETS',
@@ -34,6 +35,7 @@ _ORIGINAL_EXPORTS = (
     'ApiPanel',
     'BASE',
     'COMPUTER_FOLDER_ID',
+    'ChatInputBar',
     'ChatView',
     'ChoiceDialog',
     'ConfirmDialog',
@@ -75,10 +77,12 @@ _ORIGINAL_EXPORTS = (
     'INK_HALO_SPREAD',
     'INK_STAGGER_MS',
     'INK_TICK_MS',
+    'INPUT_MODES',
     'InputDialog',
     'LIQUID_LAG',
     'MAX_WIDGET_H',
     'MSG_ROW_H',
+    'MemoryPanel',
     'MainWindow',
     'ModelSetupDialog',
     'PAGE_CARD_INNER_RADIUS',
@@ -170,6 +174,7 @@ _ORIGINAL_EXPORTS = (
     '_CLOSE',
     '_CardDialog',
     '_CheckRow',
+    '_CircleIconButton',
     '_CollapsibleGroup',
     '_ColorPanel',
     '_DEFAULT_AVATAR',
@@ -249,6 +254,7 @@ _ORIGINAL_EXPORTS = (
     'apis_for',
     'continuous_rect_path',
     'current_api_name',
+    'default_input_mode',
     'display_segments',
     'draw_continuous_rect',
     'get_current_api',

@@ -38,7 +38,13 @@ def snapshot_save() -> dict:
     classes: dict[str, list[str]] = {}
     for mod_name, mod in mods.items():
         for name, obj in vars(mod).items():
-            if inspect.isclass(obj) and getattr(obj, "__module__", "") == mod_name and name not in classes:
+            # 2026-12-16：gui.py / pet.py 已拆成 app/ui/*、app/pet/* 包 —— 类的 __module__
+            # 不再是门面名，而是具体实现模块。按「是否属于这两个包的实现模块」认领，
+            # 否则重存基线会把 66 个控件类悄悄清空（classes=0），护栏成摆设。
+            impl_module = getattr(obj, "__module__", "")
+            owned = (impl_module == mod_name
+                     or impl_module.startswith(("app.ui.", "app.pet.")))
+            if inspect.isclass(obj) and owned and name not in classes:
                 classes[name] = sorted(n for n in dir(obj) if not n.startswith("__"))
     return {"schema": 1, "modules": modules, "classes": classes}
 

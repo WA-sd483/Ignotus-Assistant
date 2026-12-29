@@ -47,6 +47,9 @@ class SettingSpec:
     threshold: float = 0.94
     allow_bare_options: bool = False
     allow_bare_range: bool = False
+    # ★2026-12-21（口令别名方案 §3.3.2）：显式声明「可被口头别名学习」的动作表。
+    #   ((action, 中文操作名), ...)；默认空 = 不开放。带自由文本 / 数值参数的项永不声明。
+    learn_actions: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
         off_aliases=("不要开机自启", "别开机自启", "不用开机自启", "开机不要启动",
                       "不想开机自启", "别让电脑开机自启", "不要让电脑开机自启"),
         handler_key="autostart", priority=30,
+        learn_actions=(("toggle", "开关开机自启"),),
     ),
     SettingSpec(
         "voice_model_download", "音色克隆模型下载", "语音模型", "action",
@@ -90,6 +94,56 @@ SETTINGS: tuple[SettingSpec, ...] = (
         config_path=("general", "patpat_mode"),
         aliases=("patpat", "拍拍模式", "摸摸模式", "摸摸头", "拍拍头"),
         handler_key="patpat", priority=50,
+        learn_actions=(("toggle", "开关patpat模式"),),
+    ),
+    # ---- 默认输入模式（2026-12-28，v0.13.2；★v0.13.4 解耦）----
+    # 这条 spec 同时承担两件事，**语义已分开**：
+    #   · 设置页那一行「默认输入模式」= 每次打开软件时的初始输入模式（仅落 cfg，不切当前）；
+    #   · 指令入口（语音态说 / 打字态打字）= **切换当前输入模式**（handler_key="input_mode"
+    #     → main.py 只切界面 + 主流程状态，不写 cfg、不动设置页那一行）；
+    #   按钮和 Esc 仍归聊天输入区自己管。
+    SettingSpec(
+        "input_mode", "默认输入模式", "模式切换", "choice",
+        config_path=("general", "input_mode"),
+        aliases=("输入模式", "默认输入方式", "输入方式"),
+        options=(("voice", ("语音输入", "语音模式", "语音")),
+                 ("text", ("文字输入", "文字模式", "文字", "打字输入", "打字", "文本输入"))),
+        value_phrases=(
+            ("voice", ("语音输入", "语音输入模式", "切换到语音输入", "切到语音输入",
+                       "切换为语音输入", "换到语音输入", "换成语音输入", "改为语音输入",
+                       "改成语音输入", "切回语音输入", "切回语音", "切换到语音",
+                       "切到语音", "用语音输入", "改回语音输入")),
+            ("text", ("文字输入", "文字输入模式", "打字输入", "切换到文字输入", "切到文字输入",
+                      "切换为文字输入", "换到文字输入", "换成文字输入", "改为文字输入",
+                      "改成文字输入", "切换到文字", "切到文字", "切换到打字", "切到打字",
+                      "切换到打字输入", "切到打字输入", "用文字输入", "用打字输入")),
+        ),
+        handler_key="input_mode", priority=75, allow_bare_options=True,
+    ),
+    # ---- 视觉（2026-12-17，视觉方案 §5.1 / §5.3）----
+    # ★2026-12-19：设置页的「视觉」开关已删除（默认打开、恒开）⇒ 不再有 vision_enabled 这条
+    #   SettingSpec；「实时视觉」开关仍在，不开放设置注册表的语音开关；
+    #   语音只认 `commands.json` 的两条控制指令 live_on / live_off（§5.8）。
+    SettingSpec(
+        "vision_live_enabled", "实时视觉", "模式切换", "toggle",
+        config_path=("general", "vision_live_enabled"),
+        voice=False, exclude_reason="实时视觉开关涉及隐私确认，只从设置页开启",
+    ),
+    SettingSpec(
+        "vision_live_rate", "实时视觉频率", "模式切换", "choice",
+        config_path=("general", "vision_live_rate"),
+        options=(("calm", ("平静", "30 秒")), ("normal", ("普通", "15 秒")),
+                 ("dense", ("高频", "8 秒"))),
+        voice=False, exclude_reason="实时视觉频率只从设置页选择",
+    ),
+    # ---- 手部操作（2026-12-18，手部操作方案第二版；用户口径：所有操作都不需要确认卡）----
+    # ★2026-12-19：设置页的「手」开关已删除（默认打开、恒开）⇒ 不再有 hands_enabled 这条 SettingSpec；
+    # 「单轮点击次数上限」（原「步数上限」，v0.13.4 仅改文案）仍可调，不开放设置注册表的语音开关。
+    SettingSpec(
+        "hands_max_steps", "单轮点击次数上限", "模式切换", "range",
+        config_path=("general", "hands_max_steps"),
+        min_value=1, max_value=20, step=1, unit="次",
+        voice=False, exclude_reason="单轮点击次数上限只从设置页调整",
     ),
     SettingSpec(
         "close_action", "关闭主界面时", "关闭行为", "choice",
@@ -112,6 +166,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
                       "松开", "放开", "可以拖", "能拖", "拖得动", "解除锁定",
                       "取消锁定"),
         handler_key="pet_lock", priority=60,
+        learn_actions=(("toggle", "开关桌宠固定"),),
     ),
     SettingSpec(
         "volume", "音量", "桌宠调整", "range",
@@ -129,6 +184,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
                  "位置恢复一下", "位置复原", "复原位置", "移回默认位置",
                  "移动回默认位置", "移回原位"),
         handler_key="pet_reset", priority=55,
+        learn_actions=(("run", "重置角色位置"),),
     ),
     SettingSpec(
         "pet_default_side", "角色默认位置", "桌宠调整", "choice",
@@ -174,13 +230,16 @@ _OFF_SUFFIX = ("关闭", "关掉", "关一下", "关", "禁用", "停用")
 _CHOICE_TEMPLATE_VERBS = ("设为", "改成", "移到")
 _CHOICE_VERBS = ("设为", "设置成", "设置到", "调整到", "调整成", "调至", "改至",
                  "设至", "改成", "改到", "调到", "调成", "切换为", "切换成",
-                 "切换到", "切到", "换成", "换到", "改为", "换为", "移到",
+                 "切换到", "切到", "切成", "切回", "换回", "改为", "换为",
+                 "换成", "换到", "移到",
                  "移动到", "移动至", "挪到", "挪至", "放到", "放在", "放至",
                  "靠", "靠到", "靠在", "靠向", "去", "到", "待在", "呆在",
                  "站在", "站到", "停在", "停到", "待", "在", "变成", "选", "用",
                  "放", "移", "挪", "摆", "偏", "往", "向")
 _BARE_CHOICE_VERBS = ("移动到", "移动至", "移到", "挪到", "挪至", "放到", "放在",
-                      "切换到", "切到", "换到", "靠到", "靠向", "靠", "往", "向",
+                      "切换到", "切换成", "切换为", "切到", "切成", "切回",
+                      "换到", "换成", "换为", "换回", "改成", "改为", "改回",
+                      "靠到", "靠向", "靠", "往", "向",
                       "去", "待在", "呆在", "待", "站在", "停在", "停到", "放",
                       "移", "挪", "摆", "偏")
 _RANGE_HINTS = ("调", "设", "改", "变", "到", "为", "成", "加", "减", "大", "小",
@@ -216,6 +275,7 @@ _FILLER_WORDS = tuple(sorted({
     "帮我", "给我", "请", "麻烦", "把", "将", "让", "给", "我想", "我要", "我", "你",
     "能", "可以", "能否", "可否", "一下", "一遍", "一点", "一些", "点儿", "稍微", "稍",
     "吧", "啊", "呀", "哦", "喔", "啦", "嘛", "呢", "吗", "么", "好", "了", "的", "就", "也", "先",
+    "要", "需要", "想要", "应该", "得",
     "现在", "以后", "平时", "一直", "都", "再", "已经", "刚才", "马上", "立刻", "赶紧",
     "电脑", "系统", "机器", "开关", "模式", "状态", "设置", "调整", "调", "改", "换",
     "切", "选", "用", "最", "屏幕", "往", "向", "到", "在", "于", "成", "为", "位置",
@@ -297,7 +357,12 @@ def _names(spec: SettingSpec) -> tuple[str, ...]:
         seen.append(name)
         if name.endswith("模式") and len(name) > 2:
             base = name[:-2]
-            if base and base not in seen:
+            # ★2026-12-28（v0.13.2）：「输入模式」若再派生出「输入」，它会落在选项标签
+            #   「文字输入 / 语音输入」里 ⇒ 描述句「我在用文字输入」被误当成切换指令（实测）。
+            #   派生名一旦与某个选项标签互相包含就不要它（有歧义）。
+            labels = tuple(str(lbl) for _val, lbls in spec.options for lbl in lbls)
+            ambiguous = any(base in lbl or lbl in base for lbl in labels)
+            if base and base not in seen and not ambiguous:
                 seen.append(base)
     return tuple(seen)
 
@@ -725,7 +790,11 @@ def _set_path(cfg: dict, path: tuple[str, ...], value) -> None:
 def generic_value(cfg: dict, spec: SettingSpec, intent: SettingIntent):
     """普通项的统一落地（只改 cfg；写盘 / UI 同步由 main.py 负责）。"""
     if spec.kind == "toggle":
-        value = bool(intent.value)
+        if intent.action == "toggle":
+            # 学习到的开关类口令（§3.4.4）：方向永远按当前状态取反，不存方向值。
+            value = not bool(_get_path(cfg, spec.config_path))
+        else:
+            value = bool(intent.value)
     elif spec.kind == "choice":
         value = str(intent.value)
     elif spec.kind == "range":
@@ -749,6 +818,10 @@ def generic_value(cfg: dict, spec: SettingSpec, intent: SettingIntent):
 
 
 def feedback_text(spec: SettingSpec, value) -> str:
+    # ★v0.13.4：input_mode 指令只切**当前**输入模式（不写 cfg、不改设置页「默认输入模式」），
+    #   回执说「已切换到…」而不是「已把默认输入模式设为…」。
+    if spec.key == "input_mode":
+        return "已切换到文字输入" if str(value) == "text" else "已切换到语音输入"
     if spec.kind == "toggle":
         return ("已开启" if bool(value) else "已关闭") + spec.title
     if spec.kind == "choice":

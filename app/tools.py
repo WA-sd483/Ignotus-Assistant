@@ -35,6 +35,7 @@ except ImportError:          # 非 Windows：本模块整体是 Windows 专用�
     winreg = None
 
 from . import command_registry
+from . import url_memory        # 2026-12-19 五改：老师让记住的网址（称呼 → 网址）
 
 # 系统操作（关机/重启用延迟，可 shutdown /a 取消）
 # 延迟由本模块的危险级队列统一负责（见 schedule_danger），系统层面不再叠加 /t 30
@@ -164,6 +165,13 @@ DEFAULT_ALLOWED_APPS = tuple(
     if cmd.lower() not in DEFAULT_DENIED_APPS and name.lower() not in DEFAULT_DENIED_APPS
 )
 
+# ---- 手部操作（2026-12-18）：受保护窗口名单的唯一真值在 app/hands/safety.py ----
+# 默认四项：任务管理器(Taskmgr) / 注册表编辑器(regedit) / 权限提示和锁屏(固定) /
+# IgnotusAssistant 自己的窗口(固定)。和「可操作目录」「可启动软件」用同一套保存 / 读取方式。
+from .hands.safety import (  # noqa: E402
+    DEFAULT_PROTECTED_WINDOWS, FIXED_PROTECTED,
+)
+
 _perms = {
     "allowed_dirs": list(DEFAULT_ALLOWED_DIRS),
     "allowed_apps": list(DEFAULT_ALLOWED_APPS),
@@ -177,6 +185,8 @@ _perms = {
     # 开启了「免 UAC 启动」的软件名（来自 config.permissions.no_uac）。
     # 命中的软件改走计划任务启动（schtasks /run），不再弹 UAC —— 见 app/launch_task.py。
     "no_uac": [],
+    # 手不碰的窗口（程序名 或 窗口标题里的文字；两个 @ 开头的是固定项，永远保留）
+    "protected_windows": list(DEFAULT_PROTECTED_WINDOWS),
 }
 
 # 待执行的危险级操作（同一时间只保留一个，新的排程会顶掉旧的）
@@ -235,6 +245,13 @@ def apply_permissions(raw) -> dict:
         [x.strip() for x in no_uac if isinstance(x, str) and x.strip()]
         if isinstance(no_uac, list) else []
     )
+    # 手不碰的窗口（2026-12-18）：和上面几组同一套 `_pick_list` 口径；
+    # 两个固定项（@self / @secure）无论如何都要在 —— 名单可以清空，但固定项不能删。
+    protected = _pick_list(raw, "protected_windows", DEFAULT_PROTECTED_WINDOWS)
+    for _fixed in FIXED_PROTECTED:
+        if _fixed not in protected:
+            protected.append(_fixed)
+    _perms["protected_windows"] = protected
     return _perms
 
 
@@ -253,6 +270,8 @@ def default_permissions() -> dict:
         "danger_delay": 30,
         "custom_apps": {},
         "no_uac": [],
+        # 手不碰的窗口：恢复默认回到四项（方案 §6.3）
+        "protected_windows": list(DEFAULT_PROTECTED_WINDOWS),
     }
 
 
@@ -732,6 +751,123 @@ def _search_in_edge(keyword: str) -> bool:
     return _open_in_edge(search_url)
 
 
+_BA_OPEN_SUFFIXES = ("给打开", "打开一下", "开一下", "打开", "开开", "启动", "运行")
+
+
+_OPEN_TAIL_PARTICLES = "了啦呀啊哦哈嘛呢吧呗喔"
+_OPEN_LEAD_WORDS = (
+    "我现在", "我这就", "我马上", "我一会儿", "我待一会儿", "我待会", "我待会儿",
+    "现在我", "现在", "那就", "那", "我",
+)
+
+
+def _open_variants(base: str) -> list:
+    """★2026-12-22（v0.11.1）：口语打开句的变体 —— 去尾部语气词 / 去开头口语主语。
+
+    真机失败例：「我现在想看抖音了。」「我想看抖音了」旧改写一条都对不上
+    （开头「我现在」挡在「我想看」前、末尾「了」粘在对象上），于是掉进「疑似指令」。
+    只剥固定词表的边界词，不做中缀 / 模糊。
+    """
+    out: list = []
+
+    def add(x: str) -> None:
+        x = str(x or "").strip(" ，,")
+        if x and x not in out:
+            out.append(x)
+
+    add(base)
+    add(base.rstrip(_OPEN_TAIL_PARTICLES).strip())
+    for start in list(out):
+        cur = start
+        for _ in range(3):
+            for w in _OPEN_LEAD_WORDS:
+                if cur.startswith(w) and len(cur) > len(w):
+                    cur = cur[len(w):].strip(" ，,")
+                    break
+            else:
+                break
+        add(cur)
+        add(cur.rstrip(_OPEN_TAIL_PARTICLES).strip())
+    return out
+
+
+def _rephrase_open(text: str):
+    """★2026-12-19 七改：把「把X打开」「你能打开X吗」「我想看X」这类口语改写成「打开X」。
+
+    返回 [(改写后的句子, only_open_url)]；`only_open_url` = 只接受 open_url 动作
+    （「我想看X」不改写成随便搜索）。
+    ★2026-12-22（v0.11.1）：先展开口语变体（去「我现在 / 我 / 了 / 啦」等边界词），
+    让「我现在想看抖音了。」→「打开抖音」；「打开抖音了」也给出「打开抖音」候选。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return []
+    base = s.rstrip("。.!！?？~～ ")
+    out: list = []
+    seen: set = set()
+
+    def emit(alt: str, only_url: bool) -> None:
+        alt = str(alt or "").strip(" ，,")
+        if not alt or alt == base or alt == s:
+            return
+        key = (alt, bool(only_url))
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(key)
+
+    def _clean_who(x: str) -> str:
+        for w in ("你能不能", "你可不可以", "你可以帮我", "你能帮我", "你帮我", "你能", "你可以"):
+            x = x.replace(w, "帮我" if w.endswith("帮我") else "")
+        return x
+
+    for b in _open_variants(base):
+        if b != base:
+            # 只去边界词后的整句（「打开抖音了」→「打开抖音」）本身就是一个候选
+            emit(b, False)
+        # 1) 「你能打开X吗 / 你可以打开X吗 / 你帮我打开X」
+        for pre in ("你能不能", "你可不可以", "你能帮我", "你可以帮我", "你能", "你可以", "你帮我"):
+            if b.startswith(pre):
+                rest = b[len(pre):].lstrip("，, ")
+                if rest:
+                    if pre.endswith("帮我") and not rest.startswith("帮我"):
+                        rest = "帮我" + rest
+                    emit(rest, False)
+                    emit(rest.rstrip("吗嘛呢"), False)
+                break
+        # 2) 「把X打开」→「打开X」（也处理带前缀的「你能把X打开吗」）
+        if "把" in b:
+            i = b.index("把")
+            pre = b[:i].replace("你能不能", "").replace("你可不可以", "")
+            pre = pre.replace("你能", "").replace("你可以", "")
+            tail = b[i + 1:].strip(" ，,").rstrip("吗嘛吧啊哦呀" + _OPEN_TAIL_PARTICLES)
+            tail = tail.rstrip("。.!！?？ ")
+            for suf in _BA_OPEN_SUFFIXES:
+                if tail.endswith(suf):
+                    obj = tail[:-len(suf)].strip(" ，,")
+                    if obj:
+                        emit(_clean_who(pre) + "打开" + obj, False)
+                    break
+        # 2.5) 「点开X / 帮我点开X / 点一下X / 帮我开X」→「打开X」
+        for _pre in ("帮我点一下", "帮我点开", "点一下", "点开", "帮我开一下", "帮我开"):
+            if b.startswith(_pre):
+                rest = b[len(_pre):].lstrip("，, ")
+                if rest:
+                    emit(("帮我" if _pre.startswith("帮我") else "") + "打开" + rest, False)
+                break
+        # 3) 「我想看X / 看看X / 帮我看X / 给我看X / 去X / 进入X」—— 只在最终命中记住的网址
+        #    （open_url）时才接受（★2026-12-29 v0.13.3：补「帮我看 / 给我看 / 替我看」前缀）
+        for pat in (r"^(?:(?:你|请)?(?:帮我|给我|替我)?)?(?:我)?(?:现在|这就|马上)?(?:想要|想|要)?(?:看一下|看一看|看看|看|刷)(.+)$",
+                    r"^去(.+)$", r"^进入?(.+)$"):
+            m = re.match(pat, b)
+            if not m:
+                continue
+            obj = m.group(1).strip(" ，,").rstrip(_OPEN_TAIL_PARTICLES + "。.!！?？ ")
+            if obj:
+                emit("打开" + obj, True)
+    return out
+
+
 def detect_action(text: str, wake_words=()):
     """从用户文本检测操作意图。返回动作 dict 或 None。
 
@@ -739,11 +875,12 @@ def detect_action(text: str, wake_words=()):
     `command_registry.match_action`。软件名来自 `APP_MAP + 权限里登记的自定义软件`，
     目录名来自 `DIR_MAP`；新增软件 / 新说法只改数据（`app/data/commands.json` 或
     `command_aliases.json`），不改本函数。
+    ★2026-12-19 七改：「把X打开」「你能打开X吗」「我想看X」直接匹配不到 → 改写成「打开X」再匹配一次
+    （「我想看X」只接受 `open_url`，不会变成随便搜索）。
     """
     if not text:
         return None
-    return command_registry.match_action(
-        text,
+    _kw = dict(
         apps=list(APP_MAP.items()) + list(_perms.get("custom_apps", {}).items()),
         dirs=DIR_MAP,
         aliases=command_registry.app_aliases(),
@@ -752,6 +889,20 @@ def detect_action(text: str, wake_words=()):
         resolve_web=_resolve_web,
         wake_words=wake_words,
     )
+    result = command_registry.match_action(text, **_kw)
+    if result is not None and result.get("type") != "search":
+        return result
+    # ★2026-12-22（v0.11.1）：原句只给出弱结果（search / None）时，用口语改写再试一次；
+    #   改写结果不能退化成 search（否则「打开抖音了」永远停在搜「抖音了」），
+    #   全部失败仍返回原结果（保持旧的搜索兜底）。
+    for alt, only_url in _rephrase_open(text):
+        alt_result = command_registry.match_action(alt, **_kw)
+        if not alt_result or alt_result.get("type") == "search":
+            continue
+        if only_url and alt_result.get("type") != "open_url":
+            continue
+        return alt_result
+    return result
 
 
 def asr_hotword_terms(wake_words=()) -> tuple[str, ...]:
@@ -793,7 +944,14 @@ def uncertain_action(text: str, wake_words=()) -> bool:
 
 
 def _resolve_open(keyword: str):
-    """打开 XXX 的分层查找：路径 → 本地文件/文件夹 → 书签 → Bing 搜索。"""
+    """打开 XXX 的分层查找：★记住的网址 → 路径 → 本地文件/文件夹 → 书签 → Bing 搜索。
+
+    ★2026-12-19 六改（用户要求「将查询记忆加入打开指令的第一步」）：老师让记住的网址账本
+    （`url_memory`）**第一个查** —— 命中就直接 `open_url`；没命中再走原来的分层查找。
+    """
+    remembered = url_memory.action_for(keyword)
+    if remembered:
+        return remembered
     # 明确路径
     if is_path(keyword):
         return {"type": "open_path", "label": keyword, "target": keyword}
@@ -824,6 +982,10 @@ def _resolve_web(keyword: str):
         safe = normalize_web_url(raw)
         if safe:
             return {"type": "open_url", "label": raw, "target": safe}
+    # ★2026-12-19 五改：记住过的网址也要认（「打开QIQI直播间的网页版」）
+    remembered = url_memory.action_for(raw)
+    if remembered:
+        return remembered
     kw = normalize_keyword(raw)
     return _bookmark_action(_bookmark_matches(raw), kw)
 

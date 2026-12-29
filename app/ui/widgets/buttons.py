@@ -71,6 +71,13 @@ class QPushButton(_QPushButton):
             if hover or down:
                 return (COLOR_BLUE_LIGHT, None, 15.0)
             return (None, None, 15.0)
+        if name == "leftSubNavBtn":
+            # 设置区「记忆管理」下的子菜单（记忆 / 整理 / 遗忘）：
+            # 选中**只让字体变粗**（2026-12-20 用户口径；颜色与未选中相同、常态不铺底色）；
+            # 鼠标悬停时**不论选中与否**都是浅蓝底（不再用蓝色底）。
+            if hover or down:
+                return (COLOR_BLUE_LIGHT, None, 12.0)
+            return (None, None, 12.0)
         if name == "floatActionBtn":
             return (COLOR_BLUE_SOFT if (hover or down) else COLOR_BLUE_LIGHT, None, 8.0)
         return None

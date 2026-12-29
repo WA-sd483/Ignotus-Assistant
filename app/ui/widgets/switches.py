@@ -193,11 +193,20 @@ class _SideSwitch(QWidget):
     ON_INK = COLOR_WHITE   # 选中段的字 = 浅色
     OFF_INK = COLOR_TEXT  # 未选中段的字 = 深色
 
-    def __init__(self, value="right", parent=None):
+    def __init__(self, value="right", parent=None, *, values=None, labels=None):
         super().__init__(parent)
+        # ★v0.13.2 泛化：默认仍是「左侧 ｜ 右侧」（桌宠默认位置）；「默认输入模式」两颗分别传
+        #   values=INPUT_MODES + labels=("语音", "文字")。两段固定：第 1 个值 = 左段。
+        vals = tuple(values) if values is not None else PET_SIDES
+        _labels_ok = labels is not None and len(tuple(labels)) == 2
+        if len(vals) != 2:
+            vals = PET_SIDES
+            _labels_ok = False          # 值整套回退时标签也得回退，否则两段对不上
+        self._values = vals
+        self._labels = tuple(labels) if _labels_ok else ("左侧", "右侧")
         self.setFixedSize(self.SEG_W * 2 + self.PAD * 2, self.HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
-        self._value = value if value in PET_SIDES else "right"
+        self._value = value if value in self._values else self._values[1]
         self._src = self._knob_rect(self._value)
         self._dst = QRectF(self._src)
         self._rect = QRectF(self._src)          # 当前帧的滑块矩形（会拉长 / 平移）
@@ -216,7 +225,7 @@ class _SideSwitch(QWidget):
         r = QRectF(self.rect())
         x0 = r.left() + self.PAD
         x1 = r.right() - self.PAD - self.SEG_W
-        x = x0 if value == "left" else x1
+        x = x0 if value == self._values[0] else x1
         return QRectF(x, r.top() + self.PAD, self.SEG_W, r.height() - 2 * self.PAD)
 
     # ---- 状态 ----
@@ -224,9 +233,17 @@ class _SideSwitch(QWidget):
     def value(self) -> str:
         return self._value
 
+    def values(self) -> tuple:
+        """两段各自代表的值（第 1 个 = 左段，第 2 个 = 右段）。"""
+        return self._values
+
+    def labels(self) -> tuple:
+        """两段显示的文字（第 1 个 = 左段，第 2 个 = 右段）。"""
+        return self._labels
+
     def set_value(self, value, animate=True):
-        """把滑块拨到 `"left"` / `"right"`。★**只动视觉**，不发 `changed`（外部同步用）。"""
-        v = value if value in PET_SIDES else "right"
+        """把滑块拨到左 / 右段的值。★**只动视觉**，不发 `changed`（外部同步用）。"""
+        v = value if value in self._values else self._values[1]
         target = self._knob_rect(v)
         if v == self._value and not self._active and self._rect == target:
             return
@@ -266,7 +283,7 @@ class _SideSwitch(QWidget):
     def mousePressEvent(self, e):
         """点左 / 右半区即选中那一侧；**点已选中的那一半不回调**（避免重复落位 / 复发通知）。"""
         if e.button() == Qt.LeftButton:
-            v = "left" if e.position().x() < self.width() / 2.0 else "right"
+            v = self._values[0] if e.position().x() < self.width() / 2.0 else self._values[1]
             if v != self._value:
                 self.set_value(v)          # 先切视觉，再通知（面板落地后可能回拨）
                 self.changed.emit(v)
@@ -293,13 +310,13 @@ class _SideSwitch(QWidget):
                      for i in range(2)]
             # 先画未选中态深字，再把同一段字裁剪到滑块里画白字 ⇒ 一个字的左右两半可以
             # 分别是深 / 白，边界随滑块实时移动（不再做整段交叉淡入）。
-            for cell, text in zip(cells, ("左侧", "右侧")):
+            for cell, text in zip(cells, self._labels):
                 p.setPen(QColor(self.OFF_INK))
                 p.drawText(cell, Qt.AlignCenter, text)
             p.save()
             p.setClipPath(continuous_rect_path(knob, self.RADIUS - self.PAD))
             p.setPen(QColor(self.ON_INK))
-            for cell, text in zip(cells, ("左侧", "右侧")):
+            for cell, text in zip(cells, self._labels):
                 p.drawText(cell, Qt.AlignCenter, text)
             p.restore()
         finally:

@@ -383,6 +383,8 @@ class ApiPanel(_MessagePanel, QWidget):
                 #   写死了「编辑一条方舟条目」时就会错配成 DeepSeek 的模型。
                 ("base_url", "接口地址：", "", DEFAULT_BASE_URL, False, providers.address_items()),
                 ("model", "模型名：", "", DEFAULT_MODEL, False, []),
+                # 第 7 项 "checkbox" ⇒ 勾选项（2026-12-17 视觉方案 §3.5：不按模型名维护名单）
+                ("vision", "支持看图", "", False, False, None, "checkbox"),
             ],
             self,
         )
@@ -410,6 +412,7 @@ class ApiPanel(_MessagePanel, QWidget):
             #   config 后 `ai.py` 拿它拼 URL ⇒ **请求全挂**（而且不报错）。这里再剥一层。
             "base_url": providers.base_url_of(dlg.get("base_url")) or DEFAULT_BASE_URL,
             "model": dlg.get("model") or DEFAULT_MODEL,
+            "vision": bool(dlg.get("vision")),
         })
         # 新添加的即成为**该角色**的当前 API（只影响这一个角色，另一个纹丝不动）
         set_current_api(self.cfg, name, self._role_key)
@@ -467,6 +470,7 @@ class ApiPanel(_MessagePanel, QWidget):
                 ("base_url", "接口地址：", "", _url0, False, providers.address_items()),
                 # 模型初值 = 条目里存的原值（自定义过的模型名靠 `preserve_unknown` 留住）
                 ("model", "模型名：", "", entry.get("model") or DEFAULT_MODEL, False, []),
+                ("vision", "支持看图", "", bool(entry.get("vision")), False, None, "checkbox"),
             ],
             self,
         )
@@ -487,6 +491,7 @@ class ApiPanel(_MessagePanel, QWidget):
         # ★双保险，理由同 `_add_api`（用户手改那一行 ⇒ 文本匹配不上候选项 ⇒ 会漏出前缀）
         entry["base_url"] = providers.base_url_of(dlg.get("base_url")) or DEFAULT_BASE_URL
         entry["model"] = dlg.get("model") or DEFAULT_MODEL
+        entry["vision"] = bool(dlg.get("vision"))
         if current_api_name(self.cfg, self._role_key) == old_name:
             set_current_api(self.cfg, new_name, self._role_key)
         save_config(self.cfg)

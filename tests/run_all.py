@@ -9,6 +9,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 try:  # 控制台重定向 / GBK 控制台下保证中文与 − 这类字符能打出去
@@ -26,10 +27,14 @@ except Exception:  # noqa: BLE001
 #   ★要跑**真**后端：`IGNOTUS_NO_AUDIO=0 .venv/Scripts/python.exe tests/run_all.py`。
 CHILD_ENV = dict(os.environ, PYTHONIOENCODING="utf-8",
                  IGNOTUS_NO_AUDIO=os.environ.get("IGNOTUS_NO_AUDIO", "1"))
+# 记忆数据（2026-12-16）：测试必须通过 IGNOTUS_MEMORY_DIR 把记忆目录指到临时位置
+# （方案 §4.2 / §7.7），绝不让任何一套读写真实用户记忆。
+CHILD_ENV.setdefault("IGNOTUS_MEMORY_DIR",
+                     tempfile.mkdtemp(prefix="ignotus_test_memory_"))
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
-SUITES = ["smoke_foundation", "smoke_asr_router", "smoke_commands", "smoke_settings", "smoke_permissions", "smoke_api", "smoke_tts",
+SUITES = ["smoke_foundation", "smoke_asr_router", "smoke_commands", "smoke_memory", "smoke_learning", "smoke_vision", "smoke_hands", "smoke_settings", "smoke_permissions", "smoke_api", "smoke_tts",
           "smoke_autostart", "smoke_pipeline", "smoke_pet", "smoke_sleep",
           "reply_probe", "smoke_health"]
 

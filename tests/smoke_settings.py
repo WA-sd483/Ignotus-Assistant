@@ -94,6 +94,35 @@ check("★save_config 把 pet_default_side 写进 config.json",
 check("★闭环：写盘后再 load_config 仍是 left（= 真机「关掉软件再打开」）",
       cfgmod.load_config()["general"]["pet_default_side"] == "left")
 
+# ---- 默认输入模式（input_mode，2026-12-28 v0.13.2）----
+check("默认 input_mode == \"voice\"（不配也落在语音输入，行为不变）",
+      cfgmod.load_config()["general"]["input_mode"] == "voice",
+      str(cfgmod.load_config()["general"]))
+check("INPUT_MODES 只有 voice / text 两个真值（全项目唯一字面量）",
+      tuple(cfgmod.INPUT_MODES) == ("voice", "text"), str(cfgmod.INPUT_MODES))
+check("default_input_mode(cfg) 是读它的唯一入口：缺键 / 脏值 / general 非 dict 都兜底 voice",
+      cfgmod.default_input_mode({}) == "voice"
+      and cfgmod.default_input_mode({"general": {"input_mode": 7}}) == "voice"
+      and cfgmod.default_input_mode({"general": "boom"}) == "voice"
+      and cfgmod.default_input_mode({"general": {"input_mode": "text"}}) == "text")
+tmp_cfg.write_text(json.dumps({"general": {"input_mode": "  TEXT  "}}), encoding="utf-8")
+check("input_mode 归一化（去空格 + 小写）",
+      cfgmod.load_config()["general"]["input_mode"] == "text",
+      str(cfgmod.load_config()["general"]))
+tmp_cfg.write_text(json.dumps({"general": {"input_mode": "boom"}}), encoding="utf-8")
+check("非法 input_mode 回退 voice",
+      cfgmod.load_config()["general"]["input_mode"] == "voice")
+check("★input_mode **要落盘**：不在 _RUNTIME_ONLY_GENERAL 里（否则切了下次启动就丢）",
+      "input_mode" not in cfgmod._RUNTIME_ONLY_GENERAL,
+      str(cfgmod._RUNTIME_ONLY_GENERAL))
+cfgmod.save_config({"general": {"close_action": "tray", "input_mode": "text"},
+                    "volume": 0.5})
+check("★save_config 把 input_mode 写进 config.json",
+      json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("input_mode") == "text",
+      str(json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"]))
+check("★闭环：写盘后再 load_config 仍是 text（= 重启后按默认输入模式进打字态）",
+      cfgmod.load_config()["general"]["input_mode"] == "text")
+
 # ---- 静音模式：**落盘的偏好**（2026-09-29 用户口径「完全退出后重开要保留开关状态」）----
 # ★改口径前它是「纯运行时、每次启动从关开始」（当时的理由是「上次静音着退出 ⇒ 这次一声
 #   不吭，用户会以为软件坏了」）；现在与 lock_pet 同类 —— 用户已知情并明确要求持久化。
@@ -1451,9 +1480,9 @@ _perm._rebuild()
 settle(150)
 
 groups = _perm._body.findChildren(gui._CollapsibleGroup)
-check("可折叠分组恰为 4 个（目录 / 软件 / 操作类型 / 禁止词）",
-      len(groups) == 4, str(len(groups)))
-check("四组默认全部为「收起」", all(g.is_collapsed() for g in groups),
+check("可折叠分组恰为 5 个（目录 / 软件 / 操作类型 / 禁止词 / 禁止点击窗口）",
+      len(groups) == 5, str(len(groups)))
+check("五组默认全部为「收起」", all(g.is_collapsed() for g in groups),
       str([g.is_collapsed() for g in groups]))
 check("收起态内容区不可见", all(not g._content.isVisible() for g in groups))
 check("默认状态表记录为收起", _perm._group_state == _perm.DEFAULT_GROUP_COLLAPSED,
@@ -1461,8 +1490,8 @@ check("默认状态表记录为收起", _perm._group_state == _perm.DEFAULT_GROU
 
 # 结构：添加按钮位于【标题行右端、展开箭头左侧】，不再是卡片外的独立行
 groups_with_btn = [g for g in groups if g._add_btn is not None]
-check("三个白名单分组各自带添加按钮",
-      len(groups_with_btn) == 3, str(len(groups_with_btn)))
+check("四个可添加分组各自带添加按钮（三个白名单 + 2026-12-18 手不碰的窗口）",
+      len(groups_with_btn) == 4, str(len(groups_with_btn)))
 check("添加按钮在标题行内（卡片外的独立按钮行已取消）",
       all(g._head.isAncestorOf(g._add_btn) and g._add_btn.parent() is g._head_btns
           for g in groups_with_btn),
@@ -1498,9 +1527,9 @@ check("大字与小字是同一个富文本控件（一个整体，标题行内�
 check("分组标题**只剩大字**：说明小字已删（标题块里只有一个 <div>）",
       all(g._title_lbl.text().count("<div") == 1 for g in groups),
       str([g._title_lbl.text().count("<div") for g in groups]))
-check("四个分组换成新文案（可操作目录/文件夹 · 可启动软件 · 可操作类型 · 禁止关键词）",
+check("五个分组换成新文案（可操作目录/文件夹 · 可启动软件 · 可操作类型 · 禁止关键词 · 禁止点击窗口）",
       all(name in g._title_lbl.text() for g, name in zip(
-          groups, ("可操作目录/文件夹", "可启动软件", "可操作类型", "禁止关键词"))),
+          groups, ("可操作目录/文件夹", "可启动软件", "可操作类型", "禁止关键词", "禁止点击窗口"))),
       str([g._title_lbl.text()[:60] for g in groups]))
 # 说明小字**只留「危险操作延迟」那一条**（2026-09-18 用户口径：权限页其余小字全删）
 _perm_gray = [lb.text() for lb in _perm.findChildren(QLabel)
@@ -1918,9 +1947,9 @@ _act_group.set_collapsed(False, animate=False)
 _perm._rebuild()
 settle(200)
 _g2 = _perm._body.findChildren(gui._CollapsibleGroup)
-check("rebuild 后仍是 4 个分组", len(_g2) == 4, str(len(_g2)))
+check("rebuild 后仍是 5 个分组", len(_g2) == 5, str(len(_g2)))
 check("rebuild 后展开状态被保留（面板内刷新不弹回）",
-      [g.is_collapsed() for g in _g2] == [True, True, False, True],
+      [g.is_collapsed() for g in _g2] == [True, True, False, True, True],
       str([g.is_collapsed() for g in _g2]))
 
 # 页面切换 → 重新进入权限管理必须变回全收起
@@ -1932,7 +1961,7 @@ win._show_settings_page(win._settings_index["permissions"])
 settle()
 _g3 = _perm._body.findChildren(gui._CollapsibleGroup)
 check("切回权限管理：分组全部回到收起",
-      len(_g3) == 4 and all(g.is_collapsed() for g in _g3),
+      len(_g3) == 5 and all(g.is_collapsed() for g in _g3),
       str([g.is_collapsed() for g in _g3]))
 check("切回权限管理：状态表也一并复位", _perm._group_state == _perm.DEFAULT_GROUP_COLLAPSED,
       str(_perm._group_state))
@@ -2570,6 +2599,246 @@ _perm._rebuild()
 settle(200)
 
 
+# ========== 4i. 记忆管理：左栏子菜单 + 同一页滚动分区（2026-12-20）==========
+print("== 4i. 记忆管理：左栏子菜单 + 同一页滚动分区 ==")
+_mem_idx = win._settings_index["memory"]
+_mem_panel = win._settings_panels["memory"]
+_sub = getattr(win, "_memory_submenu", None)
+check("左栏「记忆管理」下挂了可展开子菜单 _memory_submenu（记忆 / 整理 / 遗忘）",
+      _sub is not None and list(_sub.buttons) == ["memory", "organize", "forget"]
+      and [b.text() for b in _sub.buttons.values()] == ["记忆", "整理", "遗忘"],
+      str(list(_sub.buttons) if _sub is not None else None))
+check("子菜单不是独立页面：_settings_nav_btns 仍只有 3 个主项、右栏页面数不变",
+      len(win._settings_nav_btns) == len(win.SETTINGS_ITEMS)
+      and all(b not in [x for _i, x in win._settings_nav_btns]
+              for b in _sub.buttons.values())
+      and win._right_stack.count() == 4 + len(win.SETTINGS_ITEMS))
+
+# 离开记忆管理页：子菜单收起。进入：下拉展开（200ms / 16ms tick 高度动画）。
+win._show_settings_page(win._settings_index["general"])
+settle(450)
+check("通用设置页：记忆子菜单收起（高度 0、隐藏、is_expanded False）",
+      not _sub.is_expanded() and _sub.height() == 0 and _sub.isHidden(),
+      f"exp={_sub.is_expanded()} h={_sub.height()} hidden={_sub.isHidden()}")
+win._show_settings_page(_mem_idx)
+settle(500)
+check("点「记忆管理」→ 子菜单下拉展开（可见、高度 = 内容高 > 80px）",
+      _sub.is_expanded() and _sub.isVisible()
+      and _sub.height() == _sub._content_height() and _sub.height() > 80,
+      f"h={_sub.height()} content={_sub._content_height()}")
+from PySide6.QtCore import QPoint as _QP4i  # noqa: E402
+_sub_tl = _sub.mapTo(win._left_settings_page, _QP4i(0, 0))
+check("★子菜单水平居中（不再向右偏）：容器中心 == 左栏页中线、左右留白相等",
+      abs((_sub_tl.x() + _sub.width() / 2.0) - win._left_settings_page.width() / 2.0) <= 1.0
+      and _sub_tl.x() == win._left_settings_page.width() - _sub_tl.x() - _sub.width(),
+      f"x={_sub_tl.x()} w={_sub.width()} page_w={win._left_settings_page.width()}")
+
+# 选中态（2026-12-20 二改）：只让字体加粗（不改颜色）；hover 不论选中与否都浅蓝底
+_mb = _sub.buttons["memory"]
+_mb_qss = _mb.styleSheet()
+check("★选中子菜单：只让字体加粗（不改白字 / 不改 #0C447C 颜色），不铺背景",
+      _mb.isChecked() and "QPushButton:checked{font-weight:bold;}" in _mb_qss
+      and "color:#FFFFFF" not in _mb_qss
+      and ":checked{background" not in _mb_qss
+      and "background:transparent" in _mb_qss)
+_mb_hover_surf = None
+_mb_normal_surf = None
+try:
+    _mb.underMouse = lambda: False
+    _mb_normal_surf = _mb._surface()
+    _mb.underMouse = lambda: True
+    _mb_hover_surf = _mb._surface()
+finally:
+    del _mb.underMouse
+check("★选中子菜单常态透明；hover 也改用浅蓝底 #E6F1FB（不再是蓝色底）",
+      _mb_normal_surf is not None and _mb_normal_surf[0] is None
+      and _mb_hover_surf is not None and _mb_hover_surf[0] == "#E6F1FB",
+      f"normal={_mb_normal_surf!r} hover={_mb_hover_surf!r}")
+_ob = _sub.buttons["organize"]
+try:
+    _ob.underMouse = lambda: False
+    _ob_normal_surf = _ob._surface()
+    _ob.underMouse = lambda: True
+    _ob_hover_surf = _ob._surface()
+finally:
+    del _ob.underMouse
+check("未选中子菜单常态透明；hover 时也是浅蓝底 #E6F1FB（与选中态同一套悬停反馈）",
+      _ob_normal_surf is not None and _ob_normal_surf[0] is None
+      and _ob_hover_surf is not None and _ob_hover_surf[0] == "#E6F1FB",
+      f"normal={_ob_normal_surf!r} hover={_ob_hover_surf!r}")
+
+# 展开 / 收起动画：与权限卡片同一套 QTimer 高度动画（200ms / 16ms，逐帧递增 / 递减、无回弹）
+_sub.set_expanded(False, animate=False)
+settle(20)
+_exp_target = _sub._content_height()
+_sample_h = []
+_sub.set_expanded(True, animate=True)
+_guard = 0
+while _sub._timer.isActive() and _guard < 40:
+    QTest.qWait(12)
+    _sample_h.append(_sub.height())
+    _guard += 1
+QTest.qWait(20)
+check("★子菜单展开动画：200ms / 16ms tick，高度逐帧单调递增、终值 = 内容高（同卡片展开，无回弹）",
+      _sub.ANIM_MS == 200 and _sub.TICK_MS == 16
+      and len(_sample_h) >= 6
+      and all(b >= a for a, b in zip(_sample_h, _sample_h[1:]))
+      and len(set(_sample_h)) >= 4
+      and _sub.height() == _exp_target and _sub.isVisible(),
+      f"samples={_sample_h} target={_exp_target} now={_sub.height()}")
+_collapse_h = []
+_sub.set_expanded(False, animate=True)
+_guard = 0
+while _sub._timer.isActive() and _guard < 40:
+    QTest.qWait(12)
+    _collapse_h.append(_sub.height())
+    _guard += 1
+QTest.qWait(20)
+check("★子菜单收起动画：高度逐帧递减、结束为 0 并隐藏",
+      len(_collapse_h) >= 6
+      and all(b <= a for a, b in zip(_collapse_h, _collapse_h[1:]))
+      and _sub.height() == 0 and not _sub.isVisible() and not _sub.is_expanded(),
+      f"samples={_collapse_h} h={_sub.height()}")
+_sub.set_expanded(True, animate=False)
+settle(20)
+
+# ---- 2026-12-20 二改：已选中的「记忆管理」重复点击 = 无响应（不闪、不刷新、不动画）----
+_mem_nav_btn = dict(win._settings_nav_btns)[_mem_idx]
+_tog4i = []
+
+
+def _on_tog4i(v):
+    _tog4i.append(v)
+
+
+_mem_nav_btn.toggled.connect(_on_tog4i)
+_orig_refresh4i = win._refresh_settings_panel
+_calls4i = []
+
+
+def _wrap_refresh4i(*a, **k):
+    _calls4i.append(1)
+    return _orig_refresh4i(*a, **k)
+
+
+win._refresh_settings_panel = _wrap_refresh4i
+try:
+    _idx4i = win._right_stack.currentIndex()
+    QTest.mouseClick(_mem_nav_btn, Qt.LeftButton)
+    QTest.qWait(30)
+    check("★重复点击已选中的「记忆管理」：按钮不 toggle（toggled 信号 0 次）、不发刷新、不切页、选中仍「记忆」",
+          _tog4i == [] and _calls4i == []
+          and win._right_stack.currentIndex() == _idx4i
+          and _mem_nav_btn.isChecked()
+          and win._right_stack._sliding is None and _mem_panel._scroll_lock is False
+          and _sub.active_key() == "memory",
+          f"toggled={_tog4i} calls={len(_calls4i)}")
+finally:
+    win._refresh_settings_panel = _orig_refresh4i
+    try:
+        _mem_nav_btn.toggled.disconnect(_on_tog4i)
+    except (RuntimeError, TypeError):
+        pass
+
+# 正对照：点另一个设置项仍然能切换
+_gen_nav_btn = dict(win._settings_nav_btns)[win._settings_index["general"]]
+QTest.mouseClick(_gen_nav_btn, Qt.LeftButton)
+settle(250)
+check("正对照：点「通用设置」能正常切页并选中（不是把导航点死了）",
+      win._right_stack.currentIndex() == win._settings_index["general"]
+      and _gen_nav_btn.isChecked() and not _mem_nav_btn.isChecked())
+win._show_settings_page(_mem_idx)
+settle(450)
+
+# 点击子菜单 → 右侧平滑滚动（同一页面）；反向滚动 → 子菜单选中态跟随
+_mem_panel._body.setMinimumHeight(2400)
+settle(80)
+_membar = _mem_panel._scroll.verticalScrollBar()
+_idx_before = win._right_stack.currentIndex()
+_sub.buttons["organize"].click()
+check("★点「整理」：选中 = organize；右侧开始 300ms OutCubic 平滑滚动（不是瞬间跳）；仍在同一记忆管理页",
+      _mem_panel.active_section() == "organize"
+      and _sub.active_key() == "organize"
+      and _sub.buttons["organize"].isChecked() and not _sub.buttons["memory"].isChecked()
+      and _mem_panel._scroll_anim is not None and _mem_panel._scroll_anim.duration() == 300
+      and win._right_stack.currentIndex() == _idx_before == _mem_idx
+      and win._right_stack.count() == 4 + len(win.SETTINGS_ITEMS),
+      f"active={_mem_panel.active_section()} key={_sub.active_key()} anim={_mem_panel._scroll_anim}")
+QTest.qWait(120)
+_mid_scroll = _membar.value()
+check("滑动途中：滚动条在起点与目标之间（动画进行中），选中态保持「整理」",
+      0 < _mid_scroll <= _mem_panel._section_target("organize")
+      and _mem_panel._scroll_lock is True and _sub.active_key() == "organize",
+      f"mid={_mid_scroll} target={_mem_panel._section_target('organize')}")
+QTest.qWait(450)
+check("滑动结束：滚动条落在「整理」小标题处、选中态仍是「整理」、锁已释放",
+      _membar.value() == _mem_panel._section_target("organize")
+      and _mem_panel.active_section() == "organize" and _sub.active_key() == "organize"
+      and _mem_panel._scroll_anim is None and _mem_panel._scroll_lock is False,
+      f"value={_membar.value()} target={_mem_panel._section_target('organize')}")
+_sub.buttons["forget"].click()
+QTest.qWait(500)
+check("点「遗忘」：右侧滚到遗忘分区、选中态 = forget",
+      _mem_panel.active_section() == "forget" and _sub.active_key() == "forget"
+      and _membar.value() == _mem_panel._section_target("forget"))
+check("子菜单只选中一项（不同时亮两个）",
+      sum(1 for b in _sub.buttons.values() if b.isChecked()) == 1)
+_membar.setValue(0)
+QTest.qWait(30)
+check("★反向联动：把右侧滚动到顶 → 子菜单选中态跟着回到「记忆」",
+      _mem_panel.active_section() == "memory" and _sub.active_key() == "memory"
+      and _sub.buttons["memory"].isChecked() and not _sub.buttons["forget"].isChecked())
+_membar.setValue(_membar.maximum())
+QTest.qWait(30)
+check("★反向联动：把右侧滚动到底 → 子菜单选中态跟着变「遗忘」",
+      _mem_panel.active_section() == "forget" and _sub.active_key() == "forget")
+_mem_panel._body.setMinimumHeight(0)
+settle(60)
+
+# 进入 / 离开记忆管理页的子菜单展开 / 收起 + 返回顶端复位选中
+win._show_settings_page(win._settings_index["general"])
+settle(500)
+check("离开记忆管理页 → 子菜单收起、无选中残留",
+      not _sub.is_expanded() and _sub.height() == 0 and _sub.active_key() == "")
+win._show_settings_page(_mem_idx)
+settle(550)
+check("重新进入记忆管理页：子菜单重新展开；滚动区回顶、选中态复位「记忆」",
+      _sub.is_expanded() and _sub.height() == _sub._content_height()
+      and _mem_panel._scroll.verticalScrollBar().value() == 0
+      and _mem_panel.active_section() == "memory" and _sub.active_key() == "memory",
+      f"h={_sub.height()} value={_mem_panel._scroll.verticalScrollBar().value()} "
+      f"active={_mem_panel.active_section()}/{_sub.active_key()}")
+
+# ---- 2026-12-20 二改：卡顿优化 —— 数据没变时再次进入不重建 500+ 个子控件 ----
+_head4i = _mem_panel._section_heads["memory"]
+_learn4i = _mem_panel._learn_label
+check("refresh_if_stale：数据指纹没变 → 返回 False（不重建）",
+      _mem_panel.refresh_if_stale() is False
+      and _mem_panel._section_heads["memory"] is _head4i
+      and _mem_panel._learn_label is _learn4i)
+win._show_settings_page(win._settings_index["general"])
+settle(400)
+win._show_settings_page(_mem_idx)
+settle(500)
+check("★数据没变时再次进入记忆管理：复用原控件树（小标题 / 状态行仍是同一对象）、回顶并选「记忆」",
+      _mem_panel._section_heads["memory"] is _head4i
+      and _mem_panel._learn_label is _learn4i
+      and _mem_panel._scroll.verticalScrollBar().value() == 0
+      and _mem_panel.active_section() == "memory" and _sub.active_key() == "memory")
+_mem_panel._last_signature = ("force-stale",)
+check("★数据指纹变了（模拟后台整理写了记忆）：refresh_if_stale 返回 True 并重建",
+      _mem_panel.refresh_if_stale() is True
+      and _mem_panel._learn_label is not _learn4i
+      and _mem_panel._section_heads["memory"] is not _head4i)
+check("正对照：显式 refresh() 始终重建（数据变化 / 手动刷新）",
+      (lambda old: (_mem_panel.refresh(), _mem_panel._learn_label is not old)[-1])(
+          _mem_panel._learn_label))
+
+# 复原现场：4h 结束时停在权限管理页（第 5 节依赖「通用设置面板此时不可见」）
+win._show_settings_page(win._settings_index["permissions"])
+settle(500)
+
+
 # ========== 5. 通用设置面板 ==========
 print("== 5. 通用设置 ==")
 gen = win._settings_panels["general"]
@@ -2595,7 +2864,10 @@ check("含「开机自启」开关行", "_SettingToggleRow" in kinds, str(kinds)
 check("含「关闭行为」选项行", "_SettingChoiceRow" in kinds, str(kinds))
 
 # ---- 关闭行为：胶囊按钮 → 圆型单选（2026-09-18 用户口径）→ ★实心圆（2026-10-01 用户口径）----
-_row_choice = next(w for w in gen.findChildren(gui._SettingChoiceRow))
+# 2026-12-17 视觉：模式切换组新增「实时视觉节奏」选项行（calm/normal/dense）——
+# 关闭行为那一行要按选项值认，不能再拿第一个 `_SettingChoiceRow`。
+_row_choice = next(w for w in gen.findChildren(gui._SettingChoiceRow)
+                   if "tray" in w._items)
 check("右侧是两个 _RadioItem，值仍是 tray / quit，且不再有胶囊按钮",
       list(_row_choice._items) == ["tray", "quit"]
       and _row_choice.findChildren(QPushButton) == [],
@@ -2812,12 +3084,18 @@ check("★通用设置不再有「分段回复」开关行",
       getattr(gen, "_split_row", None) is None
       and not hasattr(gui.GeneralPanel, "_toggle_split_reply"))
 row_patpat = getattr(gen, "_patpat_row", None)
-check("★「模式切换」只剩静音 / patpat 两行（仍同一张分组卡）",
-      row_mute.parentWidget() is row_patpat.parentWidget())
+_rows_mode_card = list(gen._mute_row.parent()._rows)
+check("★「模式切换」现在是静音 / patpat / 默认输入模式三行（仍同一张分组卡，按此顺序紧挨着）",
+      gen._mute_row.parent() is gen._patpat_row.parent()
+      and gen._input_mode_row.parent() is gen._patpat_row.parent()
+      and _rows_mode_card.index(gen._patpat_row) == _rows_mode_card.index(gen._mute_row) + 1
+      and _rows_mode_card.index(gen._input_mode_row) == _rows_mode_card.index(gen._patpat_row) + 1,
+      str([type(r).__name__ for r in _rows_mode_card[:6]]))
 _src_gui5 = _source_compat_source("app/gui.py")
-check("★顺序（源码级）：静音 → patpat（分段行已删除）",
+check("★顺序（源码级）：静音 → patpat → 默认输入模式（分段行已删除）",
       _src_gui5.index("self._mute_row = card.add_row(")
-      < _src_gui5.index("self._patpat_row = card.add_row("))
+      < _src_gui5.index("self._patpat_row = card.add_row(")
+      < _src_gui5.index("self._input_mode_row = card.add_row("))
 check("★注册表里也没有 split_reply 项",
       all(spec.key != "split_reply" for spec in sr.SETTINGS))
 check("★正对照：静音的 `_toggle_mute_mode` **确实**会 notify（说明上面那条判据抓得到东西）",
@@ -2878,10 +3156,12 @@ check("patpat 模式滑块尺寸 = 44x24", (sw_pp.width(), sw_pp.height()) == (4
 check("patpat 模式滑块初始状态 == 配置值（默认关）",
       row_pp.is_enabled() is False and cfg["general"]["patpat_mode"] is False,
       f"{row_pp.is_enabled()}/{cfg['general']['patpat_mode']}")
-check("「模式切换」组里现在是**两行**（静音模式 + patpat模式，都是纯运行时开关、都要能直接打开）",
+check("「模式切换」组里现在是**三行**（静音模式 + patpat模式 + 默认输入模式；前两行是纯运行时开关）",
       isinstance(gen._mute_row, gui._SettingToggleRow)
       and isinstance(gen._patpat_row, gui._SettingToggleRow)
-      and gen._mute_row is not gen._patpat_row)
+      and isinstance(gen._input_mode_row, gui._SettingSideRow)
+      and gen._mute_row is not gen._patpat_row
+      and gen._input_mode_row is not gen._patpat_row)
 
 _gen_pp_before = json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"]
 QTest.mouseClick(sw_pp, Qt.LeftButton)
@@ -3257,6 +3537,164 @@ check("主窗口提供 set_pet_side_cb / notify_pet_side / sync_pet_side 三个�
 win.sync_pet_side("right")
 check("收尾：视觉回到 cfg 真值 right（后面几节从这里起步）", sw_side.value() == "right")
 
+# ---- 5c2. 通用设置·模式切换·「默认输入模式」（2026-12-28 v0.13.2）----
+print("== 5c2. 通用设置·默认输入模式 ==")
+row_in = getattr(gen, "_input_mode_row", None)
+check("通用设置 → 模式切换 第三行 =「默认输入模式」侧别行（与「角色默认位置」同款两段式切换件）",
+      isinstance(row_in, gui._SettingSideRow) and isinstance(row_in, gui._SettingRow)
+      and row_in.parent() is gen._patpat_row.parent()
+      and row_in is gen._input_mode_row)
+check("行标题是「默认输入模式」、没有说明小字",
+      row_in._title_text == "默认输入模式" and row_in._hint_text == ""
+      and not row_in._hint.isVisible(),
+      f"{row_in._title_text} / {row_in._hint_text!r}")
+check("行高与同组其余设置行一致（58px）", row_in.height() == 58, str(row_in.height()))
+_rows_in_card = list(row_in.parent()._rows)
+check("★排在 patpat模式 之后、实时视觉之前（模式切换组第三行）",
+      _rows_in_card.index(row_in) == _rows_in_card.index(gen._patpat_row) + 1
+      and _rows_in_card.index(gen._vision_live_row) == _rows_in_card.index(row_in) + 1,
+      str([type(r).__name__ for r in _rows_in_card[:6]]))
+sw_in = getattr(row_in, "_switch", None)
+check("右侧是泛化后的 _SideSwitch（★不是 _ToggleSwitch / QPushButton）",
+      isinstance(sw_in, gui._SideSwitch)
+      and row_in.findChildren(gui._ToggleSwitch) == []
+      and row_in.findChildren(QPushButton) == [],
+      type(sw_in).__name__ if sw_in is not None else "None")
+check("★切换件两段的值 = INPUT_MODES（voice 左 / text 右）、文字 = 语音 / 文字（与「左侧 / 右侧」同档两字，4 字会挤爆 52px 段）",
+      sw_in.values() == ("voice", "text")
+      and sw_in.labels() == ("语音", "文字")
+      and sw_in.values() == tuple(gui.INPUT_MODES),
+      f"{sw_in.values()} / {sw_in.labels()}")
+check("尺寸仍是 108x28（每段 52 + 左右各 2 内缩，与角色默认位置那行完全同档）",
+      (sw_in.width(), sw_in.height()) == (108, 28),
+      f"{sw_in.width()}x{sw_in.height()}")
+check("初始值 = 配置值 voice（默认语音输入）",
+      row_in.value() == "voice" and cfg["general"]["input_mode"] == "voice",
+      f"{row_in.value()}/{cfg['general']['input_mode']}")
+_in_img = sw_in.grab().toImage()
+check("★切换件真的画得出来：选中段（左）有蓝底、未选中段（右）是白底",
+      _in_img.pixelColor(5, 14).name().lower() == "#378add"
+      and _in_img.pixelColor(90, 5).name().lower() == "#ffffff",
+      f"{_in_img.pixelColor(5, 14).name()}/{_in_img.pixelColor(90, 5).name()}")
+_in_left_ink = sum(1 for _y in range(8, 20) for _x in range(2, 54)
+                   if _in_img.pixelColor(_x, _y).red() > 240
+                   and _in_img.pixelColor(_x, _y).blue() > 240)
+_in_right_dark = sum(1 for _y in range(8, 20) for _x in range(56, 106)
+                     if _in_img.pixelColor(_x, _y).red() < 140)
+check("★两段文字都真的绘制了（左「语音」白字 / 右「文字」深字）",
+      _in_left_ink > 20 and _in_right_dark > 20,
+      f"left_ink={_in_left_ink} right_dark={_in_right_dark}")
+# 两段长度不同（4 个字 vs 4 个字）也要居中落在各自 52px 段内 —— 字不超出自己的段
+_in_outside = sum(1 for _y in range(8, 20) for _x in list(range(0, 2)) + list(range(54, 56))
+                  + list(range(106, 108))
+                  if _in_img.pixelColor(_x, _y).red() < 140)
+check("两段文字都不越过各自段位（中线 54 附近与左右 2px 内缩里没有字墨）",
+      _in_outside == 0, str(_in_outside))
+
+QTest.mouseClick(sw_in, Qt.LeftButton, pos=_QPoint(20, 14))
+check("★点已选中的左半区（voice）：不写盘、切换件不动（避免重复切换 / 复发通知）",
+      cfg["general"]["input_mode"] == "voice" and sw_in.value() == "voice",
+      f"{cfg['general']['input_mode']} / {sw_in.value()}")
+QTest.mouseClick(sw_in, Qt.LeftButton, pos=_QPoint(88, 14))
+check("★点右半区 → 内存 cfg 立刻 text、切换件拨到右段（★设置页这一项只改默认值：不通知主程序 / 不切当前模式）",
+      cfg["general"]["input_mode"] == "text" and sw_in.value() == "text",
+      f"{cfg['general']['input_mode']} / {sw_in.value()}")
+check("★这一项也**落盘**（config.json 的 general 里出现 input_mode=text）",
+      json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("input_mode") == "text",
+      str(json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"]))
+check("面板底部给了反馈（★「下次打开软件时生效」，不再说「已切到打字」）",
+      "默认输入模式" in gen._msg_label.text() and "文字输入" in gen._msg_label.text()
+      and "下次打开软件时生效" in gen._msg_label.text()
+      and "已切到" not in gen._msg_label.text(),
+      gen._msg_label.text())
+QTest.mouseClick(sw_in, Qt.LeftButton, pos=_QPoint(88, 14))
+check("★再点已选中的右半区：切换件不动、cfg 仍 text",
+      cfg["general"]["input_mode"] == "text" and sw_in.value() == "text",
+      f"{cfg['general']['input_mode']} / {sw_in.value()}")
+QTest.mouseClick(sw_in, Qt.LeftButton, pos=_QPoint(20, 14))
+check("点左半区 → 回到 voice（两段都能拨回来）",
+      cfg["general"]["input_mode"] == "voice" and sw_in.value() == "voice",
+      f"{cfg['general']['input_mode']} / {sw_in.value()}")
+check("底部反馈同步换成语音输入 + 下次打开软件时生效",
+      "语音输入" in gen._msg_label.text()
+      and "下次打开软件时生效" in gen._msg_label.text(), gen._msg_label.text())
+# ★v0.13.4：解耦 —— 主窗口不再有「默认输入模式被切换 → 立刻切当前输入模式」的通知口，
+#   也没有把当前模式回写设置页那一行的同步口（按钮 / Esc / 指令切当前模式不动这一项）。
+check("★主窗口已删掉 notify_default_input_mode / set_default_input_mode_cb / sync_input_mode 三个注入点",
+      not any(hasattr(win, _n) for _n in ("set_default_input_mode_cb",
+                                         "notify_default_input_mode", "sync_input_mode")))
+# 收尾：cfg / 磁盘 / 视觉都回到 voice（后面几节从这里起步）
+check("收尾：cfg 与磁盘都回到 voice",
+      cfg["general"]["input_mode"] == "voice"
+      and json.loads(tmp_cfg.read_text(encoding="utf-8"))["general"].get("input_mode") == "voice")
+
+# ---- 泛化后的 _SideSwitch / _SettingSideRow：默认仍是左右侧别（旧调用点行为不变）----
+_sw_def = gui._SideSwitch("left")
+check("_SideSwitch() 不传 values/labels：默认仍是 PET_SIDES + (左侧, 右侧)",
+      _sw_def.values() == ("left", "right") and _sw_def.labels() == ("左侧", "右侧")
+      and _sw_def.value() == "left")
+_sw_bad = gui._SideSwitch("boom", values=("voice", "text"), labels=("语音输入",))
+check("脏值 / 标签个数不对时兜底：值落右段 text、标签回退默认",
+      _sw_bad.value() == "text" and _sw_bad.labels() == ("左侧", "右侧")
+      and _sw_bad.values() == ("voice", "text"),
+      f"{_sw_bad.value()} / {_sw_bad.labels()} / {_sw_bad.values()}")
+_sw_bad2 = gui._SideSwitch("voice", values=("only-one",), labels=("a", "b"))
+check("values 不是两个时整套回退 PET_SIDES / 默认标签", _sw_bad2.values() == ("left", "right")
+      and _sw_bad2.labels() == ("左侧", "右侧"), f"{_sw_bad2.values()} / {_sw_bad2.labels()}")
+_sw_bad.deleteLater()
+check("★「角色默认位置」那一行的切换件仍是 left / right（未被泛化带偏）",
+      sw_side.values() == ("left", "right") and sw_side.labels() == ("左侧", "右侧"))
+check("_SettingSideRow 透传 values / labels 到内部 _SideSwitch；不传时仍默认左右侧别",
+      row_in._switch.values() == ("voice", "text")
+      and row_side._switch.values() == ("left", "right"))
+
+# ---- 默认输入模式的**主程序侧**接线（AST / 源码级）----
+_src_gen_in = (Path(__file__).resolve().parent.parent / "app" / "ui" / "panels" / "general.py").read_text(encoding="utf-8")
+_src_main_in = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
+check("设置页 _set_input_mode：只写 cfg + 落盘 + 底部反馈，**不**通知主程序（不切当前输入模式）",
+      "self._general()[\"input_mode\"] = mode" in _src_gen_in
+      and "save_config(self.cfg)" in _src_gen_in
+      and "def _set_input_mode" in _src_gen_in
+      and "已将默认输入模式设为文字输入" in _src_gen_in
+      and "下次打开软件时生效" in _src_gen_in
+      and "notify_default_input_mode" not in _src_gen_in)
+check("main.py 已删掉 on_default_input_mode_changed / _remember_input_mode / set_default_input_mode_cb（解耦）",
+      "on_default_input_mode_changed" not in _src_main_in
+      and "_remember_input_mode" not in _src_main_in
+      and "win.set_default_input_mode_cb" not in _src_main_in
+      and "win.sync_input_mode" not in _src_main_in)
+_mi_branch = None
+for _n in _ast.walk(_ast.parse(_src_main_in)):
+    if isinstance(_n, _ast.If) and _ast.unparse(_n.test) == "handler == 'input_mode'":
+        _mi_branch = _n
+        break
+_mi_branch_src = _ast.unparse(_mi_branch) if _mi_branch is not None else ""
+_mi_calls = ([_ast.unparse(c.func) for c in _ast.walk(_mi_branch)
+              if isinstance(c, _ast.Call)] if _mi_branch is not None else [])
+check("★指令路径：input_mode 分支只切当前模式（set_chat_input_mode(notify=False) + _apply_input_mode_state），"
+      "不写 cfg / 不落盘 / 不同步设置页 / 不调 generic_value",
+      _mi_branch is not None
+      and "win.set_chat_input_mode(is_text, notify=False)" in _mi_branch_src
+      and "_apply_input_mode_state(is_text)" in _mi_branch_src
+      and "save_config" not in _mi_calls
+      and "generic_value" not in _mi_calls
+      and "sync_input_mode" not in _mi_calls
+      and "settings_registry.feedback_text(spec, value)" in _mi_branch_src,
+      str(_mi_calls))
+_spec_in = sr.get_setting("input_mode")
+check("settings_registry 有 input_mode 项：choice / general.input_mode / 不参与语音外的未知开关",
+      _spec_in is not None and _spec_in.kind == "choice"
+      and _spec_in.config_path == ("general", "input_mode")
+      and _spec_in.handler_key == "input_mode"
+      and _spec_in.group == "模式切换",
+      str(_spec_in and (_spec_in.kind, _spec_in.config_path, _spec_in.handler_key, _spec_in.group)))
+check("input_mode 选项两个：voice=语音输入 / text=文字输入",
+      tuple(v for v, _lbls in _spec_in.options) == ("voice", "text"), str(_spec_in.options))
+check("feedback_text：input_mode 指令只切当前模式 ⇒「已切换到语音输入 / 文字输入」（不再说「默认输入模式设为…」）",
+      sr.feedback_text(_spec_in, "voice") == "已切换到语音输入"
+      and sr.feedback_text(_spec_in, "text") == "已切换到文字输入",
+      f"{sr.feedback_text(_spec_in, 'voice')} / {sr.feedback_text(_spec_in, 'text')}")
+
 # ---- 默认位置：主屏可用区右下角；启动落位与「重置」共用这一处计算 ----
 print("== 5c. 桌宠默认位置 ==")
 _probe_pos = QWidget()
@@ -3365,10 +3803,11 @@ check("★注册表完整性：voice=True 的项不能写 exclude_reason；voice
 check("★注册表完整性：语音动作项必须登记 handler_key（普通 toggle/choice/range 可无）",
       all(spec.handler_key for spec in sr.all_settings()
           if spec.voice and spec.kind == "action"))
-check("★明确排除的三组：语音模型 / 关闭行为 / 帮助卡片",
+check("★明确排除的三组：语音模型 / 关闭行为 / 帮助卡片（+ 视觉实时/节奏 + 步数上限；★「视觉」「手」开关已删）",
       {spec.key for spec in sr.all_settings() if not spec.voice}
       == {"voice_model_download", "voice_model_dir", "close_action",
-          "help_guide", "help_self_check", "help_update"})
+          "help_guide", "help_self_check", "help_update",
+          "vision_live_enabled", "vision_live_rate", "hands_max_steps"})
 check("设置页音量条禁用滚轮调音量（滚轮留给设置页滚动）",
       row_vol._slider.adjusts_with_wheel() is False)
 
@@ -4999,23 +5438,27 @@ _ot_all = _src_b[_src_b.index("def on_text"):]
 _wake = _ot_all[:_ot_all.index("# 已唤醒（聆听中）")]
 check("唤醒词唤醒：事件提示「已唤醒」", 'pet.flash_toast("已唤醒")' in _wake, _wake[-400:])
 check("唤醒词唤醒：同时把常驻状态挂成「待机中」+ 点动画（事件淡出后自然露出来）",
-      'pet.set_state_toast("待机中", dots=True)' in _wake, _wake[-400:])
+      'pet.set_state_toast("正在看屏幕" if live["active"] else "待机中", dots=True)' in _wake,
+      _wake[-400:])
 check("两层顺序：先挂常驻状态、后弹事件（反了的话露出来的是空的）",
       _wake.index("pet.set_state_toast") < _wake.index("pet.flash_toast"))
 check("只喊了唤醒词 → 转思考：收掉常驻提示（她开始答话了）",
       "pet.clear_state_toast()" in _ot_all, _ot_all[:200])
 _oc = _src_b[_src_b.index("def on_command"):_src_b.index("def on_text")]
+_elc_b = _src_b[_src_b.index("def _execute_local_control"):_src_b.index("def on_command")]
 check("普通指令 → 思考：收掉常驻提示", "pet.clear_state_toast()" in _oc, _oc[:200])
-check("本地指令（静音 / 防遮挡开关）**不**收提示：它们 return 在收提示之前，仍留在聆听态",
-      _oc.index("pet.clear_state_toast()")
-      > _oc.index('control.intent == "power_save_off"'))
+check("本地指令（静音 / 防遮挡开关）**不**收提示：本地控制走 _execute_local_control 并在收提示前 return，仍留在聆听态",
+      "pet.clear_state_toast()" not in _elc_b
+      and _oc.index("_execute_local_control(control.intent, text)")
+      < _oc.index("pet.clear_state_toast()"))
 check("★语音防遮挡切换也发角色回执（不只弹系统提示 / toast）",
-      _oc.count("_announce_setting(") >= 4, str(_oc.count("_announce_setting(")))
+      _elc_b.count("_announce_setting(") >= 4, str(_elc_b.count("_announce_setting(")))
 check("休眠（go_idle）：常驻提示换成「休眠中」",
       'pet.set_state_toast("休眠中")' in _gi, _gi[:200])
 _listen_ui = _src_b[_src_b.index("def apply_listening_ui"):_src_b.index("def on_pet_bubble_done")]
 check("回到聆听：气泡收完后由 apply_listening_ui 挂「待机中」+ 点动画 + 站姿 + 状态栏",
-      'pet.set_state_toast("待机中", dots=True)' in _listen_ui
+      'pet.set_state_toast(toast, dots=True)' in _listen_ui
+      and '"正在看屏幕" if live["active"] and not asleep["v"] else "待机中"' in _listen_ui
       and "pet.set_state(State.LISTENING.value)" in _listen_ui
       and "win.set_status(State.LISTENING)" in _listen_ui, _listen_ui[:300])
 _pend = _src_b[_src_b.index("def on_pet_bubble_done"):_src_b.index("def back_to_listening")]
@@ -5055,10 +5498,11 @@ check("冷启动 / 开机自启**不**挂「休眠中」（那是「用户让她
       and "set_state_toast" not in _boot_region
       and "flash_toast" not in _boot_region,
       "开机就顶一个提示反而吵")
-check("挂常驻提示两处；收常驻提示四处（两个「转思考」入口 + 没听清 + 歧义反问）",
-      _src_b.count('pet.set_state_toast("待机中", dots=True)') == 2
-      and _src_b.count("pet.clear_state_toast()") == 4,
-      f"{_src_b.count('pet.set_state_toast(\"待机中\", dots=True)')} / {_src_b.count('pet.clear_state_toast()')}")
+check("挂常驻提示两处（唤醒 / apply_listening_ui；视觉运行中改为「正在看屏幕」）；收常驻提示六处（+ 休眠回复转思考）",
+      'pet.set_state_toast(toast, dots=True)' in _listen_ui
+      and 'pet.set_state_toast("正在看屏幕" if live["active"] else "待机中", dots=True)' in _wake
+      and _src_b.count("pet.clear_state_toast()") == 6,
+      f"{_src_b.count('pet.set_state_toast(toast, dots=True)')} / {_src_b.count('pet.clear_state_toast()')}")
 _src_gui = _source_compat_source("app/gui.py")
 # ⚠️ 切片右端用 `def _toggle_patpat_mode`、**不能**用 `def _set_close_action`：
 # 2026-09-20 十八改把 `_toggle_patpat_mode` 插在 `_toggle_mute_mode` 与 `_set_close_action`
@@ -5634,15 +6078,19 @@ _ci_runs = [ln.strip() for ln in _ci_txt.splitlines() if ln.strip().startswith("
 check("★★CI **没有**硬跑 `tests/run_all.py` —— runner 上没有音频设备 / 229MB 模型，"
       "硬跑只会得到一片假红，把 CI 变成「永远挂着的红叉」",
       bool(_ci_runs) and not any("run_all" in l for l in _ci_runs), str(_ci_runs))
-check("★CI 的 `run:` = 静态三条（装 ruff + ruff check + compileall）+ 纯逻辑三条"
-      "（装 pypinyin + foundation + commands，共 6 条）",
-      len(_ci_runs) == 6
+check("★CI 的 `run:` = 静态三条（装 ruff + ruff check + compileall）+ 纯逻辑七条"
+      "（装依赖 + foundation + commands + smoke_memory + 2026-12-19 smoke_learning + smoke_vision + smoke_hands，共 10 条）",
+      len(_ci_runs) == 10
       and any("ruff==" in l for l in _ci_runs)
       and any("ruff check" in l for l in _ci_runs)
       and any("compileall" in l for l in _ci_runs)
       and any("pypinyin" in l for l in _ci_runs)
       and any("smoke_foundation" in l for l in _ci_runs)
-      and any("smoke_commands" in l for l in _ci_runs),
+      and any("smoke_commands" in l for l in _ci_runs)
+      and any("smoke_memory" in l for l in _ci_runs)
+      and any("smoke_learning" in l for l in _ci_runs)
+      and any("smoke_vision" in l for l in _ci_runs)
+      and any("smoke_hands" in l for l in _ci_runs),
       str(_ci_runs))
 check("★ci.yml 用空格缩进（YAML 禁止 TAB）", "\t" not in _ci_txt)
 check("★ci.yml 钉住了 ruff 版本号（可复现）", "ruff==" in _ci_txt)

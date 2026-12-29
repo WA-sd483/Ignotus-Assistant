@@ -4,6 +4,8 @@ from ..theme import (COLOR_TEXT, COLOR_WHITE)
 
 from ..common import *
 from .api import _MessagePanel
+from ... import vision
+from ...hands import safety as hands_safety
 
 class GeneralPanel(_MessagePanel, QWidget):
     """通用设置：启动（开机自启）、语音模型（下载 / 安装位置）、静音模式、关闭行为、桌宠。
@@ -142,6 +144,51 @@ class GeneralPanel(_MessagePanel, QWidget):
             on_toggle=self._toggle_patpat_mode,
             flat=True,
         ), "patpat_mode")
+        # 「默认输入模式」（2026-12-28 v0.13.2；★v0.13.4 起与「当前输入模式」解耦）：
+        # 与「角色默认位置」同一套设计（两段式切换件），左「语音」右「文字」。
+        # 改这里 = 只改**每次打开软件时**的输入模式（落 cfg["general"]["input_mode"]），
+        # **不**影响当前的聊天输入区；当前输入模式的变化（按钮 / Esc / 指令）也**不**改这一项。
+        self._input_mode_row = card.add_row(_SettingSideRow(
+            "默认输入模式",
+            hint="",
+            value=default_input_mode(self.cfg),
+            on_pick=self._set_input_mode,
+            flat=True,
+            values=INPUT_MODES,
+            labels=("语音", "文字"),
+        ), "input_mode")
+        # 视觉（2026-12-17，第三版视觉方案 §5.1 / §8）：★2026-12-19 用户要求删掉「视觉」开关
+        # （默认打开、恒开 —— 设置页不再有这一行）。「实时视觉」开关仍在（默认关），
+        # 视觉恒开 ⇒ 不再需要「先打开视觉」的锁。
+        _vision_on = True
+        self._vision_live_row = card.add_row(_SettingToggleRow(
+            "实时视觉",
+            hint="",
+            enabled=bool(self._general().get("vision_live_enabled", False)),
+            on_toggle=self._toggle_vision_live,
+            flat=True,
+        ), "vision_live_enabled")
+        self._vision_live_row.set_locked(not _vision_on)
+        self._vision_rate_row = card.add_row(_SettingChoiceRow(
+            "实时视觉频率",
+            hint="",
+            options=(("calm", "平静 30 秒"), ("normal", "普通 15 秒"), ("dense", "高频 8 秒")),
+            current=str(self._general().get("vision_live_rate", "normal") or "normal"),
+            on_pick=self._set_vision_rate,
+            flat=True,
+        ), "vision_live_rate")
+        # 手（2026-12-18，手部操作方案第二版 §6.1）：★2026-12-19 用户要求删掉「手」开关
+        # （默认打开、恒开 —— 设置页不再有这一行）。「单轮点击次数上限」（§6.5）那一行仍在：
+        # 同一轮最多点几次，默认 5、可调 1~20（★2026-12-29 v0.13.4 仅改文案：原「步数上限」/「X 步」→
+        # 「单轮点击次数上限」/「X 次」）。
+        self._hands_steps_row = card.add_row(_SettingPathRow(
+            "单轮点击次数上限",
+            hint="",
+            path_text=f"{hands_safety.max_steps(self.cfg)} 次",
+            button_text="修改",
+            on_click=self._edit_hands_steps,
+            flat=True,
+        ), "hands_max_steps")
         card.finish()
 
         self._section_header("关闭行为")
@@ -313,6 +360,87 @@ class GeneralPanel(_MessagePanel, QWidget):
         self._msg("已固定桌宠：角色贴图不会被拖动（单击抚摸 / 思考气泡不受影响）。"
                   if on else "已取消固定：角色贴图可以拖动。")
 
+    # ---- 视觉（2026-12-17，第三版视觉方案 §5.1 / §8）----
+    # 两个开关首次开启各弹一次确认卡；确认卡一律 `open()`（非阻塞），不用 `exec()` ——
+    # exec() 会在这里嵌一个模态事件循环。确认只在 accepted 后落盘并通知主程序。
+    def _open_vision_confirm(self, message, on_accept, on_reject):
+        dlg = ConfirmDialog(self, message, confirm_text="确认", cancel_text="取消")
+        dlg.accepted.connect(on_accept)
+        dlg.rejected.connect(on_reject)
+        self._vision_confirm_dlg = dlg
+        dlg.open()
+
+    # ★2026-12-19：「视觉」开关已从设置页删除（默认打开、恒开）⇒ 原来的 _toggle_vision /
+    #   _commit_vision_on / _reject_vision_on 一并删除（不再有首次确认卡的入口）。
+
+    def _commit_vision_live_on(self, row):
+        general = self._general()
+        general["vision_live_enabled"] = True
+        general["vision_live_confirm_seen"] = True
+        save_config(self.cfg)
+        if self._win is not None:
+            self._win.notify_vision_live_enabled(True)
+        self._refresh_health(False)
+        self._msg("已开启实时视觉：画面有变化时才会截图并发送给当前 API 服务商。")
+
+    def _toggle_vision_live(self):
+        row = getattr(self, "_vision_live_row", None)
+        if row is None:
+            return
+        on = bool(row.is_enabled())
+        general = self._general()
+        if on and not general.get("vision_live_confirm_seen"):
+            self._open_vision_confirm(
+                vision.LIVE_CONFIRM_TEXT,
+                lambda: self._commit_vision_live_on(row),
+                lambda: self._reject_vision_live_on(row),
+            )
+            return
+        if on:
+            self._commit_vision_live_on(row)
+            return
+        general["vision_live_enabled"] = False
+        save_config(self.cfg)
+        if self._win is not None:
+            self._win.notify_vision_live_enabled(False)
+        self._refresh_health(False)
+        self._msg("已关闭实时视觉。")
+
+    def _reject_vision_live_on(self, row):
+        row.set_enabled(False, animate=True)
+        self._msg("已取消，实时视觉保持关闭。")
+
+    def _set_vision_rate(self, value):
+        value = value if value in vision.VISION_LIVE_RATES else "normal"
+        self._general()["vision_live_rate"] = value
+        save_config(self.cfg)
+        if self._win is not None:
+            self._win.notify_vision_rate(value)
+        secs = vision.VISION_LIVE_INTERVALS.get(value, 15.0)
+        self._msg("实时视觉频率已设为 %s（至少隔 %d 秒看一次）。" % (value, int(secs)))
+
+    # ---- 手（2026-12-18，手部操作方案第二版 §6.1 / §6.5）----
+    # ★2026-12-19：「手」开关已从设置页删除（默认打开、恒开）⇒ 原来的 _toggle_hands 删除。
+    def _edit_hands_steps(self):
+        cur = hands_safety.max_steps(self.cfg)
+        text, ok = InputDialog.get_text(self, "单轮点击次数上限", "单轮最多点击几次（1~20）", str(cur))
+        if not ok or not str(text or "").strip():
+            return
+        try:
+            val = int(float(str(text).strip()))
+        except ValueError:
+            self._msg("请输入 1~20 之间的整数。", error=True)
+            return
+        if not 1 <= val <= 20:
+            self._msg("请输入 1~20 之间的整数。", error=True)
+            return
+        self._general()["hands_max_steps"] = val
+        save_config(self.cfg)
+        row = getattr(self, "_hands_steps_row", None)
+        if row is not None:
+            row.set_path(f"{val} 次")
+        self._msg(f"单轮点击次数上限已设为 {val} 次。")
+
     def _set_close_action(self, value):
         self._general()["close_action"] = value
         save_config(self.cfg)
@@ -359,6 +487,20 @@ class GeneralPanel(_MessagePanel, QWidget):
         self._msg("已把桌宠默认位置设为左侧：启动与「重置位置」都会落在屏幕左下角。"
                   if side == "left" else
                   "已把桌宠默认位置设为右侧：启动与「重置位置」都会落在屏幕右下角。")
+
+    def _set_input_mode(self, value):
+        """「默认输入模式」改了 → 只落 cfg（`general.input_mode`），**不**切换当前输入模式。
+
+        ★v0.13.4 用户口径：这一项**仅作用于每次打开软件时**的输入模式；修改它不影响
+        当前的聊天输入区（不通知主程序），当前输入模式的变化也不会回写这一项。
+        与「角色默认位置」同一套写法：**只动这一行、不整页重建**。
+        """
+        mode = value if value in INPUT_MODES else "voice"
+        self._general()["input_mode"] = mode
+        save_config(self.cfg)
+        self._msg("已将默认输入模式设为文字输入：下次打开软件时生效。"
+                  if mode == "text" else
+                  "已将默认输入模式设为语音输入：下次打开软件时生效。")
 
     # ---- 帮助（P2：使用引导 / 一键自检 / 检查更新，2026-10-02）----
 

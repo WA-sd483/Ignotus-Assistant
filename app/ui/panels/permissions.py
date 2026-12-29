@@ -8,9 +8,10 @@ from .api import _MessagePanel
 class PermPanel(_MessagePanel, QWidget):
     """嵌入右侧的权限管理面板（白名单 + 危险级延迟执行）。"""
 
-    # 可折叠分组的默认状态：True = 收起。四个白名单分组默认收起，
+    # 可折叠分组的默认状态：True = 收起。四组白名单 + 「手不碰的窗口」（2026-12-18）都默认收起，
     # 「危险操作延迟」不参与折叠（只有一行，保持常显）。
-    DEFAULT_GROUP_COLLAPSED = {"dirs": True, "apps": True, "actions": True, "blocked": True}
+    DEFAULT_GROUP_COLLAPSED = {"dirs": True, "apps": True, "actions": True, "blocked": True,
+                               "protected": True}
 
     # 间距（用户确认值）：分组之间 20px；「危险操作延迟」与上方分组之间 30px。
     # 实现：滚动区行距由 `_BODY_SPACING` 给定，故每组后再补 `GROUP_GAP-_BODY_SPACING`；
@@ -46,7 +47,7 @@ class PermPanel(_MessagePanel, QWidget):
         eff = get_permissions()
         p = self._perms()
         for key in ("allowed_dirs", "allowed_apps", "allowed_actions", "blocked_keywords",
-                    "no_uac"):
+                    "no_uac", "protected_windows"):
             p[key] = list(eff.get(key, []))
         p["danger_delay"] = int(eff.get("danger_delay", 30))
         p["custom_apps"] = dict(eff.get("custom_apps") or {})
@@ -267,6 +268,34 @@ class PermPanel(_MessagePanel, QWidget):
             _hint_tip(g.body_lay, "暂无禁止关键词。")
         g.finish_body()
 
+        # 4b. 禁止点击窗口（2026-12-18；★2026-12-19 用户改文案：「手不碰的窗口」→「禁止点击窗口」）：
+        #     可折叠、可添加、可删除；两个固定项（权限提示和锁屏 / 本软件自己的窗口）没有删除按钮，不能删。
+        #     ★固定项排在最上面（用户要求），下面才是可删除的项；行上不再写「固定项」三个字。
+        #     ★Taskmgr / regedit 显示中文名（protected_label：任务管理器 / 注册表编辑器），删除仍用原值。
+        from .tools import get_permissions as _get_perms2  # noqa: F401
+        from .hands import safety as _hands_safety
+        protected_list = list(eff.get("protected_windows", []) or [])
+        g = self._collapsible_group(
+            "protected", _hands_safety.PROTECTED_GROUP_TITLE, "",
+            "添加窗口", self._add_protected,
+        )
+        if protected_list:
+            _ordered = ([e for e in protected_list if _hands_safety.is_fixed_protected(e)]
+                        + [e for e in protected_list
+                           if not _hands_safety.is_fixed_protected(e)])
+            for _entry in _ordered:
+                if _hands_safety.is_fixed_protected(_entry):
+                    g.body_lay.addWidget(_PermRow(
+                        _hands_safety.protected_label(_entry),
+                        None, None, danger=False, flat=True))
+                else:
+                    g.body_lay.addWidget(_PermRow(
+                        _hands_safety.protected_label(_entry), "删除",
+                        lambda e=_entry: self._remove_protected(e), flat=True))
+        else:
+            _hint_tip(g.body_lay, "暂无禁止点击的窗口。")
+        g.finish_body()
+
         # 5. 危险操作延迟（只有一行，不可折叠、常显）
         # 与上方分组的间距独立设置：上面那组后已加过 GROUP_GAP，这里补差额到 DELAY_GAP（30px）
         self._body_lay.addSpacing(self.DELAY_GAP - self.GROUP_GAP)
@@ -386,6 +415,41 @@ class PermPanel(_MessagePanel, QWidget):
             no_uac.append(app_name)
         self._commit(rebuild=False)
         self._msg(f"已为「{app_name}」开启免 UAC，之后打开它不再弹授权框。")
+
+    def _add_protected(self):
+        """「禁止点击窗口」添加一项：程序名（如 Taskmgr）或窗口标题里的文字。"""
+        entry, ok = InputDialog.get_text(self, "添加禁止点击窗口", "程序名或窗口标题里的文字", "")
+        if not ok:
+            return
+        entry = (entry or "").strip()
+        if not entry:
+            return
+        from .hands import safety as _hands_safety
+        p = self._materialize()
+        cur = p.setdefault("protected_windows", [])
+        # 与显示名（中文名 / 固定项的人话名）重了也算重复（例如再填「任务管理器」）
+        _shown = {_hands_safety.protected_label(x) for x in cur}
+        if entry in cur or entry in _shown:
+            self._msg(f"「{entry}」已在名单内。", error=True)
+            return
+        cur.append(entry)
+        self._commit(f"已添加「{entry}」：她不会读取也不会操作这个窗口。")
+
+    def _remove_protected(self, value):
+        from .hands import safety as _hands_safety
+        if _hands_safety.is_fixed_protected(value):
+            self._msg("这一项不能删除。", error=True)
+            return
+        if not ConfirmDialog.confirm(
+                self, f"确定要删除受保护窗口「{_elide_middle(str(value), 30)}」吗？"):
+            return
+        p = self._materialize()
+        cur = p.get("protected_windows") or []
+        if value in cur:
+            cur.remove(value)
+            self._commit(f"已移除「{_elide_middle(str(value), 30)}」。")
+        else:
+            self._commit()
 
     def _add_blocked(self):
         kw, ok = InputDialog.get_text(self, "添加禁止关键词", "关键词", "")
@@ -507,7 +571,7 @@ class PermPanel(_MessagePanel, QWidget):
         self._commit(f"危险操作延迟已设为 {val} 秒。")
 
     def _restore_defaults(self):
-        if not ConfirmDialog.confirm(self, "确定要恢复默认权限设置吗？自定义的目录、软件和禁止词都会被清空。"):
+        if not ConfirmDialog.confirm(self, "确定要恢复默认权限设置吗？自定义的目录、软件、禁止词和禁止点击窗口名单都会被恢复成默认。"):
             return
         had_no_uac = bool(self._perms().get("no_uac"))
         from .tools import default_permissions

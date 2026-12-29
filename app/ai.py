@@ -8,6 +8,11 @@ import re
 from openai import OpenAI
 
 from .web_guard import normalize_base_url
+from .vision import (IMAGE_UNTRUSTED_HINT, LOOK_MARK, LOOK_SCREEN_HINT,
+                     VISION_FOLLOWUP_HINT)
+# ★手部操作（2026-12-18）：两类标记「【看窗口】」「【操作】」与给模型的提示
+from .hands import protocol as hands_protocol
+from .hands.protocol import HANDS_HINT
 
 # 默认端点统一在 config.py 里定义（DeepSeek：模型名 deepseek-flash）
 from .config import DEFAULT_BASE_URL, DEFAULT_MODEL  # noqa: E402
@@ -15,6 +20,20 @@ from .logging_setup import get_logger  # noqa: E402
 
 # 本模块的 logger（`rev63` 起：整条流没有日语时要留痕，否则这类模型违规**零痕迹**）。
 LOG = get_logger("ai")
+
+def _marker_allowed(kind: str, hands_active: bool, learn_active: bool,
+                    trigger_active: bool = False) -> bool:
+    """标记是否属于本轮开启的通道（学习类标记与「手」解耦，2026-12-21）。
+
+    ★2026-12-22（v0.12.0）：语义触发类标记（【执行口令】/【执行功能】）只在
+    `trigger_active`（注入了封闭已学口令表的那一轮）才认。
+    """
+    if kind in hands_protocol.TRIGGER_KINDS:
+        return bool(trigger_active)
+    if kind in hands_protocol.LEARN_KINDS:
+        return bool(learn_active)
+    return bool(hands_active)
+
 
 # 兼容旧引用
 BASE_URL = DEFAULT_BASE_URL
@@ -504,7 +523,13 @@ _SPLIT_REPLY_HINT = (
 
 def _build_messages(persona: str, history: list[dict], user_text: str,
                     action_result: str | None = None, zh_only: bool = False,
-                    split_reply: bool = True) -> list[dict]:
+                    split_reply: bool = True,
+                    memory_block: str | None = None,
+                    images: list[str] | None = None,
+                    look_enabled: bool = False,
+                    vision_followup: bool = False,
+                    hands_hint: bool = False,
+                    hands_context: str | None = None) -> list[dict]:
     """组装 messages（流式 / 非流式共用，避免两条路径的提示词走偏）。
 
     注意：调用方（`main.py::_ask_ai`）**已经把本轮用户消息塞进 `history`** 了
@@ -514,18 +539,73 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
     `zh_only=True`（静音模式）会在用户消息**之前**追加一条 system，要求本轮只出中文。
     `split_reply=True`（2026-12-04 起固定开启）再追加一条 system，告诉模型**可以**用换行
     把这一轮分成 1~3 段（分不分、分几段由模型自己判断，见 `_SPLIT_REPLY_HINT`）。
+
+    `memory_block`（2026-12-16，记忆与遗忘方案 §5.2 第二道）：非空时在**人设之后、
+    历史之前**插一条 system（「你的回忆」）。人设仍是第一条、逐字不动；
+    `_MUTE_MODE_HINT` 仍排在最后一条 system（记忆块绝不排在它后面）。
+    注入块的文案与清洗由 `app.memory.inject` 负责，这里只负责摆位置。
+
+    `images`（2026-12-17 视觉方案 §3.4）：本轮要附的图片（`data:image/...;base64,...` 列表）。
+    有图片时**本轮的用户消息**换成「文字 + 图片」的多模态形式；聊天历史（入参 `history`）
+    仍是纯文字、**不被修改**。防注入提示紧跟在用户消息后面。
+    `look_enabled=True` 时多带一段「你可以看屏幕…只输出一行【看屏幕】」的系统提示；
+    默认 False，行为与改动前逐字相同。`vision_followup=True` 时追加「上一轮看到的画面
+    已经不在了」的提醒（§4.5）。
     """
     hist = list(history)
     already = bool(hist) and hist[-1].get("role") == "user" and hist[-1].get("content") == user_text
+    img_list = [str(u) for u in (images or []) if str(u or "").strip()]
     messages = [{"role": "system", "content": persona}]
+    if memory_block:
+        messages.append({"role": "system", "content": str(memory_block)})
+    if img_list:
+        # 有图片：本轮用户消息放到所有系统提示之后，防注入提示紧随其后。
+        # 从 history 里摘掉最后那条同文用户消息（不修改入参），避免重复发一遍。
+        messages += list(hist[:-1]) if already else hist
+        if action_result:
+            messages.append({"role": "system",
+                             "content": _ACTION_RESULT_HINT.format(result=action_result)})
+        if split_reply:
+            messages.append({"role": "system", "content": _SPLIT_REPLY_HINT})
+        if vision_followup:
+            messages.append({"role": "system", "content": VISION_FOLLOWUP_HINT})
+        if zh_only:
+            messages.append({"role": "system", "content": _MUTE_MODE_HINT})
+        # 「可以看屏幕」提示排在静音 / 分段之后（最后一条 system）：模型要输出「【看屏幕】」
+        # 时语气最强；静音模式只要求最终回答别写日语，不影响先要求看屏幕这一步。
+        if look_enabled:
+            messages.append({"role": "system", "content": LOOK_SCREEN_HINT})
+        # 手（2026-12-18）：清单 / 操作结果只在当轮发送（不进聊天历史）；
+        # 「可以操作窗口」的提示只在用户刚说话的第一轮带（第二轮起只带清单，避免循环）。
+        # ★2026-12-19 三改：HANDS_HINT 在前、hands_context（含 SCREEN_FIRST_HINT「屏幕优先」）在后 ——
+        #   越靠后越靠**近用户消息**，模型更愿意按「先看屏幕 → 点击坐标」来点，而不是按窗口名字找窗口。
+        if hands_hint:
+            messages.append({"role": "system", "content": HANDS_HINT})
+        if hands_context:
+            messages.append({"role": "system", "content": str(hands_context)})
+        content = [{"type": "text", "text": user_text}]
+        content += [{"type": "image_url", "image_url": {"url": url}} for url in img_list]
+        messages.append({"role": "user", "content": content})
+        messages.append({"role": "system", "content": IMAGE_UNTRUSTED_HINT})
+        return messages
     messages += hist
     if action_result:
         messages.append({"role": "system",
                          "content": _ACTION_RESULT_HINT.format(result=action_result)})
     if split_reply:
         messages.append({"role": "system", "content": _SPLIT_REPLY_HINT})
+    if vision_followup:
+        messages.append({"role": "system", "content": VISION_FOLLOWUP_HINT})
     if zh_only:
         messages.append({"role": "system", "content": _MUTE_MODE_HINT})
+    if look_enabled:
+        messages.append({"role": "system", "content": LOOK_SCREEN_HINT})
+    # 手（2026-12-18）：清单 / 操作结果只在当轮发送（不进聊天历史）。
+    # ★2026-12-19 三改：HANDS_HINT 在前、hands_context（含 SCREEN_FIRST_HINT）在后（靠近用户消息）。
+    if hands_hint:
+        messages.append({"role": "system", "content": HANDS_HINT})
+    if hands_context:
+        messages.append({"role": "system", "content": str(hands_context)})
     if not already:
         messages.append({"role": "user", "content": user_text})
     return messages
@@ -533,7 +613,16 @@ def _build_messages(persona: str, history: list[dict], user_text: str,
 
 def chat_once(api, persona: str, history: list[dict], user_text: str,
               action_result: str | None = None, zh_only: bool = False,
-              split_reply: bool = True) -> dict:
+              split_reply: bool = True,
+              memory_block: str | None = None,
+              images: list[str] | None = None,
+              look_enabled: bool = False,
+              vision_followup: bool = False,
+              hands_hint: bool = False,
+              hands_active: bool = False,
+              hands_context: str | None = None,
+              learn_active: bool = False,
+              trigger_active: bool = False) -> dict:
     """单次对话，返回 {"zh": 中文, "ja": 日语}。
 
     api 可以是 API 配置 dict（推荐，可指定接口地址与模型）或 api_key 字符串。
@@ -550,7 +639,11 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
     client = _make_client(api_key, base_url)
     extra = _thinking_disabled_kwargs(base_url)
     messages = _build_messages(persona, history, user_text, action_result,
-                               zh_only=zh_only, split_reply=split_reply)
+                               zh_only=zh_only, split_reply=split_reply,
+                               memory_block=memory_block, images=images,
+                               look_enabled=look_enabled,
+                               vision_followup=vision_followup,
+                               hands_hint=hands_hint, hands_context=hands_context)
 
     zh, ja = "", ""
     content = ""
@@ -567,6 +660,17 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
         finish = getattr(choice, "finish_reason", None)
         # ★每一次尝试都记一次用量：重试的失败轮**也真的烧了 token**，不记就会低估。
         _report_usage(_usage_of(resp))
+        # 视觉（2026-12-17）：模型一开始就只输出「【看屏幕】」⇒ 这是「要求看屏幕」，不是回复。
+        # 用量照常记（已在上方 `_report_usage`），本轮不解析 / 不重试 / 不显示。
+        if look_enabled and str(content).lstrip().startswith(LOOK_MARK):
+            return {"zh": "", "ja": "", "look": True}
+        # 手（2026-12-18）：模型一开始就输出「【看窗口】…」/「【操作】…」⇒ 这是动手请求，
+        # 不是给老师的回复：不解析 / 不重试 / 不显示，交主线程去读清单 / 执行动作。
+        if hands_active or learn_active or trigger_active:
+            _hm = hands_protocol.parse_marker(content)
+            if _hm is not None and _marker_allowed(_hm[0], hands_active, learn_active,
+                                                  trigger_active):
+                return {"zh": "", "ja": "", "hands": {"kind": _hm[0], "arg": _hm[1]}}
         if zh_only:
             # 静音模式：只要中文。**绝不能**落到下面「缺日语」的重试分支 ——
             # 那会为了一个我们根本不需要的日语版本白烧两次 API（静音模式本来就是为了快）。
@@ -611,13 +715,46 @@ def chat_once(api, persona: str, history: list[dict], user_text: str,
     return {"zh": zh or content.strip(), "ja": ""}
 
 
+def aux_complete(api, messages: list[dict], *, max_tokens: int | None = None) -> str:
+    """记忆抽取 / 合并用的**辅助**模型调用（2026-12-16，记忆与遗忘方案 §7.4）。
+
+    与对话调用共用同一份端点解析（``api`` = 该角色当前的 API 条目）与客户端构造；
+    但**不加 temperature**、沿用 `_thinking_disabled_kwargs`（DeepSeek 端点关闭思考模式）
+    —— 这是项目里辅助调用的既有规则，别改成对话那套采样参数。
+
+    返回助手文本（``str``）；网络 / 额度异常原样抛出，由调用方（``memory.manager``）
+    在后台线程里捕获并只记日志 —— 绝不许影响主对话。
+    """
+    api_key, base_url, model = resolve_endpoint(api)
+    client = _make_client(api_key, base_url)
+    kwargs = _thinking_disabled_kwargs(base_url)
+    if max_tokens is not None:
+        kwargs["max_tokens"] = int(max_tokens)
+    resp = client.chat.completions.create(model=model, messages=messages, **kwargs)
+    try:
+        _report_usage(_usage_of(resp))
+    except Exception:  # noqa: BLE001
+        LOG.debug("辅助调用用量上报失败已忽略", exc_info=True)
+    choice = resp.choices[0]
+    return (getattr(getattr(choice, "message", None), "content", "") or "").strip()
+
+
 # ========== 流式对话（回应流水线的第一段） ==========
 
 
 def chat_stream(api, persona: str, history: list[dict], user_text: str,
                 action_result: str | None = None, on_event=None,
                 zh_only: bool = False, split_reply: bool = True,
-                should_stop=None, ja_retry_limit: int | None = None) -> dict:
+                should_stop=None, ja_retry_limit: int | None = None,
+                memory_block: str | None = None,
+                images: list[str] | None = None,
+                look_enabled: bool = False,
+                vision_followup: bool = False,
+                hands_hint: bool = False,
+                hands_active: bool = False,
+                hands_context: str | None = None,
+                learn_active: bool = False,
+                trigger_active: bool = False) -> dict:
     """**流式**对话：边生成边把结果交出去，返回 {"zh","ja"}（与 chat_once 一致）。
 
     人设要求「日语在前」，所以**日语段会先吐完** —— 分界符一出现日语就完整了，
@@ -653,7 +790,11 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
     # ★流式必须额外要 `include_usage`，否则整条流一帧 `usage` 都没有（见 `_usage_kwargs`）。
     extra.update(_usage_kwargs(base_url))
     messages = _build_messages(persona, history, user_text, action_result,
-                               zh_only=zh_only, split_reply=split_reply)
+                               zh_only=zh_only, split_reply=split_reply,
+                               memory_block=memory_block, images=images,
+                               look_enabled=look_enabled,
+                               vision_followup=vision_followup,
+                               hands_hint=hands_hint, hands_context=hands_context)
 
     def emit(kind, payload=None):
         if on_event is None:
@@ -676,6 +817,9 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
 
     raw = ""
     ja_sent = False    # 日语整段是否已送出（只送一次）
+    look_requested = False   # 模型是否一开始就要求看屏幕（§4.3）
+    hands_requested = None   # 手（2026-12-18）：模型是否一开始就要求看窗口 / 操作窗口
+    hands_seen = False        # 是否已经看到两类标记的开头（看到就不再 pump；等整行的参数到齐）
 
     def pump(final: bool = False):
         nonlocal ja_sent
@@ -725,11 +869,56 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
         piece = getattr(delta, "content", None)
         if piece:
             raw += piece
-            pump()
+            # ★视觉（2026-12-17）：在「送语音」的判断之前识别「【看屏幕】」。
+            #   模型只要一开始输出这个标记，本轮就不再送 TTS / 不发 done；但仍把流读
+            #   完以拿到末尾的 usage（被中止的那次请求照样计费，必须照常记录）。
+            if look_enabled and not look_requested and raw.lstrip().startswith(LOOK_MARK):
+                look_requested = True
+            # ★手（2026-12-18，12-19 修）：两类标记「【看窗口】」「【操作】」必须在**
+            #   送语音之前**识别（方案 §12 用例 21）—— 看到合法标记就一律不 pump、不发 done。
+            #   ★★2026-12-19 真机日志：模型先说了一句人设台词，再另起一行给
+            #     「【操作】点击坐标 1001 339」—— 所以**不要求标记在整段回复开头**：
+            #     每一块都用 find_marker 扫全文（`parse_marker` 现在就是扫全文）。
+            #   ★流式下标记和它的参数会分成几块到（「【操作】」+「点击」+「 5」）：
+            #     参数没到齐时 `parse_operation` 解析不出 ⇒ 返回 None ⇒ 下一块再试。
+            if ((hands_active or learn_active or trigger_active)
+                    and not look_requested and not hands_seen):
+                _hit = hands_protocol.find_marker(raw, final=False)
+                if _hit is not None and _marker_allowed(_hit[0], hands_active,
+                                                        learn_active, trigger_active):
+                    hands_requested = _hit
+                    hands_seen = True
+            _pending_marker = False
+            if ((hands_active or learn_active or trigger_active)
+                    and not look_requested and not hands_seen):
+                _pending_marker = hands_protocol.has_pending_marker(
+                    raw, learn=learn_active, hands=hands_active,
+                    trigger=trigger_active)
+            if not look_requested and not hands_seen and not _pending_marker:
+                pump()
         fr = getattr(choice, "finish_reason", None)
         if fr:
             finish = fr
     _report_usage(usage_total)
+    if look_requested:
+        try:
+            stream.close()
+        except Exception:  # noqa: BLE001
+            LOG.debug("关闭看屏幕请求的流时异常已忽略", exc_info=True)
+        return {"zh": "", "ja": "", "truncated": False, "look": True}
+    if not look_requested and (hands_active or learn_active or trigger_active):
+        # 整条流读完了：以完整的 raw 再解析一次（参数可能到最后一块才到齐 / 非法教学标记要收口）。
+        hands_requested = hands_protocol.find_marker(raw) or hands_requested
+        if hands_requested is not None and not _marker_allowed(
+                hands_requested[0], hands_active, learn_active, trigger_active):
+            hands_requested = None
+    if hands_requested is not None:
+        try:
+            stream.close()
+        except Exception:  # noqa: BLE001
+            LOG.debug("关闭看窗口 / 操作请求的流时异常已忽略", exc_info=True)
+        return {"zh": "", "ja": "", "truncated": False,
+                "hands": {"kind": hands_requested[0], "arg": hands_requested[1]}}
     pump(final=True)
     # 分界明确时，以「流式分段」的结果为准：它已经去掉了标签、判过了顺序，
     # 而 `_parse_zh_ja` 在「只有日语一段」（`日语：xxx|||` 后面没东西）时
@@ -764,10 +953,19 @@ def chat_stream(api, persona: str, history: list[dict], user_text: str,
                 return {"zh": zh, "ja": "", "truncated": False}
             try:
                 retried = chat_once(api, persona, history, user_text,
-                                    action_result=action_result, split_reply=split_reply)
+                                    action_result=action_result, split_reply=split_reply,
+                                    memory_block=memory_block, images=images,
+                                    look_enabled=look_enabled,
+                                    vision_followup=vision_followup,
+                                    hands_hint=hands_hint, hands_active=hands_active,
+                                    hands_context=hands_context, learn_active=learn_active,
+                                    trigger_active=trigger_active)
             except Exception:  # noqa: BLE001
                 LOG.warning("第 %d 次补请求失败（本轮没有合规日语）", attempt + 1, exc_info=True)
                 continue
+            if retried and retried.get("hands"):
+                # 手（2026-12-18）：补请求里模型改口要动手 ⇒ 按动手请求交回主线程。
+                return {"zh": "", "ja": "", "truncated": False, "hands": retried["hands"]}
             if not retried:
                 continue
             _zh2 = (retried.get("zh") or "").strip()

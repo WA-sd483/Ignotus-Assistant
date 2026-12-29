@@ -32,6 +32,16 @@ class MainWindow(MainWindowCoreMixin, MainWindowNavMixin, MainWindowActionsMixin
     SETTINGS_ITEMS = (
         ("general", "通用设置"),
         ("permissions", "权限管理"),
+        # 记忆管理（2026-12-16，按《记忆与遗忘》方案 §8 阶段 6）：查看 / 编辑 / 删除 /
+        # 恢复已遗忘的记忆 / 重新打开被熔断的注入；实现在 `app/ui/panels/memory.py`。
+        ("memory", "记忆管理"),
+    )
+    # 记忆管理页左侧下拉子菜单（2026-12-20）：三者不是三个页面，而是同一页里的三个
+    # 滚动分区（由 `MemoryPanel.SECTIONS` 保持一致，顺序即页面从上到下的顺序）。
+    MEMORY_SECTIONS = (
+        ("memory", "记忆"),
+        ("organize", "整理"),
+        ("forget", "遗忘"),
     )
 
     # ---- 左栏三态：角色区 / 管理导航 / 设置导航（真值只有 _left_mode 一个字符串）----

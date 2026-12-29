@@ -9,6 +9,7 @@ from .config_io import (backup_path, load_json_object_with_recovery, promote_to_
                         quarantine_corrupt)
 from .logging_setup import get_logger
 from .web_guard import normalize_base_url
+from .vision import DEFAULT_LIVE_RATE, VISION_LIVE_RATES
 
 LOG = get_logger("config")
 
@@ -34,6 +35,11 @@ DEFAULT_MODEL = "deepseek-flash"
 # ★做成常量是为了**只有一处字面量**：`load_config` 的归一化、`pet_default_side()` 的兜底、
 #   界面那一行的两段式切换件、以及冒烟测试的断言都引用它 —— 别在各处再写一遍字符串。
 PET_SIDES = ("left", "right")
+
+# 聊天输入区「默认输入模式」的两个合法取值（2026-12-28，v0.13.2）：`"voice"` / `"text"`。
+# ★与 `PET_SIDES` 同一套做法：只有一处字面量 —— `load_config` 归一化、`default_input_mode()` 兜底、
+#   设置页「默认输入模式」那一行的两段式切换件、以及测试断言都引用它。
+INPUT_MODES = ("voice", "text")
 
 DEFAULT_CONFIG = {
     # ★★2026-10-02（用户口径「每个角色用独立的列表，可以用同个 key，但命名是分开显示的」）：
@@ -90,10 +96,67 @@ DEFAULT_CONFIG = {
         # 「重置角色位置」共用这一个值（`main.py::pet_default_pos(pet, side)`）。
         # ★落盘持久化（与 lock_pet / mute_mode 同类）；**默认 "right" = 改动前的行为**（屏幕右下角）。
         "pet_default_side": "right",
+        # 聊天输入区的**默认输入模式**（2026-12-28，v0.13.2）：`"voice"` / `"text"`。
+        # 「设置 → 通用设置 → 模式切换 → 默认输入模式」那一行的两段式切换件写它；启动时聊天输入区
+        # 按它初始化（voice = 只有麦克风圆钮；text = 展开文本框、语音输入停用）。
+        # ★落盘持久化（与 pet_default_side 同类）；**默认 "voice" = 改动前的行为**。
+        # ★v0.13.4 解耦：这一项**只作用于每次打开软件时**的输入模式。设置页改它不切换当前模式；
+        #   当前模式的切换（按钮 / Esc / 指令）也不回写它。读它的唯一入口是 `default_input_mode(cfg)`。
+        "input_mode": "voice",
         # 音色克隆模型的**安装位置**（2026-09-22，通用设置 → 语音模型 → 安装位置）。
         # ★落盘持久化（与 lock_pet 同类）。**空串 = 按探测顺序自动找**（见 app/voice_model.py）：
         #   用户指定的目录 → 项目内 runtime/GPT-SoVITS → D:\GPT-SoVITS（历史路径）。
         "model_dir": "",
+        # ---- 长期记忆与遗忘（2026-12-16，按《记忆与遗忘》方案 v0.3）----
+        # memory_enabled：总开关（关 = 不注入、不抽取、不记纠正；已有文件保留）。
+        # memory_inject_max / memory_char_budget：每轮最多注入几条、合计不超过多少字符
+        #   （方案 §4.5「每轮最多 4 条、合计不超过 300 个汉字」）。
+        # ★数值是方案给的**待标定初值**，第 5 阶段用回放数据再调；归一化见 load_config。
+        "memory_enabled": True,
+        "memory_inject_max": 4,
+        "memory_char_budget": 300,
+        # ---- 记忆整理与学习（2026-12-19，按《记忆整理与学习方案》七条默认值）----
+        # memory_learning_enabled：学习总开关（默认开；关 = 不整理、不练习、不注入知识卡，
+        #   已有 knowledge.md / links.json / learning.json 保留且仍按 superseded 过滤）。
+        # memory_learn_inject_max / memory_learn_char_budget：每轮最多注入几张知识卡、
+        #   知识块合计不超过多少字符（方案默认 2 张 / 160 字；上限 4 / 400）。
+        "memory_learning_enabled": True,
+        "memory_learn_inject_max": 2,
+        "memory_learn_char_budget": 160,
+        # ---- 口令/自建功能「语义触发」兜底（2026-12-22 v0.12.0）----
+        # 本地精确匹配永远优先；只有本地没命中时才把「已学口令表」注入模型，模型判断老师
+        # 确实要执行表内某一项时输出受限标记 `【执行口令】ref` / `【执行功能】ref`，
+        # 代码再按 ref 回查账本/功能定义并重新校验、走原有执行链路。
+        # learned_semantic_trigger_enabled：总开关（默认开；关 = 不注入清单、不认这两个标记）。
+        # learned_semantic_trigger_max：注入清单最多几条（默认 20；钳在 1~20，表体 ≤600 字）。
+        "learned_semantic_trigger_enabled": True,
+        "learned_semantic_trigger_max": 20,
+        # 记忆文件保存根目录（2026-12-18 用户口径「记忆管理 → 修改默认位置」）：
+        # 空串 = `%LOCALAPPDATA%\IgnotusAssistant\memory`；非空 = 用户选的根目录
+        # （各角色仍在其下按 `<role_key>` 分目录）。`IGNOTUS_MEMORY_DIR` 仍优先（测试隔离）。
+        "memory_dir": "",
+        # ---- 视觉（2026-12-17，第三版视觉方案）----
+        # ★2026-12-19 用户要求：设置页里的「视觉」开关删掉、默认打开 ⇒ vision_enabled 恒为 True
+        #   （旧配置里存的 False 也会在 load_config 归一成 True）；「实时视觉」开关仍在，默认关，
+        #   以「视觉」为前提（视觉恒开 ⇒ 不再有「先打开视觉才能开实时」的锁）。
+        # vision_enabled：允许按需看（明说要看 / 模型自己判断需要看）；
+        # vision_live_enabled：允许持续看屏幕。
+        "vision_enabled": True,
+        "vision_live_enabled": False,
+        # 实时看的频率（设置页 label「实时视觉频率」，v0.13.4 前叫「实时视觉节奏」）：
+        # calm 30 秒 / normal 15 秒（默认）/ dense 8 秒
+        "vision_live_rate": DEFAULT_LIVE_RATE,
+        # 首次开启各确认一次的两个标记（视觉 / 实时视觉）—— 只在确认卡点了「确认」才置真
+        "vision_confirm_seen": False,
+        "vision_live_confirm_seen": False,
+        # ---- 手部操作（2026-12-18，按《IgnotusAssistant-手部操作方案-2026-12-18.md》第二版）----
+        # 用户口径：**所有操作都不需要确认卡** —— 没有「首次开启确认卡」、也没有危险级确认卡
+        # ⇒ 这里**没有** hands_confirm_seen 之类的标记。
+        # ★2026-12-19 用户要求：设置页里的「手」开关删掉、默认打开 ⇒ hands_enabled 恒为 True
+        #   （旧配置里的 False 也会在 load_config 归一成 True）。「单轮点击次数上限」那一行仍在。
+        "hands_enabled": True,
+        # 单轮最多点击几次（原「步数上限」，v0.13.4 仅改文案；方案 §6.5：默认 5，可在 1~20 之间调整）。
+        "hands_max_steps": 5,
     },
     # 安全边界：白名单 + 危险级延迟执行（详见 docs/01-需求规格说明书.md §5）
     # 四个列表留空 = 使用 tools.py 中的内置默认范围：
@@ -286,6 +349,9 @@ def _norm_api_entries(raw) -> list:
             "api_key": str(entry.get("api_key", "") or "").strip(),
             "base_url": base_url,
             "model": str(entry.get("model", "") or "").strip() or DEFAULT_MODEL,
+            # 视觉能力标记（2026-12-17）：由用户在条目上勾选「支持看图」，不按模型名维护名单。
+            # 只认真正的 bool；脏值按不支持（False）处理，绝不猜。
+            "vision": entry.get("vision") is True,
         })
     return out
 
@@ -324,6 +390,7 @@ def _normalize_apis(cfg) -> tuple:
                 apis[LEGACY_API_ROLE] = [{
                     "name": "默认", "api_key": old_key,
                     "base_url": DEFAULT_BASE_URL, "model": DEFAULT_MODEL,
+                    "vision": False,
                 }]
                 currents[LEGACY_API_ROLE] = "默认"
     else:
@@ -332,7 +399,8 @@ def _normalize_apis(cfg) -> tuple:
             old_key = str(cfg.get("api_key") or "").strip()
             if old_key:
                 legacy = [{"name": "默认", "api_key": old_key,
-                           "base_url": DEFAULT_BASE_URL, "model": DEFAULT_MODEL}]
+                           "base_url": DEFAULT_BASE_URL, "model": DEFAULT_MODEL,
+                           "vision": False}]
                 raw_cur = "默认"
         apis[LEGACY_API_ROLE] = legacy
         currents[LEGACY_API_ROLE] = str(raw_cur or "").strip()
@@ -401,6 +469,19 @@ def pet_default_side(cfg) -> str:
     general = cfg.get("general")
     side = general.get("pet_default_side") if isinstance(general, dict) else None
     return side if side in PET_SIDES else "right"
+
+
+def default_input_mode(cfg) -> str:
+    """聊天输入区的**默认输入模式**（`"voice"` / `"text"`）。★**取它的唯一入口**。
+
+    与 `pet_default_side` 同一套写法：`load_config` 已把磁盘脏值归一成 `INPUT_MODES` 之一，
+    这里再兜一次底（手造 cfg / 测试 / 探针可能缺键或带脏值）。**启动初始化 / 设置页那一行**
+    都走它，谁都不许自己 `cfg["general"].get("input_mode", ...)`。
+    ★v0.13.4：只用于「每次打开软件时」的初始输入模式；当前输入模式的切换不读写它。
+    """
+    general = cfg.get("general")
+    mode = general.get("input_mode") if isinstance(general, dict) else None
+    return mode if mode in INPUT_MODES else "voice"
 
 
 def load_config() -> dict:
@@ -521,9 +602,80 @@ def load_config() -> dict:
     # 缺键 = "right"：老 `config.json` 没这一项，行为与改动前完全一致。
     _side_disk = str(general.get("pet_default_side", "right")).strip().lower()
     general["pet_default_side"] = _side_disk if _side_disk in PET_SIDES else "right"
+    # 聊天输入区**默认输入模式**（2026-12-28，v0.13.2）：只认 "voice" / "text"，其余一律回退
+    # "voice"（缺键 = 老 config.json，行为与改动前完全一致）。
+    _input_disk = str(general.get("input_mode", "voice")).strip().lower()
+    general["input_mode"] = _input_disk if _input_disk in INPUT_MODES else "voice"
     # 音色克隆模型的**安装位置**（2026-09-22）：落盘的偏好。空串 = 按探测顺序自动找
     # （见 app/voice_model.py：自定义目录 → 项目内 runtime/GPT-SoVITS → D:\GPT-SoVITS）。
     general["model_dir"] = str(general.get("model_dir") or "").strip()
+    # 记忆与遗忘（2026-12-16）：总开关只认真正的 bool（脏值按默认开处理）；
+    # 注入条数钳在 1~8、字符预算钳在 100~1000（脏值 / 越界回退到方案初值 4 / 300）。
+    _mem_on = general.get("memory_enabled", True)
+    general["memory_enabled"] = _mem_on if isinstance(_mem_on, bool) else True
+    try:
+        _mem_max = int(general.get("memory_inject_max", 4))
+    except (TypeError, ValueError):
+        _mem_max = 4
+    general["memory_inject_max"] = max(1, min(8, _mem_max))
+    try:
+        _mem_budget = int(general.get("memory_char_budget", 300))
+    except (TypeError, ValueError):
+        _mem_budget = 300
+    general["memory_char_budget"] = max(100, min(1000, _mem_budget))
+    # 记忆整理与学习（2026-12-19）：总开关只认真正的 bool（脏值按默认开处理）；
+    # 知识注入条数钳在 0~4（0 = 不注入知识卡）、字符预算钳在 80~400（脏值回默认 2 / 160）。
+    _learn_on = general.get("memory_learning_enabled", True)
+    general["memory_learning_enabled"] = _learn_on if isinstance(_learn_on, bool) else True
+    try:
+        _learn_max = int(general.get("memory_learn_inject_max", 2))
+    except (TypeError, ValueError):
+        _learn_max = 2
+    if isinstance(general.get("memory_learn_inject_max"), bool):
+        _learn_max = 2
+    general["memory_learn_inject_max"] = max(0, min(4, _learn_max))
+    try:
+        _learn_budget = int(general.get("memory_learn_char_budget", 160))
+    except (TypeError, ValueError):
+        _learn_budget = 160
+    if isinstance(general.get("memory_learn_char_budget"), bool):
+        _learn_budget = 160
+    general["memory_learn_char_budget"] = max(80, min(400, _learn_budget))
+    # 口令/功能语义触发（2026-12-22 v0.12.0）：开关只认真正的 bool（脏值按默认开处理）；
+    # 注入条数钳在 1~20（脏值 / 超界回默认 20）。
+    _sem_trig = general.get("learned_semantic_trigger_enabled", True)
+    general["learned_semantic_trigger_enabled"] = (_sem_trig if isinstance(_sem_trig, bool) else True)
+    try:
+        _sem_max = int(general.get("learned_semantic_trigger_max", 20))
+    except (TypeError, ValueError):
+        _sem_max = 20
+    if isinstance(general.get("learned_semantic_trigger_max"), bool):
+        _sem_max = 20
+    general["learned_semantic_trigger_max"] = max(1, min(20, _sem_max))
+    # 记忆默认位置（2026-12-18）：落盘的字符串；空 = 默认用户目录。
+    general["memory_dir"] = str(general.get("memory_dir") or "").strip()
+    # ---- 视觉（2026-12-19）：设置页的「视觉」开关已删除 ⇒ 恒开（默认打开；旧配置的 False 也归一成 True）。
+    # 「实时视觉」开关仍在，默认关；视觉恒开 ⇒ 不再被视觉开关锁住。
+    general["vision_enabled"] = True
+    _vision_live = general.get("vision_live_enabled", False)
+    general["vision_live_enabled"] = bool(
+        isinstance(_vision_live, bool) and _vision_live and general["vision_enabled"])
+    _vision_rate = str(general.get("vision_live_rate", DEFAULT_LIVE_RATE) or "").strip().lower()
+    general["vision_live_rate"] = (
+        _vision_rate if _vision_rate in VISION_LIVE_RATES else DEFAULT_LIVE_RATE)
+    for _flag in ("vision_confirm_seen", "vision_live_confirm_seen"):
+        _v = general.get(_flag, False)
+        general[_flag] = _v if isinstance(_v, bool) else False
+    # ---- 手部操作（2026-12-19）：设置页的「手」开关已删除 ⇒ 恒开（默认打开；旧配置的 False 也归一成 True）。
+    # 单轮点击次数上限（原「步数上限」）仍可调，夹到 1~20。
+    general["hands_enabled"] = True
+    try:
+        _hands_steps = int(general.get("hands_max_steps", 5))
+    except (TypeError, ValueError):
+        _hands_steps = 5
+    if isinstance(general.get("hands_max_steps"), bool):
+        _hands_steps = 5
+    general["hands_max_steps"] = max(1, min(20, _hands_steps))
     # 角色段归一化（2026-09-30，「设定卡」页依赖它）：
     # ① `persona` / `presets[*].persona` 一律**解析成人设全文**（见 `resolve_persona_text`）：
     #    默认配置与老 `config.json` 里存的是**素材路径**，这里就地换成文件原文；
@@ -587,6 +739,19 @@ def get_current_api(cfg: dict, role_key: str | None = None) -> dict | None:
     for a in apis_for(cfg, role_key):
         if a.get("name") == name:
             return a
+    return None
+
+
+def vision_api(cfg: dict, role_key: str | None = None) -> dict | None:
+    """**唯一入口**：返回该角色当前对话 API 中支持看图的那一条，没有就返回 None。
+
+    视觉能力由用户在 API 条目上勾选「支持看图」（条目字段 `vision`），
+    不按模型名维护任何「哪些模型能看图」的名单。
+    注意语义是「**当前对话 API** 支持看图」才返回；当前 API 不支持时不会偷偷换去用别的 API。
+    """
+    api = get_current_api(cfg, role_key)
+    if api is not None and api.get("vision") is True:
+        return api
     return None
 
 

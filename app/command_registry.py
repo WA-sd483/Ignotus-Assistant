@@ -307,6 +307,61 @@ def _is_truncated_control(norm: str, intent: str) -> bool:
     return any(cn.startswith(norm) for cn in candidates)
 
 
+def _tokens_cover(text: str, tokens) -> bool:
+    """`text` 能否正好由 `tokens` 里的词拼出来（用于宽松句式的前 / 后缀白名单）。"""
+    if not text:
+        return True
+    if not tokens:
+        return False
+    n = len(text)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(n):
+        if not dp[i]:
+            continue
+        for tok in tokens:
+            if text.startswith(tok, i):
+                dp[i + len(tok)] = True
+    return dp[n]
+
+
+def _relaxed_control_match(norm: str, cfg: dict, spec: dict) -> bool:
+    """控制项的**宽松句式**白名单（如休眠：「好了，你先休息吧」「那快去睡吧」）。
+
+    ★2026-12-26（v0.12.2）：只在 `commands.json` 里该控制项声明了 `relax` 时才生效
+    （目前仅 sleep）。结构 = `lead* + core + tail*`，三段都来自数据表白名单：
+      · `cores`：核心词（休息 / 睡 / 睡觉 / 晚安 / 休眠）；
+      · `lead`：前置口语（我 / 你 / 老师 / 好了 / 先 / 该 / 快去 / 现在可以 …）；
+      · `tail`：后置语气 / 补语（一下 / 一会儿 / 了 / 吧 / 啦 / 个好觉 …）。
+    整句必须恰好由这些词拼出来 ⇒「休息一下再打开抖音」「他休息了」「别休息了」都不会被猜成休眠。
+    否定词（不想 / 不要 / 别 / 算了 …）出现即否决；疑问句已在 `match_control` 里先挡掉。
+    """
+    relax = cfg.get("relax") or {}
+    if not isinstance(relax, dict):
+        return False
+    cores = [normalize(c) for c in (relax.get("cores") or ()) if normalize(c)]
+    if not cores:
+        return False
+    negations = [normalize(w) for w in (spec.get("negations") or ()) if normalize(w)]
+    if any(n and n in norm for n in negations):
+        return False
+    lead = tuple(sorted({normalize(w) for w in (relax.get("lead") or ()) if normalize(w)},
+                        key=len, reverse=True))
+    tail = tuple(sorted({normalize(w) for w in (relax.get("tail") or ()) if normalize(w)},
+                        key=len, reverse=True))
+    for core in cores:
+        start = 0
+        while True:
+            idx = norm.find(core, start)
+            if idx < 0:
+                break
+            if (_tokens_cover(norm[:idx], lead)
+                    and _tokens_cover(norm[idx + len(core):], tail)):
+                return True
+            start = idx + 1
+    return False
+
+
 def match_control(text, wake_words=()) -> ControlMatch | None:
     """识别本地控制指令（休眠 / 静音 / 防遮挡）。返回得分最高的那个。"""
     spec = load_spec()
@@ -324,6 +379,8 @@ def match_control(text, wake_words=()) -> ControlMatch | None:
             continue
         score = _control_score(norm, intent)
         threshold = float(cfg.get("threshold", 0.92))
+        if score < threshold and cfg.get("relax") and _relaxed_control_match(norm, cfg, spec):
+            score = threshold
         priority = int(cfg.get("priority", 0) or 0)
         if score >= threshold and (
                 best is None or score > best.score + 1e-9
@@ -346,6 +403,14 @@ def uncertain_control(text, wake_words=(), resolved_action=None) -> ControlMatch
     if not norm or len(norm) < 3 or len(norm) > 10:
         return None
     if _has_question(norm, spec.get("question_words")):
+        return None
+    # ★2026-12-22（v0.11.1）：疑似控制必须带控制锚点（静音 / 防遮挡 / 休息 / 睡觉 / 实时 / 屏幕…）。
+    #   旧版只看字符相似度：普通短句「我想吃火锅了 / 我现在想看抖音了 / 变大了」会被猜成
+    #   sleep / live_off（0.62~0.65），在 on_command 里被 `_reply_not_heard` 截走 ⇒ 角色只回
+    #   台词不执行（真机：「我现在想看抖音了。」猜成 sleep 0.63 ⇒ 答"这就帮老师打开抖音哦"
+    #   却什么都没开）。截断指令（静音模 / 打开防遮挡模 / 关闭静音模）都带锚点，仍会接住。
+    anchors = [normalize(a) for a in (spec.get("control_anchors") or ()) if a]
+    if anchors and not any(anchor in norm for anchor in anchors):
         return None
     # 系统命令（关机 / 重启 / 注销 / 锁屏）**永远不进入“疑似静音”通道**：
     # 「关机」和「关闭静音」的拼音只差一点，短词阈值一旦放宽就会被误吞成静音开关。

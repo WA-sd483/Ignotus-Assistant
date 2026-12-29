@@ -103,7 +103,10 @@ REPLY_JA = "はい！"
 
 def _fake_chat_stream(api, persona, history, user_text, action_result=None,
                       on_event=None, zh_only=False, split_reply=False,
-                      should_stop=None):
+                      should_stop=None, memory_block=None, images=None,
+                      look_enabled=False, vision_followup=False,
+                      hands_hint=False, hands_active=False, hands_context=None,
+                      learn_active=False, trigger_active=False):
     CALLS["stream"] += 1
     AI_ARGS.append(str(user_text))
     if on_event:
@@ -113,7 +116,10 @@ def _fake_chat_stream(api, persona, history, user_text, action_result=None,
 
 
 def _fake_chat_once(api, persona, history, user_text, action_result=None, zh_only=False,
-                    split_reply=False):
+                    split_reply=False, memory_block=None, images=None,
+                    look_enabled=False, vision_followup=False,
+                    hands_hint=False, hands_active=False, hands_context=None,
+                    learn_active=False, trigger_active=False):
     CALLS["once"] += 1
     AI_ARGS.append(str(user_text))
     return {"zh": REPLY_ZH, "ja": REPLY_JA}
@@ -121,6 +127,9 @@ def _fake_chat_once(api, persona, history, user_text, action_result=None, zh_onl
 
 aimod.chat_stream = _fake_chat_stream
 aimod.chat_once = _fake_chat_once
+# 记忆抽取的辅助调用桩：探针里不联网，返回空数组。aux_complete 自身若缺失
+# （真 ai.py 有）也不会被主流程调用 —— 但补上可避免任何真实网络请求。
+aimod.aux_complete = lambda *a, **k: "[]"
 
 autostart.current_command = lambda: ""
 autostart.is_enabled = lambda: False

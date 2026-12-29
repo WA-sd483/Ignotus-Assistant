@@ -43,7 +43,8 @@ class ConfirmDialog(_CardDialog):
 
     CARD_W = 360                 # 卡片宽（★提成常量是为了让 ChoiceDialog 的「加宽」可比）
 
-    def __init__(self, parent, message: str, confirm_text: str = "确认", cancel_text: str = "取消"):
+    def __init__(self, parent, message: str, confirm_text: str = "确认",
+                 cancel_text: str = "取消", *, confirm_first: bool = False):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -64,27 +65,39 @@ class ConfirmDialog(_CardDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
-        btn_row.addStretch(1)
         cancel_btn = QPushButton(cancel_text)
         cancel_btn.setObjectName("cancelBtn")
         cancel_btn.setCursor(Qt.PointingHandCursor)
         cancel_btn.setFixedSize(88, 34)
         cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(cancel_btn)
         confirm_btn = QPushButton(confirm_text)
         confirm_btn.setObjectName("confirmBtn")
         confirm_btn.setCursor(Qt.PointingHandCursor)
         confirm_btn.setFixedSize(88, 34)
         confirm_btn.clicked.connect(self.accept)
-        btn_row.addWidget(confirm_btn)
+        if confirm_first:
+            # 2026-12-17 记忆管理「停用回忆」：左侧确认、右侧取消（用户指定）。
+            # 默认仍是旧的「取消在左、确认在右」靠右排，其它弹窗不受影响。
+            btn_row.addWidget(confirm_btn)
+            btn_row.addStretch(1)
+            btn_row.addWidget(cancel_btn)
+        else:
+            btn_row.addStretch(1)
+            btn_row.addWidget(cancel_btn)
+            btn_row.addWidget(confirm_btn)
+        self._btn_row = btn_row
+        self._confirm_btn = confirm_btn
+        self._cancel_btn = cancel_btn
         card_lay.addLayout(btn_row)
         outer.addWidget(card)
 
         self.setStyleSheet(_CARD_FRAME_QSS + _CARD_BTN_QSS)
 
     @staticmethod
-    def confirm(parent, message: str, confirm_text: str = "确认", cancel_text: str = "取消") -> bool:
-        dlg = ConfirmDialog(parent, message, confirm_text, cancel_text)
+    def confirm(parent, message: str, confirm_text: str = "确认", cancel_text: str = "取消",
+                *, confirm_first: bool = False) -> bool:
+        dlg = ConfirmDialog(parent, message, confirm_text, cancel_text,
+                            confirm_first=confirm_first)
         return dlg.exec() == QDialog.Accepted
 
 class ChoiceDialog(_CardDialog):

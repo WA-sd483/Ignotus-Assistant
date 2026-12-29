@@ -6,13 +6,21 @@
 说明：会真的创建一个主窗口并跑真实事件循环，动画落到终态后截图；
 不会写 config.json（save_config 被拦截）。做 UI 改动后跑一遍，再对照 design.md 核对。
 """
+import os
 import sys
+import tempfile
 import time
 import random
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
+# 记忆与遗忘（2026-12-16）：截图工具演示数据也只写临时记忆目录，绝不碰真实用户记忆
+# （与 tests/run_all.py 的 IGNOTUS_MEMORY_DIR 隔离口径一致）。
+# ★2026-12-18：记忆管理页现在会显示保存位置的**完整路径**（含 IGNOTUS_MEMORY_DIR）。
+#   用固定目录名（仍只在系统 temp 下、不是真实用户记忆）才能让截图基线可重复对比；
+#   mkdtemp 的随机后缀会让 settings-memory*.png 每次差在路径那几个字上。
+os.environ["IGNOTUS_MEMORY_DIR"] = str(Path(tempfile.gettempdir()) / "ignotus_render_shots_memory")
 
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QRect, QTimer  # noqa: E402
 from PySide6.QtGui import QCursor, QImage  # noqa: E402
@@ -149,11 +157,13 @@ def shoot_api_dialogs():
             ("api_key", "API Key：", "sk-...", "", True),
             ("base_url", "接口地址：", "", DEFAULT_BASE_URL, False, _addr),
             ("model", "模型名：", "", DEFAULT_MODEL, False, []),
+            ("vision", "支持看图", "", False, False, None, "checkbox"),
         ]),
         ("manage-api-edit-dialog", "编辑 API", [
             ("name", "AI 名称：", "例如：爱丽丝", "AR1S", False),
             ("base_url", "接口地址：", "", "https://api.deepseek.com", False, _addr),
             ("model", "模型名：", "", "deepseek-flash", False, []),
+            ("vision", "支持看图", "", True, False, None, "checkbox"),
         ]),
     ]
     for name, title, fields in cases:
@@ -355,6 +365,110 @@ def shoot_general_pet_row():
           f"bar={vol._slider.width() if vol is not None else None}px "
           f"row_y={row.y() if row is not None else None} "
           f"btn={row._button.text() if row is not None else None}")
+
+
+def shoot_vision_settings():
+    """视觉（2026-12-17；★2026-12-19 「视觉」开关已删、恒开）。
+
+    - `settings-vision.png`：滚到「模式切换」组的「实时视觉 / 实时视觉频率」（视觉开关行已不在，
+      实时视觉不再被锁；v0.13.4 由「实时视觉节奏」更名）；用 `_vision_live_row` 定位滚动。
+    - `settings-vision-confirm.png` / `settings-vision-live-confirm.png`：两张确认卡文案截图
+      （`VISION_CONFIRM_TEXT` 已不再从设置页弹出 —— 视觉恒开；保留截图仅作历史文案留档）。
+    """
+    from app import vision
+
+    gen = win._settings_panels["general"]
+    win._show_settings_page(win._settings_index["general"])
+    settle()
+    gen.refresh()
+    settle(200)
+    sb = gen._scroll.verticalScrollBar()
+    row = getattr(gen, "_vision_row", None)          # ★已删除 ⇒ None
+    live_row = getattr(gen, "_vision_live_row", None)
+    if row is not None:
+        y = row.mapTo(gen._body, QPoint(0, 0)).y()
+        sb.setValue(max(0, min(sb.maximum(), y - 40)))
+    elif live_row is not None:
+        y = live_row.mapTo(gen._body, QPoint(0, 0)).y()
+        sb.setValue(max(0, min(sb.maximum(), y - 90)))
+    settle(300)
+    path = OUT_DIR / "settings-vision.png"
+    win.grab().save(str(path))
+    print(f"saved {path.name:28s} scroll={sb.value()}/{sb.maximum()} "
+          f"vision_row={row is not None} "
+          f"live={live_row.is_enabled() if live_row is not None else None} "
+          f"live_locked={live_row.is_locked() if live_row is not None else None}")
+    for _name, _msg in (("settings-vision-confirm", vision.VISION_CONFIRM_TEXT),
+                        ("settings-vision-live-confirm", vision.LIVE_CONFIRM_TEXT)):
+        dlg = gui.ConfirmDialog(win, _msg, confirm_text="确认", cancel_text="取消")
+        dlg.show()
+        settle(400)
+        _p = OUT_DIR / f"{_name}.png"
+        dlg.grab().save(str(_p))
+        print(f"saved {_p.name:32s} size={dlg.width()}x{dlg.height()}")
+        dlg.close()
+        settle(120)
+    sb.setValue(0)
+    settle(120)
+
+
+def shoot_hands_settings():
+    """手部操作（2026-12-18；★2026-12-19 「手」开关已删、恒开）：「单轮点击次数上限」+ 权限页「禁止点击窗口」。
+
+    - `settings-hands.png`：滚到「模式切换」组末尾的「单轮点击次数上限 1 次」（v0.13.4 由「步数上限 1 步」更名；
+      「手」开关行已不在）；
+    - `settings-hands-protected.png`：展开「禁止点击窗口」分组 —— 默认四项，固定项排在最上
+      （权限提示和锁屏 / IgnotusAssistant 窗口，没有删除按钮 `_btn is None`；行上不再有「固定项」），
+      下面是可删的「任务管理器 / 注册表编辑器」；首行 hover 态。
+    """
+    gen = win._settings_panels["general"]
+    win._show_settings_page(win._settings_index["general"])
+    settle()
+    gen.refresh()
+    settle(200)
+    sb = gen._scroll.verticalScrollBar()
+    row = getattr(gen, "_hands_row", None)           # ★已删除 ⇒ None
+    steps_row = getattr(gen, "_hands_steps_row", None)
+    target = row if row is not None else steps_row
+    if target is not None:
+        y = target.mapTo(gen._body, QPoint(0, 0)).y()
+        sb.setValue(max(0, min(sb.maximum(), y - 120)))
+    settle(300)
+    path = OUT_DIR / "settings-hands.png"
+    win.grab().save(str(path))
+    print(f"saved {path.name:28s} scroll={sb.value()}/{sb.maximum()} "
+          f"hands_row={row is not None} steps={steps_row.path_text() if steps_row is not None else None}")
+    sb.setValue(0)
+    settle(120)
+
+    perm = win._settings_panels["permissions"]
+    win._show_settings_page(win._settings_index["permissions"])
+    settle()
+    perm.reset_groups()
+    perm._rebuild()
+    settle(200)
+    g = perm._groups.get("protected")
+    if g is not None:
+        g.set_collapsed(False, animate=False)
+        settle(300)
+        rows = [g.body_lay.itemAt(i).widget() for i in range(g.body_lay.count())]
+        rows = [r for r in rows if isinstance(r, gui._PermRow)]
+        # ★2026-12-19：固定项排最上面（没有删除按钮）⇒ hover 第一行看不出「删除」；
+        #   改成 hover 第一条可删除的项（索引 2 = 任务管理器），截图里能看到「删除」按钮。
+        if rows:
+            force_hover(rows[min(2, len(rows) - 1)])
+        settle(200)
+        sbp = perm._scroll.verticalScrollBar()
+        yy = g.mapTo(perm._body, QPoint(0, 0)).y()
+        sbp.setValue(max(0, min(sbp.maximum(), yy - 20)))
+        settle(300)
+        path = OUT_DIR / "settings-hands-protected.png"
+        win.grab().save(str(path))
+        print(f"saved {path.name:28s} rows={len(rows)} "
+              f"fixed_no_btn={[r._btn is None for r in rows]}")
+    perm.reset_groups()
+    perm._rebuild()
+    settle(100)
 
 
 def force_hover(row):
@@ -1660,6 +1774,117 @@ def shoot_notice():
     print(f"saved notice-overlay-dismissed.png 内容位移 dy={y1 - y0} dh={h1 - h0}（都必须是 0）")
 
 
+def shoot_memory_page():
+    """设置区第三页「记忆管理」：固定演示数据（当前 6 条 + 已遗忘 1 条；六种类型各一条）。
+
+    2026-12-18：截图核对三件事 —— ① 标题下「保存位置」行 + 「打开文件位置 / 修改默认位置」
+    两个按钮；② 六个类型卡片（权限管理同款 `_CollapsibleGroup`，默认收起，标题带条数）；
+    ③ `settings-memory-expanded.png` 展开「事件」卡片，看组内记忆行（活跃在前、已遗忘在后带
+    「恢复」按钮）与 hover 后的圆角内部行。
+    """
+    from app.memory import store
+
+    store.save_entries("alice", [
+        store.MemoryEntry(
+            text="老师最近在做一个问答游戏，题库的跨浏览器保存还没解决",
+            kind="episode", id="shot-episode", created="2026-12-13", last="2026-12-15",
+            n=1, s=7.35, gist="老师在写问答游戏"),
+        store.MemoryEntry(
+            text="老师喜欢喝乌龙茶，尤其是铁观音", kind="pref", id="shot-pref",
+            created="2026-12-10", last="2026-12-16", n=2, s=9.1, gist="老师爱喝乌龙茶"),
+        store.MemoryEntry(
+            text="老师希望爱丽丝一直叫他老师", kind="identity", id="shot-identity",
+            created="2026-12-01", last="2026-12-01", n=0, s=5.0, gist="称呼老师"),
+        store.MemoryEntry(
+            text="老师养了一只橘猫", kind="fact", id="shot-fact",
+            created="2026-12-08", last="2026-12-16", n=3, s=8.0, gist="老师养了橘猫"),
+        store.MemoryEntry(
+            text="老师答应周末一起看新番", kind="promise", id="shot-promise",
+            created="2026-12-14", last="2026-12-14", n=1, s=6.0, gist="周末一起看番"),
+        store.MemoryEntry(
+            text="老师的生日是5月2日", kind="correction", id="shot-correct",
+            created="2026-12-09", last="2026-12-09", n=1, s=6.5, gist="生日5月2日"),
+    ])
+    store.save_entries("alice", [
+        store.MemoryEntry(
+            text="老师小时候住在海边", kind="episode", id="shot-forgot",
+            created="2025-01-01", last="2025-01-01", n=0, s=0.1, gist="海边的旧事"),
+    ], kind="forgotten")
+    # 2026-12-19（整理与学习方案 §10.1）：演示知识卡与「上次整理」状态行（只读展示）
+    from app.memory import knowledge as _knowledge
+    import datetime as _dt_shot
+    store.save_cards("alice", [
+        _knowledge.KnowledgeCard(
+            text="问答游戏的题库已经从 localStorage 改用 IndexedDB，跨浏览器不会丢题库。",
+            kind="schema", id="kshot0001", created="2026-12-15", reviewed="2026-12-18",
+            cf=0.74, evidence=["shot-episode"], tags=["问答游戏"]),
+        _knowledge.KnowledgeCard(
+            text="老师做项目时习惯先定数据怎么存，再写界面。", kind="pattern",
+            id="kshot0002", created="2026-12-12", reviewed="2026-12-18", cf=0.64,
+            evidence=["shot-episode", "shot-fact"], tags=["习惯"]),
+        _knowledge.KnowledgeCard(
+            text="老师可能更习惯在晚上做自己的项目。", kind="hypothesis",
+            id="kshot0003", created="2026-12-17", reviewed="2026-12-17", cf=0.40,
+            evidence=["shot-episode"], tags=["作息"]),
+        _knowledge.KnowledgeCard(
+            text="老师为什么还没决定题库的导出格式？", kind="question",
+            id="kshot0004", created="2026-12-17", reviewed="2026-12-17", cf=0.0,
+            evidence=["shot-episode"], tags=["问答游戏"]),
+        _knowledge.KnowledgeCard(
+            text="老师晚上写代码前会先充好电。", kind="concept", id="kshot0005",
+            created="2026-12-10", reviewed="2026-12-18", cf=0.62, status="contested",
+            evidence=["shot-episode"]),
+        _knowledge.KnowledgeCard(
+            text="旧说法：老师用 localStorage 存题库。", kind="concept", id="kshot0006",
+            created="2026-12-08", reviewed="2026-12-18", cf=0.7, status="retired",
+            evidence=["shot-episode"]),
+    ])
+    _learn_shot = store.load_learning("alice")
+    _now_shot = _dt_shot.datetime.now().replace(hour=2, minute=14, second=0, microsecond=0)
+    _learn_shot["last_organize"] = _now_shot.isoformat(timespec="seconds")
+    _learn_shot["stats"]["last_summary"] = {"new": 2, "updated": 1, "conflicts": 1}
+    store.save_learning("alice", _learn_shot)
+    shoot("settings-memory", win._settings_index["memory"])
+    panel = win._settings_panels["memory"]
+    panel.expand_group("episode", animate=False)
+    settle(300)
+    _path = OUT_DIR / "settings-memory-expanded.png"
+    win.grab().save(str(_path))
+    _ep = panel._groups.get("episode")
+    print(f"saved {_path.name:28s} groups={list(panel._groups)} "
+          f"episode_open={not _ep.is_collapsed() if _ep else None} "
+          f"rows={[_ep.body_lay.itemAt(i).widget().entry.id for i in range(_ep.body_lay.count())] if _ep else []}")
+    # 2026-12-19：学习区截图 —— 收起「事件」、展开「学到的 / 待确认」并滚到学习区
+    _ep.set_collapsed(True, animate=False) if _ep else None
+    panel.expand_group("learned", animate=False)
+    panel.expand_group("pending", animate=False)
+    settle(300)
+    # 2026-12-20：学习区现在是同一页里的「整理」分区（不再靠滚到底——滚到底是「遗忘」）。
+    # 直接平滑滚动的落点接口、关掉动画 → 截图停在该分区标题处。
+    panel.scroll_to_section("organize", animate=False)
+    settle(300)
+    _path2 = OUT_DIR / "settings-memory-learned.png"
+    win.grab().save(str(_path2))
+    print(f"saved {_path2.name:28s} learned_open={not panel._groups['learned'].is_collapsed()} "
+          f"pending_open={not panel._groups['pending'].is_collapsed()} "
+          f"learn_status={panel._learn_label.text()!r} "
+          f"section={panel.active_section()}")
+    # 2026-12-20：新增「遗忘」分区截图 —— 子菜单选中「遗忘」（白字加粗、无底），
+    # 展开 forget:episode 看遗忘条目 + 「恢复」按钮。
+    panel.expand_group("forget:episode", animate=False)
+    settle(200)                      # 让展开后的新高度 / 滚动范围落定，再算滚动落点
+    panel.scroll_to_section("forget", animate=False)
+    settle(300)
+    _path3 = OUT_DIR / "settings-memory-forget.png"
+    win.grab().save(str(_path3))
+    print(f"saved {_path3.name:28s} forget_open={not panel._groups['forget:episode'].is_collapsed()} "
+          f"section={panel.active_section()}")
+    store.save_entries("alice", [])
+    store.save_entries("alice", [], kind="forgotten")
+    store.save_cards("alice", [])
+    store.save_learning("alice", {})
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     shoot("main-chat")
@@ -1672,6 +1897,8 @@ def main():
     shoot("settings-general", win._settings_index["general"])
     shoot_general_autostart_on()
     shoot_general_pet_row()
+    shoot_vision_settings()
+    shoot_hands_settings()
     shoot_general_model_row()
     shoot_general_model_downloading()
     shoot_general_model_confirm()
@@ -1734,6 +1961,10 @@ def main():
     settle(300)
     print(f"  滚回顶部后 → shown={top_btn.is_shown()} visible={top_btn.isVisible()}")
 
+    # 记忆管理页（2026-12-16，design.md §4.22）：固定演示数据，不受真实用户记忆影响。
+    # 放在 shoot_permissions_rename 之前：那一步 apply_permissions({}) 之后白名单提示会
+    # 浮在标题栏下方，把设置页标题盖住；此刻的页面还是干净的。
+    shoot_memory_page()
     shoot_permissions_rename()
     # ★提示区放在**最后**：它会把「这次运行已经关掉了」记下来（`_perm_dismissed`），
     #   放前面会影响后面那些图的提示区状态。

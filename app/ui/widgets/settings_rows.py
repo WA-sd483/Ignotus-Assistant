@@ -257,10 +257,11 @@ class _SettingSideRow(_SettingRow):
       默认位置（docs/02 §35.2）；改完由 main.py 把桌宠**立刻**挪过去。
     """
 
-    def __init__(self, title, hint, value, on_pick, parent=None, flat=False):
+    def __init__(self, title, hint, value, on_pick, parent=None, flat=False,
+                 values=None, labels=None):
         super().__init__(title, hint, parent, flat=flat)
         self._on_pick = on_pick
-        self._switch = _SideSwitch(value)
+        self._switch = _SideSwitch(value, values=values, labels=labels)
         self._switch.changed.connect(self._pick)
         self.add_right(self._switch, Qt.AlignVCenter)
 

@@ -14,7 +14,7 @@
 """
 from collections import namedtuple
 
-from .config import get_current_api, has_any_api
+from .config import get_current_api, has_any_api, vision_api
 
 # 一个检查项。`level` 只有三档，刻意**不用 bool**：
 #   ok   —— 通过（绿）
@@ -98,6 +98,45 @@ def check_mute(cfg) -> Check:
     return Check("mute", "静音模式", LEVEL_OK, "已关闭：回复会念出来。", "")
 
 
+def check_vision(cfg) -> Check:
+    """视觉（2026-12-17；★2026-12-19 设置页的「视觉」开关已删除、默认打开 ⇒ 恒开）：
+
+    恒开之后没有「未开启」这一档；当前 API 没有勾选「支持看图」⇒ 她看不到屏幕，判 warn
+    （不是 fail：其它功能不受影响）。
+    """
+    general = cfg.get("general")
+    if not isinstance(general, dict):
+        general = {}
+    live_on = general.get("vision_live_enabled") is True
+    api = vision_api(cfg)
+    if api is None:
+        what = "实时视觉已开启" if live_on else "视觉已开启"
+        return Check(
+            "vision", "视觉", LEVEL_WARN,
+            what + "，但当前 API 没有勾选「支持看图」—— 她看不到屏幕画面。",
+            "在「管理 API」里编辑当前 API，勾选「支持看图」。",
+        )
+    return Check("vision", "视觉", LEVEL_OK,
+                 "已开启：当前 API「%s」支持看图。" % (api or {}).get("name", ""), "")
+
+
+def check_hands(cfg) -> Check:
+    """手部操作（2026-12-18；★2026-12-19 设置页的「手」开关已删除、默认打开 ⇒ 恒开）。
+
+    恒开之后没有「未开启」这一档；本机系统不支持（非 Windows）时判 warn。
+    用户口径：所有操作都不需要确认卡（没有「首次确认」这回事）。
+    """
+    from .hands import safety as hands_safety
+    if not hands_safety.hands_supported():
+        return Check(
+            "hands", "手部操作", LEVEL_WARN,
+            "手部操作已默认开启，但这个系统不支持窗口操作（只有 Windows 可以）—— 她操作不了窗口。",
+            "在 Windows 上使用。",
+        )
+    return Check("hands", "手部操作", LEVEL_OK,
+                 "已开启：她可以按你的要求操作窗口。", "")
+
+
 def check_tts(cfg, tts_installed) -> Check:
     """语音合成（音色克隆模型 / GPT-SoVITS）。
 
@@ -149,6 +188,8 @@ def check_all(cfg, *, tts_installed=None, asr_ok=None) -> list:
         check_asr(asr_ok),
         check_tts(cfg, tts_installed),
         check_mute(cfg),
+        check_vision(cfg),
+        check_hands(cfg),
         check_whitelist(cfg),
         check_autostart(cfg),
     ]

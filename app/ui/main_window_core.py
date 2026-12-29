@@ -18,6 +18,15 @@ class MainWindowCoreMixin:
         self._on_pet_lock = None          # 「通用设置 → 桌宠固定」切换后的通知（main.py 注入）
         self._on_volume = None            # 「通用设置 → 音量」改动后的通知（main.py 注入）
         self._on_pet_side = None          # 「通用设置 → 角色默认位置」切换后的通知（main.py 注入）
+        # 聊天输入区（2026-12-28，v0.13.0）：语音 / 打字切换通知 + 打字提交（main.py 注入）
+        self._on_input_mode = None
+        self._on_text_submit = None
+        # 视觉（2026-12-17，第三版视觉方案）：设置页改完视觉开关 / 节奏后的通知（main.py 注入）
+        self._on_vision_enabled = None
+        self._on_vision_live = None
+        self._on_vision_rate = None
+        self._vision_live_running = False   # 实时视觉运行中 ⇒ 状态栏显示「实时视觉 · 运行中」
+        self._user_interaction_cb = None  # 「用户有互动」回调（实时视觉自动停止用）
         self._page_change_cb = None        # 右栏换页后的通知（main.py 用它重判桌宠气泡）
         # ★提示区（2026-10-02 改口径）：`_health_facts_fn` 由 main.py 注入（只有它知道
         #   「麦克风 / 语音识别就绪没」）；未注入时退回 `health.collect_facts`（只探模型）。

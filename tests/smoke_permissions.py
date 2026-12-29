@@ -255,9 +255,9 @@ _items = panel._body_lay.count()
 _rows = panel._body.findChildren(g._PermRow)
 _groups = panel._body.findChildren(g._CollapsibleGroup)
 check("权限面板可重建",
-      _items >= 7 and len(_rows) > 6 and len(_groups) == 4,
+      _items >= 7 and len(_rows) > 6 and len(_groups) == 5,
       f"items={_items} rows={len(_rows)} groups={len(_groups)}")
-check("重建后四个分组仍默认收起", all(grp.is_collapsed() for grp in _groups))
+check("重建后五个分组仍默认收起", all(grp.is_collapsed() for grp in _groups))
 
 print("== 10b. 危险操作倒计时弹窗（屏幕正中央；卡片 200×150，窗口 200×165）==")
 
@@ -280,9 +280,20 @@ check("排程期间弹窗可见", _dlg.isVisible())
 check("固定 200×165（min == max，撑不大也缩不小）",
       (_dlg.width(), _dlg.height()) == (200, 165) and _dlg.minimumSize() == _dlg.maximumSize(),
       str(_dlg.size()))
-_loop = QEventLoop()
-QTimer.singleShot(600, _loop.quit)      # 等淡入（50%->100% / 0.5s）落位
-_loop.exec()
+def _wait_for(pred, timeout_ms=2500, step_ms=20):
+    """轮询等到条件成立（动画按时间推进，固定 sleep 在慢机器上会差最后一帧）。"""
+    waited = 0
+    while waited < timeout_ms:
+        if pred():
+            return True
+        _l = QEventLoop()
+        QTimer.singleShot(step_ms, _l.quit)
+        _l.exec()
+        waited += step_ms
+    return bool(pred())
+
+
+_wait_for(lambda: _dlg.pop >= 1.0 and not _dlg.is_fading_out())      # 等淡入（50%->100% / 0.5s）落位
 _geo = app.primaryScreen().availableGeometry()
 # 卡片本体在窗口**顶部**（多出来的 15px 全在下方给弹出位移用）-> 卡片中心 = 窗口 y + 卡片高的一半
 _ccx, _ccy = _dlg.x() + g.DLG_CARD_W / 2, _dlg.y() + g.DLG_CARD_H / 2

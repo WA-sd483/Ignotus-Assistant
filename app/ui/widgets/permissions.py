@@ -82,13 +82,17 @@ class _PermRow(_HoverRow, QFrame):
             self._btn_extra.setFocusPolicy(Qt.NoFocus)
             self._btn_extra.clicked.connect(lambda _=False: on_extra())
             hl.addWidget(self._btn_extra)
-        self._btn = QPushButton(action_text)
-        self._btn.setObjectName("dangerBtn" if danger else "outlineBtn")
-        self._btn.setMinimumWidth(self.BTN_W)
-        self._btn.setCursor(Qt.PointingHandCursor)
-        self._btn.setFocusPolicy(Qt.NoFocus)
-        self._btn.clicked.connect(lambda _=False: on_action())
-        hl.addWidget(self._btn)
+        # `action_text=None` = 这一行**没有操作按钮**（「手不碰的窗口」里的两个固定项：
+        # 固定项不能删除 —— 界面上就不给按钮，而不是给了再拒绝）。
+        self._btn = None
+        if action_text:
+            self._btn = QPushButton(action_text)
+            self._btn.setObjectName("dangerBtn" if danger else "outlineBtn")
+            self._btn.setMinimumWidth(self.BTN_W)
+            self._btn.setCursor(Qt.PointingHandCursor)
+            self._btn.setFocusPolicy(Qt.NoFocus)
+            self._btn.clicked.connect(lambda _=False: on_action())
+            hl.addWidget(self._btn)
 
         # flat 行：按钮默认「完全透明但依然占位」。用透明度而不是 setVisible ——
         # 隐藏的控件在 QLayout 里尺寸归零，左侧文字会重新排版（抖动）；再用

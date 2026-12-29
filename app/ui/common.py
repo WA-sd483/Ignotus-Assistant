@@ -53,9 +53,9 @@ from ..squircle import (
 )
 from ..split_reply import display_segments as _split_display_segments
 from ..split_reply import segment_avatar as _segment_avatar
-from ..config import (DEFAULT_BASE_URL, DEFAULT_MODEL, PET_SIDES, apis_for, current_api_name,
-                     get_current_api, is_role_switchable, pet_default_side, resolve_persona_text,
-                     role_keys, save_config, set_current_api)
+from ..config import (DEFAULT_BASE_URL, DEFAULT_MODEL, INPUT_MODES, PET_SIDES, apis_for,
+                     current_api_name, default_input_mode, get_current_api, is_role_switchable,
+                     pet_default_side, resolve_persona_text, role_keys, save_config, set_current_api)
 from ..volume import VolumeSlider, VolumeStepButton
 from ..state import State
 from .. import providers
@@ -467,6 +467,9 @@ def _group_header(body_lay, name, hint=None, add_text=None, on_add=None):
         tip.setWordWrap(True)
         tip.setStyleSheet(('color:' + COLOR_TEXT_MUTED + '; font-size:12px; background:transparent;'))
         body_lay.addWidget(tip)
+    # 返回标题 QLabel：小标题本身也是页内锚点（记忆管理页按它算滑动的落点），
+    # 其余调用方不看返回值，多返回一个对象不改变任何既有行为。
+    return lbl
 
 def _hint_tip(body_lay, text):
     """滚动区内的空列表提示行（也用作带边框卡片内的空态，故左内边距与行文本对齐）。

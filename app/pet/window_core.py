@@ -59,6 +59,8 @@ class PetWindowCoreMixin:
         # 防遮挡态下那只手会高出贴图窗口的顶边，做子控件会被父窗裁掉（见 `_PatPatOverlay`）。
         self._patpat = False
         self._on_patpat = lambda on: None
+        # 左键点击贴图（不是拖动）时的回调 —— 实时视觉用它记录「用户有互动」
+        self._on_click = lambda: None
         self._patpat_ov = _PatPatOverlay()
         # ★★两套音效、各连一个目录、**互不影响**（二十二改）：
         #   `_patpat_audio` → `voices/patpat/`（模式**开着**用，`if with_hand` 那支）；
@@ -418,6 +420,10 @@ class PetWindowCoreMixin:
         右键菜单与通用设置两个入口都会走到，所以提示不会漏、也不会重。
         """
         self._on_patpat = cb or (lambda on: None)
+
+    def set_on_click(self, cb):
+        """左键点击贴图（用位移判过：不是拖动）时的回调，无参数（2026-12-17 视觉方案）。"""
+        self._on_click = cb or (lambda: None)
 
     def is_patpat(self) -> bool:
         """patpat 模式是否开着。"""

@@ -74,6 +74,7 @@ class MainWindowActionsMixin:
             self._show_wake_panel()
 
     def _enter_switch_mode(self):
+        # ★v0.13.2：切角色**不再**自动收回打字输入 —— 输入模式只通过指令 / 按钮 / Esc 切换
         self._switching_role = True
         # 记录按钮那一行的 y 坐标（下拉框的目标位置，与按钮同排）
         self._action_row_y = self._action_widget.pos().y()
@@ -163,6 +164,10 @@ class MainWindowActionsMixin:
         # 聊天面板
         self._chat_view = ChatView(self)
         self._right_stack.addWidget(self._chat_view)
+        # 右下角输入条（语音 / 打字切换）：模式变化与提交都转给 main.py
+        self._chat_input = self._chat_view.input_bar
+        self._chat_input.on_mode_change = self._notify_input_mode
+        self._chat_input.on_submit = self._submit_text_input
 
         # API 面板
         self._api_panel = ApiPanel(self.cfg, self)
@@ -180,6 +185,7 @@ class MainWindowActionsMixin:
         builders = {
             "general": lambda: GeneralPanel(self.cfg, self),
             "permissions": lambda: PermPanel(self.cfg, self),
+            "memory": lambda: MemoryPanel(self.cfg, self),
         }
         self._settings_index = {}
         self._settings_panels = {}
@@ -188,6 +194,12 @@ class MainWindowActionsMixin:
             self._settings_panels[key] = panel
             self._settings_index[key] = self._right_stack.addWidget(panel)
         self._perm_panel = self._settings_panels["permissions"]
+        # 记忆管理页的分区选中变化（点击子菜单 / 滚动 / 进页复位）→ 左栏子菜单选中态
+        # （2026-12-20）。信号在面板构造完才接，进页时的首次同步由 `_after_scroll_to_top`
+        # 强制发一次，所以初始那一发丢掉也没关系。
+        _memory_panel = self._settings_panels.get("memory")
+        if _memory_panel is not None and hasattr(_memory_panel, "sectionChanged"):
+            _memory_panel.sectionChanged.connect(self._on_memory_section_changed)
 
         # 给所有页面加透明度效果（用于切换时的淡出/淡入），并记录各自位置
         self._panel_effects = {}
@@ -217,12 +229,23 @@ class MainWindowActionsMixin:
         for name in ("refresh", "_rebuild"):
             fn = getattr(panel, name, None)
             if callable(fn):
-                fn()
+                # 2026-12-20：带 `refresh_if_stale()` 的面板（记忆管理）数据没变时跳过重建，
+                # 否则每次点记忆管理都要销毁 / 新建 500+ 控件（实测同步卡 ~100ms）。
+                fresh = getattr(panel, "refresh_if_stale", None) if name == "refresh" else None
+                if callable(fresh):
+                    fresh()
+                else:
+                    fn()
                 break
         # 重新进入设置页时回到顶端（不保留上次的下拉位置）
         _scroll_to_top(panel)
+        # 面板可选的「复位到顶之后」钩子：记忆管理页用它把左栏子菜单也复位到「记忆」。
+        after_top = getattr(panel, "_after_scroll_to_top", None)
+        if callable(after_top):
+            after_top()
 
     def _switch_right_panel(self, index, animate=True):
+        # ★v0.13.2：切到设置 / 管理页**不再**自动收回打字输入（输入模式保持不变）
         # 左栏形态**只在这里**跟随右栏目标页：设置页 → 设置导航；管理页 → 管理导航；其余 → 角色区
         self._set_left_mode(self._left_mode_for(index), animate=animate)
         if self._is_settings_page(index):
@@ -316,7 +339,18 @@ class MainWindowActionsMixin:
 
     # ---- 对外接口（main.py 依赖）----
     def set_status(self, state: State):
-        self._status_label.setText(STATUS_TEXT.get(state, state.value))
+        # 实时视觉运行中：状态栏固定显示「实时视觉 · 运行中」（视觉方案 §5.7）；
+        # 停止后 `set_vision_live_status(False)` 再按当前 State 恢复。
+        if getattr(self, "_vision_live_running", False):
+            self._status_label.setText("实时视觉 · 运行中")
+        else:
+            self._status_label.setText(STATUS_TEXT.get(state, state.value))
+
+    def set_vision_live_status(self, on: bool):
+        """实时视觉运行状态（2026-12-17，§5.7）：状态栏「实时视觉 · 运行中」的开关。"""
+        self._vision_live_running = bool(on)
+        if self._vision_live_running:
+            self._status_label.setText("实时视觉 · 运行中")
 
     # ---- 危险操作倒计时弹窗（屏幕正中央，2026-09-18）----
 
@@ -474,8 +508,38 @@ class MainWindowActionsMixin:
 
     def add_user_message(self, text: str):
         """用户消息气泡（无头像，靠右）。"""
+        # 实时视觉的「互动」计数：说话 / 在聊天区输入都会走到这条（2026-12-17）。
+        cb = getattr(self, "_user_interaction_cb", None)
+        if cb is not None:
+            cb()
         self._chat_view.add_bubble("user", "你", text)
         self._save_chat_message(self._current_role_key, "user", text)
+
+    def add_vision_notice(self, text: str):
+        """视觉留痕（2026-12-17，第三版视觉方案 §6 / §8）：居中的灰字系统消息。
+
+        ★为什么另开一个方法、不直接把 `add_system_message` 改回可显示：
+          2026-12-04 用户口径是「普通系统灰字全部下线」，`smoke_pipeline` 有断言盯着
+          `add_system_message` 的兼容空实现。视觉方案（更新的口径）要求每次发送屏幕画面
+          都在聊天区写明接收方 / 帧数，所以只给视觉这一类消息开专用入口，其它系统灰字
+          仍然不显示。
+        """
+        text = str(text or "").strip()
+        if not text:
+            return
+        self._chat_view.add_system(text)
+        self._save_chat_message(self._current_role_key, "vision", text)
+
+    def add_hands_notice(self, text: str):
+        """手部操作留痕（2026-12-18）：居中的灰字系统消息（与 `add_vision_notice` 同一套）。
+
+        只给「手」这一类消息开这个专用入口 —— 普通系统灰字仍然下线（见 `add_system_message`）。
+        """
+        text = str(text or "").strip()
+        if not text:
+            return
+        self._chat_view.add_system(text)
+        self._save_chat_message(self._current_role_key, "hands", text)
 
     def add_system_message(self, text: str):
         """兼容旧调用点：普通系统灰字不再显示、也不写聊天记录（2026-12-04）。
@@ -560,3 +624,34 @@ class MainWindowActionsMixin:
         """跑一次「patpat 模式被切换」的通知（main.py 还没接上时什么也不做）。"""
         if self._on_patpat_mode is not None:
             self._on_patpat_mode(bool(on))
+
+    # ---- 聊天输入区：语音 / 打字切换（2026-12-28，v0.13.0）----
+
+    def set_input_mode_cb(self, cb):
+        """「聊天输入区切到打字 / 切回语音」的通知（main.py 注入，用来停用 / 恢复语音输入）。"""
+        self._on_input_mode = cb
+
+    def set_text_submit_cb(self, cb):
+        """打字输入提交（回车 / 点发送键）的处理函数（main.py 注入；返回 False ⇒ 界面弹「回复中」）。"""
+        self._on_text_submit = cb
+
+    def _notify_input_mode(self, is_text: bool) -> None:
+        if self._on_input_mode is not None:
+            self._on_input_mode(bool(is_text))
+
+    def _submit_text_input(self, text: str) -> bool:
+        """打字提交：main.py 未注入时直接当成功（纯界面场景不弹「回复中」）。"""
+        if self._on_text_submit is None:
+            return True
+        return bool(self._on_text_submit(text))
+
+    def set_chat_input_mode(self, is_text: bool, *, notify: bool = False) -> None:
+        """把聊天输入区切到指定输入模式（启动按默认模式初始化 / 指令切换当前模式用）。
+
+        ★v0.13.4：设置页「默认输入模式」只作用于下次打开软件，不再调这里立刻切当前模式；
+        指令 / 启动初始化仍走这里。`notify=False`（默认）不回调 `on_mode_change` —— 调用方
+        自己知道是谁切的（启动初始化 / 指令），主流程状态由 main.py 自己同步，避免绕一圈。
+        """
+        bar = getattr(self, "_chat_input", None)
+        if bar is not None:
+            bar.set_text_mode(bool(is_text), notify=bool(notify))

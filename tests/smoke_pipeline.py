@@ -1028,6 +1028,329 @@ check("★历史重建只恢复两条启动状态，旧系统灰字被跳过",
 win._chat_history[role] = _hist_before
 win._load_chat_history()
 
+# ========== 13. 聊天输入区：语音 / 打字切换（2026-12-28，v0.13.0，docs/02 §75 / design §4.26）==========
+print()
+print("== 13. 聊天输入区：语音 / 打字切换 ==")
+from PySide6.QtCore import QEvent, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QEnterEvent, QKeyEvent  # noqa: E402
+
+_bar_cls = gui.ChatInputBar
+_btn_cls = gui._CircleIconButton
+check("★圆形按钮 / 输入条都已从门面导出",
+      gui.ChatInputBar is _bar_cls and gui._CircleIconButton is _btn_cls
+      and isinstance(win._chat_view.input_bar, _bar_cls)
+      and win._chat_input is win._chat_view.input_bar)
+check("★输入条常量：右下各 24px / 按钮 48 / 框高 44 / 间距 8 / 最小宽 120（v0.13.1 取消 300px 上限）",
+      (_bar_cls.MARGIN_RIGHT, _bar_cls.MARGIN_BOTTOM, _bar_cls.BUTTON_D, _bar_cls.INPUT_H,
+       _bar_cls.GAP, _bar_cls.INPUT_MIN_W)
+      == (24, 24, 48, 44, 8, 120)
+      and not hasattr(_bar_cls, "INPUT_MAX_W"),
+      str((_bar_cls.MARGIN_RIGHT, _bar_cls.MARGIN_BOTTOM, _bar_cls.BUTTON_D, _bar_cls.INPUT_H,
+           _bar_cls.GAP, _bar_cls.INPUT_MIN_W)))
+check("★输入条节奏常量：展开 360ms / 提示 1.6s / 提示高 48px（= 导航栏）/ 文案 / 占位",
+      (_bar_cls.EXPAND_MS, _bar_cls.TOAST_MS, _bar_cls.TOAST_H, _bar_cls.TOAST_TEXT,
+       _bar_cls.PLACEHOLDER)
+      == (360, 1600, 48, "角色回复中，请稍候", "输入消息…")
+      and _bar_cls.INPUT_MIN_W > 0,
+      str((_bar_cls.EXPAND_MS, _bar_cls.TOAST_MS, _bar_cls.TOAST_H, _bar_cls.TOAST_TEXT,
+           _bar_cls.PLACEHOLDER)))
+check("★聊天区底部给输入条留白 64px（最后一条消息不被按钮 / 输入框挡住）",
+      cv.INPUT_RESERVE_BOTTOM == 64
+      and cv._rows_lay.contentsMargins().bottom() == 20 + 64
+      and cv._rows_lay.contentsMargins().left() == cv.ROW_MARGIN
+      and cv._rows_lay.contentsMargins().right() == cv.ROW_MARGIN
+      and cv._rows_lay.contentsMargins().top() == 20,
+      str(cv._rows_lay.contentsMargins()))
+
+win._switch_right_panel(win.PAGE_CHAT, animate=False)
+qapp.processEvents()
+win.activateWindow()
+qapp.processEvents()
+bar = cv.input_bar
+btn = bar.button
+_orig_submit = bar.on_submit
+_orig_mode_cb = bar.on_mode_change
+bar.set_text_mode(False)
+bar.finish_animations()
+qapp.processEvents()
+check("★输入条接线：模式变化 / 提交都转到主窗口（main.py 未注入时提交视为成功）",
+      bar.on_mode_change == win._notify_input_mode
+      and bar.on_submit == win._submit_text_input
+      and win._on_text_submit is None and win._submit_text_input("测试") is True)
+
+check("★默认是语音态：未展开、文本框隐藏、按钮是麦克风",
+      bar.text_mode is False and btn.icon_mode is False
+      and bar.expand_t == 0.0 and not bar.edit.isVisible()
+      and bar.edit.placeholderText() == _bar_cls.PLACEHOLDER
+      and bar.edit.objectName() == "chatInput" and bar.edit.RADIUS == 22.0
+      and bar.edit.height() == _bar_cls.INPUT_H,
+      f"mode={bar.text_mode} icon={btn.icon_mode} vis={bar.edit.isVisible()}")
+
+_btn_abs = (bar.x() + btn.x(), bar.y() + btn.y(), btn.width(), btn.height())
+check("★按钮贴在聊天区右下角（右 / 下各留 24px），48×48",
+      btn.width() == 48 and btn.height() == 48
+      and _btn_abs[0] + _btn_abs[2] == cv.width() - 24
+      and _btn_abs[1] + _btn_abs[3] == cv.height() - 24,
+      f"abs={_btn_abs} cv=({cv.width()},{cv.height()})")
+
+_img0 = btn.grab().toImage()
+check("★圆钮常态主蓝 #378ADD、图标纯白",
+      _img0.pixelColor(24, 8).name().upper() == "#378ADD"
+      and any(_img0.pixelColor(x, y).red() > 200 and _img0.pixelColor(x, y).green() > 200
+              and _img0.pixelColor(x, y).blue() > 200
+              for y in range(48) for x in range(48)),
+      _img0.pixelColor(24, 8).name())
+
+qapp.sendEvent(btn, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
+_ht0 = time.time()
+while time.time() - _ht0 < 0.5 and btn.hover_t < 0.99:
+    qapp.processEvents()
+    time.sleep(0.01)
+_hover_img = btn.grab().toImage()
+check("★鼠标悬停：底色渐变到深蓝 #2F74BF（图标同时放大）",
+      btn.hover_t > 0.99 and _hover_img.pixelColor(24, 8).name().upper() == "#2F74BF",
+      f"t={btn.hover_t} px={_hover_img.pixelColor(24, 8).name()}")
+qapp.sendEvent(btn, QEvent(QEvent.Leave))
+_ht1 = time.time()
+while time.time() - _ht1 < 0.5 and btn.hover_t > 0.01:
+    qapp.processEvents()
+    time.sleep(0.01)
+check("★鼠标移开：悬停态回落（回到主蓝）", btn.hover_t < 0.01, str(btn.hover_t))
+btn.finish_animations()
+
+
+def _white_count(img):
+    return sum(1 for y in range(img.height()) for x in range(img.width())
+               if img.pixelColor(x, y).red() > 200 and img.pixelColor(x, y).green() > 200
+               and img.pixelColor(x, y).blue() > 200)
+
+
+_mic_full = _white_count(_img0)
+btn._icon_progress = 0.5
+btn.update()
+qapp.processEvents()
+_mid_cnt = _white_count(btn.grab().toImage())
+btn._icon_progress = 0.25
+btn.update()
+qapp.processEvents()
+_mic_half = _white_count(btn.grab().toImage())
+btn._icon_progress = 0.75
+btn.update()
+qapp.processEvents()
+_send_half = _white_count(btn.grab().toImage())
+btn._icon_progress = 1.0
+btn.update()
+qapp.processEvents()
+_send_img = btn.grab().toImage()
+_send_full = _white_count(_send_img)
+check("★图标切换：旧图标缩小至消失（p=0.5 无图标）→ 新图标从最小放大",
+      _mic_full > 0 and _send_full > 0 and _mid_cnt == 0
+      and 0 < _mic_half < _mic_full and 0 < _send_half < _send_full,
+      f"mic {_mic_half}/{_mic_full} mid={_mid_cnt} send {_send_half}/{_send_full}")
+# v0.13.1：发送图标改为实心向上箭头（尖顶 / 两翼 / 底边内凹），颜色仍是纯白
+_send_body = _send_img.pixelColor(26, 24)
+_send_notch = _send_img.pixelColor(24, 29)
+check("★发送图标为实心向上箭头（中心两侧有白色实心、底边内凹处露出蓝底）",
+      _send_body.red() > 200 and _send_body.green() > 200 and _send_body.blue() > 200
+      and _send_notch.red() < 130 and _send_notch.blue() > 180,
+      f"body+2={_send_body.name()} notch={_send_notch.name()}")
+btn._icon_progress = 0.0
+btn._icon_mode = False
+btn.finish_animations()
+
+# 切回语音（空输入点按钮）
+btn.clicked.emit()
+qapp.processEvents()
+check("★点击麦克风按钮 → 进入打字态：图标切发送、文本框从 0 展开",
+      bar.text_mode is True and btn.icon_mode is True
+      and bar.expand_t < 0.5 and bar.edit.width() < bar.target_width // 2,
+      f"mode={bar.text_mode} icon={btn.icon_mode} t={bar.expand_t} w={bar.edit.width()}")
+_it0 = time.time()
+while time.time() - _it0 < 1.0 and (bar.expand_t < 0.9999 or btn.icon_progress < 0.9999):
+    qapp.processEvents()
+    time.sleep(0.01)
+_focus_deadline = time.time() + 0.4
+while time.time() < _focus_deadline and not bar.edit.hasFocus():
+    qapp.processEvents()
+    time.sleep(0.01)
+check("★展开动画跑完：文本框达到目标宽、动画 360ms、获得焦点",
+      bar.expand_t > 0.9999 and btn.icon_progress > 0.9999
+      and bar.edit.width() == bar.target_width == max(120, cv.width() - 2 * 24 - 48 - 8)
+      and bar._expand_anim.duration() == 360
+      and bar.edit.hasFocus(),
+      f"t={bar.expand_t} p={btn.icon_progress} w={bar.edit.width()} target={bar.target_width} "
+      f"dur={bar._expand_anim.duration()} focus={bar.edit.hasFocus()}")
+check("★文本框以按钮为起点向左延伸：输入框左缘与按钮右缘各留 24px（视觉等距），贴右下",
+      bar.x() + btn.x() + btn.width() == cv.width() - 24
+      and bar.y() + btn.y() + btn.height() == cv.height() - 24
+      and bar.x() + bar.edit.x() == 24
+      and cv.width() - (bar.x() + btn.x() + btn.width()) == 24
+      and bar.edit.x() + bar.edit.width() + bar.GAP == btn.x()
+      and bar.edit.y() == (bar.height() - bar.INPUT_H) // 2,
+      f"bar={bar.geometry().getRect()} btn={btn.geometry().getRect()} edit={bar.edit.geometry().getRect()}")
+
+# 再次点击（有文字）= 发送；空输入点按钮 = 切回语音
+_sent = []
+bar.on_submit = lambda t: (_sent.append(t), True)[1]
+bar.edit.setText("  你好  ")
+bar.edit.returnPressed.emit()
+check("★回车发送：去掉首尾空白交给提交回调，成功后清空并留在打字态",
+      _sent == ["你好"] and bar.edit.text() == "" and bar.text_mode is True, str(_sent))
+bar.edit.setText("再发一条")
+btn.clicked.emit()
+check("★有文字时点发送按钮：同样提交并清空",
+      _sent == ["你好", "再发一条"] and bar.edit.text() == "" and bar.text_mode is True,
+      str(_sent))
+bar.edit.setText("")
+btn.clicked.emit()
+qapp.processEvents()
+check("★空输入时点发送按钮：切回语音（图标变回麦克风）",
+      bar.text_mode is False and btn.icon_mode is False, f"mode={bar.text_mode} icon={btn.icon_mode}")
+_it1 = time.time()
+while time.time() - _it1 < 1.0 and (bar.expand_t > 0.0001 or bar.edit.isVisible()):
+    qapp.processEvents()
+    time.sleep(0.01)
+qapp.processEvents()
+check("★收起动画跑完：文本框宽度归 0 并隐藏（回到只有圆钮）",
+      bar.expand_t < 0.01 and not bar.edit.isVisible()
+      and bar.width() == 48 and bar.x() == cv.width() - 24 - 48,
+      f"t={bar.expand_t} vis={bar.edit.isVisible()} bar={bar.geometry().getRect()}")
+
+# 回复中：可以打字但不可发送，弹「角色回复中，请稍候」
+bar.set_text_mode(True)
+bar.finish_animations()
+bar.on_submit = lambda t: False
+bar.edit.setText("在吗")
+bar.edit.returnPressed.emit()
+check("★回复中按回车：不可发送（文字保留、仍在打字态），顶部弹出提示",
+      bar.edit.text() == "在吗" and bar.text_mode is True
+      and bar.toast.isVisible() and bar.toast.text() == "角色回复中，请稍候"
+      and bar._toast_timer.isActive() and bar._toast_timer.interval() == 1600,
+      f"text={bar.edit.text()} toast={bar.toast.isVisible()} {bar.toast.text()}")
+check("★提示位于聊天区上方居中（y=16）、高 48px（= 顶部导航栏）",
+      bar.toast.y() == 16 and bar.toast.height() == 48 == _bar_cls.TOAST_H
+      and abs((bar.toast.x() + bar.toast.width() // 2) - cv.width() // 2) <= 1,
+      f"toast={bar.toast.geometry().getRect()} cv_w={cv.width()}")
+# v0.13.2：提示从「胶囊」（QSS border-radius:24px）改为**长方形 + 连续曲率圆角**
+#   （SquircleLabel 自绘底：半径 12、高 48 ⇒ 不是胶囊；颜色仍是浅蓝底 + 深蓝字）
+_toast_img = bar.toast.grab().toImage()
+
+
+def _is_toast_fill(c):
+    return c.alpha() > 200 and c.red() > 215 and c.green() > 225 and c.blue() > 240
+
+
+check("★提示改为连续曲率长方形圆角（SquircleLabel 自绘，半径 12 ≠ 胶囊 24；文字色不变）",
+      isinstance(bar.toast, gui.SquircleLabel)
+      and bar.toast._surface_radius == _bar_cls.TOAST_RADIUS == 12
+      and _bar_cls.TOAST_RADIUS * 2 < _bar_cls.TOAST_H
+      and bar.toast._surface_fill.name().upper() == "#E6F1FB"
+      and bar.toast._surface_border is None
+      and "border-radius" not in bar.toast.styleSheet()
+      and "transparent" in bar.toast.styleSheet()
+      and "#0C447C" in bar.toast.styleSheet().upper(),
+      f"r={bar.toast._surface_radius} fill={bar.toast._surface_fill.name()} "
+      f"qss={bar.toast.styleSheet()!r}")
+check("★像素判据：连续曲率圆角在 (4,4) 已落底色、最角点 (1,1) 仍未落色、顶边中点落色",
+      _is_toast_fill(_toast_img.pixelColor(4, 4))
+      and not _is_toast_fill(_toast_img.pixelColor(1, 1))
+      and _is_toast_fill(_toast_img.pixelColor(bar.toast.width() // 2, 1)),
+      f"(4,4)={_toast_img.pixelColor(4, 4).getRgb()} "
+      f"(1,1)={_toast_img.pixelColor(1, 1).getRgb()} "
+      f"top={_toast_img.pixelColor(bar.toast.width() // 2, 1).getRgb()}")
+bar.toast.hide()
+bar._toast_timer.stop()
+bar.edit.setText("点按钮也不行")
+btn.clicked.emit()
+check("★回复中点发送按钮：同样不可发送并弹提示",
+      bar.edit.text() == "点按钮也不行" and bar.text_mode is True and bar.toast.isVisible())
+bar.toast.hide()
+bar._toast_timer.stop()
+bar.on_submit = lambda t: True
+bar.edit.setText("离开打字态")
+qapp.sendEvent(bar.edit, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+qapp.processEvents()
+check("★按 Esc：切回语音输入（清空草稿）",
+      bar.text_mode is False and bar.edit.text() == "" and btn.icon_mode is False,
+      f"mode={bar.text_mode} text={bar.edit.text()!r} icon={btn.icon_mode}")
+bar.finish_animations()
+check("★Esc 收起后文本框隐藏（只留圆钮）", not bar.edit.isVisible())
+
+# v0.13.2：输入模式只通过指令 / 按钮 / Esc 切换 —— 切页 / 切角色 / 隐藏 / 最小化都**保持**
+bar.set_text_mode(True)
+bar.finish_animations()
+bar.edit.setText("还没发出去的草稿")
+win._switch_right_panel(win.PAGE_API, animate=False)
+qapp.processEvents()
+check("★切到其他页面（设置 / 管理）：保持打字态并保留草稿（不再自动收回）",
+      bar.text_mode is True and bar.edit.text() == "还没发出去的草稿"
+      and btn.icon_mode is True,
+      f"mode={bar.text_mode} text={bar.edit.text()!r}")
+win._switch_right_panel(win.PAGE_CHAT, animate=False)
+qapp.processEvents()
+check("★切回聊天页：仍是打字态（输入框保持展开）",
+      bar.text_mode is True and btn.icon_mode is True, f"mode={bar.text_mode}")
+win.hide()
+qapp.processEvents()
+check("★窗口隐藏（关闭到托盘）：保持打字输入", bar.text_mode is True, str(bar.text_mode))
+win.show()
+win.activateWindow()
+qapp.processEvents()
+win.showMinimized()
+qapp.processEvents()
+time.sleep(0.05)
+qapp.processEvents()
+check("★最小化到任务栏：保持打字输入",
+      win.isMinimized() and bar.text_mode is True,
+      f"min={win.isMinimized()} mode={bar.text_mode}")
+win.showNormal()
+qapp.processEvents()
+check("还原窗口后仍保持打字输入", bar.text_mode is True, str(bar.text_mode))
+win.hide()
+qapp.processEvents()
+win.show()
+win.activateWindow()
+qapp.processEvents()
+
+# 主窗口对外接口：set_chat_input_mode（启动初始化 / 设置页 / 指令切输入模式用）
+_mode_calls = []
+bar.on_mode_change = lambda v: _mode_calls.append(bool(v))
+bar.set_text_mode(False, notify=False)
+bar.finish_animations()
+win.set_chat_input_mode(True, notify=False)
+check("★win.set_chat_input_mode(True, notify=False)：切到打字态但不回调（由调用方自己同步主流程）",
+      bar.text_mode is True and btn.icon_mode is True and _mode_calls == [],
+      f"mode={bar.text_mode} calls={_mode_calls}")
+win.set_chat_input_mode(False, notify=True)
+check("★win.set_chat_input_mode(False, notify=True)：切回语音并回调一次 on_mode_change",
+      bar.text_mode is False and btn.icon_mode is False and _mode_calls == [False],
+      f"mode={bar.text_mode} calls={_mode_calls}")
+bar.finish_animations()
+bar.on_mode_change = _orig_mode_cb
+
+# 窗口宽度变化：输入条跟着重算位置与目标宽
+_old_size = (win.width(), win.height())
+win.resize(1040, 620)
+qapp.processEvents()
+qapp.processEvents()
+bar.set_text_mode(True)
+bar.finish_animations()
+qapp.processEvents()
+check("★窗口变宽：输入条仍贴右下、目标宽按新聊天区宽度重算（左右仍各留 24px）",
+      bar.x() + btn.x() + btn.width() == cv.width() - 24
+      and bar.y() + btn.y() + btn.height() == cv.height() - 24
+      and bar.target_width == max(120, cv.width() - 2 * 24 - 48 - 8)
+      and bar.edit.width() == bar.target_width
+      and bar.x() + bar.edit.x() == 24,
+      f"cv={cv.width()} target={bar.target_width} edit_w={bar.edit.width()} bar_x={bar.x()}")
+bar.set_text_mode(False)
+bar.finish_animations()
+win.resize(*_old_size)
+qapp.processEvents()
+bar.on_submit = _orig_submit
+bar.on_mode_change = _orig_mode_cb
+bar.finish_animations()
+
 print()
 print(f"共 {total[0]} 项断言，失败 {len(fails)} 项")
 print("FAILED: " + ", ".join(fails) if fails else "ALL_OK")

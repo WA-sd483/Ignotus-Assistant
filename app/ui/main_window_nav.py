@@ -4,6 +4,132 @@ from .theme import (COLOR_BLUE, COLOR_BLUE_DARK, COLOR_BLUE_HOVER, COLOR_BLUE_LI
 
 from .common import *
 
+
+class _NavSubmenu(QWidget):
+    """左栏「记忆管理」下的三个子菜单（记忆 / 整理 / 遗忘，2026-12-20）。
+
+    三者**不是**三个页面：它们只是同一张记忆管理页里的三个滚动分区（见 MemoryPanel）。
+    这里只负责左栏这一截：
+    - 展开 / 收起 = 与 `_CollapsibleGroup` 同一条「QTimer 16ms 手动改高度」路径（200ms）；
+      按钮固定高 32px，动画期间只被容器裁切、不会被压扁重排。
+    - 选中态只加粗 + 白字（常态透明底，不跟父级一样整颗变蓝）；hover 仍变色
+      （颜色 / 底色见 `widgets/buttons.py` 的 `leftSubNavBtn` 分支）。
+    - 点击只回调 `on_pick(key)`；真正的滚动由 MemoryPanel 做，滚动回传的
+      `sectionChanged` 再调 `set_active(key)`，所以「选中态」的最终真值是按钮 checked。
+    """
+
+    ANIM_MS = 200
+    TICK_MS = 16
+    BTN_H = 32
+    BTN_GAP = 2
+    PAD_Y = 2
+
+    def __init__(self, items, on_pick, parent=None):
+        super().__init__(parent)
+        self._expanded = False
+        self._on_pick = on_pick
+        self.buttons = {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, self.PAD_Y, 0, self.PAD_Y)
+        lay.setSpacing(self.BTN_GAP)
+        lay.setAlignment(Qt.AlignTop)
+        for key, name in items:
+            btn = QPushButton(name)
+            btn.setObjectName("leftSubNavBtn")
+            btn.setFixedHeight(self.BTN_H)
+            btn.setCheckable(True)
+            btn.setAutoExclusive(False)
+            btn.setCursor(Qt.PointingHandCursor)
+            # 选中态由 set_active / scroll 联动写；禁止点击时 Qt 先自行 toggle，免得
+            # 松开/按下瞬间出现错误底色。
+            btn.nextCheckState = lambda: None
+            btn.setStyleSheet(
+                "QPushButton{background:transparent; color:" + COLOR_BLUE_DARK
+                + "; border:1px solid transparent; border-radius:12px; font-size:12px;}"
+                "QPushButton:hover{color:" + COLOR_BLUE_DARK + ";}"
+                # 2026-12-20 用户口径：选中只让字体变粗（颜色与未选中相同，不改成白字）；
+                # 悬停不论选中与否都用浅色底（见 buttons.py 的 leftSubNavBtn 分支）。
+                "QPushButton:checked{font-weight:bold;}"
+            )
+            btn.clicked.connect(lambda _=False, k=key: self._pick(k))
+            lay.addWidget(btn)
+            self.buttons[key] = btn
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.TICK_MS)
+        self._timer.timeout.connect(self._tick)
+        self._start_h = 0
+        self._end_h = 0
+        self._steps = 1
+        self._step = 0
+        self.setFixedHeight(0)
+        self.setVisible(False)
+
+    # ---- 内容高度 / 状态 ----
+
+    def _content_height(self):
+        return int(self.layout().sizeHint().height())
+
+    def is_expanded(self):
+        return bool(self._expanded)
+
+    def active_key(self):
+        for key, btn in self.buttons.items():
+            if btn.isChecked():
+                return key
+        return ""
+
+    def _pick(self, key):
+        if callable(self._on_pick):
+            self._on_pick(key)
+
+    def set_active(self, key):
+        """按分区 key 点亮子菜单（未命中 = 全部不选）。"""
+        for k, btn in self.buttons.items():
+            on = (k == key)
+            if btn.isChecked() != on:
+                btn.setChecked(on)
+            elif on:
+                btn.update()
+
+    # ---- 展开 / 收起（高度动画，同 `_CollapsibleGroup`） ----
+
+    def set_expanded(self, expanded, animate=True):
+        expanded = bool(expanded)
+        if expanded == self._expanded and not self._timer.isActive():
+            if not expanded:
+                self.setFixedHeight(0)
+                self.setVisible(False)
+            return
+        self._expanded = expanded
+        target = self._content_height() if expanded else 0
+        # 注意不能看 `self.isVisible()`：收起时本控件被显式 `setVisible(False)`，下一次
+        # 展开若以此判「不可见就免动画」会直接跳到终态（实测展开动画 0 帧）。看父页面即可。
+        _parent = self.parentWidget()
+        if not animate or _parent is None or not _parent.isVisible():
+            self._timer.stop()
+            self.setFixedHeight(target)
+            self.setVisible(expanded)
+            return
+        self._start_h = int(self.height())
+        self._end_h = int(target)
+        self._steps = max(1, self.ANIM_MS // self.TICK_MS)
+        self._step = 0
+        if expanded:
+            self.setVisible(True)
+        self._timer.start()
+
+    def _tick(self):
+        self._step += 1
+        t = min(1.0, self._step / self._steps)
+        h = int(self._start_h + (self._end_h - self._start_h) * t)
+        self.setFixedHeight(h)
+        if self._step >= self._steps:
+            self._timer.stop()
+            self.setFixedHeight(self._end_h)
+            if not self._expanded:
+                self.setVisible(False)
+
+
 class MainWindowNavMixin:
 
     def _build_titlebar(self):
@@ -142,6 +268,7 @@ class MainWindowNavMixin:
         """窗口**最小化 / 还原 / 前后台切换**都要重判一次桌宠气泡。"""
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange:
+            # ★v0.13.2：最小化**不再**自动收回打字输入（输入模式只通过指令 / 按钮 / Esc 切换）
             self._notify_page_change()
         elif event.type() == QEvent.ActivationChange:
             self._notify_bubble_visibility()
@@ -249,6 +376,13 @@ class MainWindowNavMixin:
     def _sync_settings_nav(self, index):
         for page_index, btn in getattr(self, "_settings_nav_btns", ()):
             btn.setChecked(page_index == index)
+        # 「记忆管理」的子菜单只在记忆管理页展开；切到别的设置页 / 别处时顺手收起。
+        sub = getattr(self, "_memory_submenu", None)
+        if sub is not None:
+            mem_index = getattr(self, "_settings_index", {}).get("memory")
+            sub.set_expanded(index == mem_index, animate=True)
+            if index != mem_index:
+                sub.set_active("")      # 离开记忆管理页：子菜单不留任何选中项
 
     def _sync_manage_nav(self, index):
         for page_index, btn in getattr(self, "_manage_nav_btns", ()):
@@ -400,7 +534,7 @@ class MainWindowNavMixin:
         v.addStretch(1)
         return page
 
-    def _build_left_nav_page(self, items, on_pick):
+    def _build_left_nav_page(self, items, on_pick, submenu_items=None, on_sub_pick=None):
         """左栏导航页（浅蓝底）：若干可切换的胶囊按钮，无标题、各项自顶边留白起等距排列。
 
         管理导航（`MANAGE_ITEMS`）与设置导航（`SETTINGS_ITEMS`）**共用这一份实现** ——
@@ -408,6 +542,11 @@ class MainWindowNavMixin:
 
         `items` 是 `(page_index, 显示名)` 序列，其中 `page_index` 必须等于该面板在
         `_right_stack` 里的真实索引；返回 `(page, [(page_index, btn), ...])`。
+
+        2026-12-20：`submenu_items` 可选（`{page_index: ((key, 名称), ...)}`）——
+        有子菜单的那一项下面会跟一个可展开的 `_NavSubmenu`（只有「记忆管理」用到）。
+        子菜单按钮**不**进返回的 `btns` 列表（那份仍一一对应设置页）；本方法把子菜单
+        对象留在 `self._memory_submenu` 上，供 `_on_memory_section_changed` 同步选中态。
         """
         page = QWidget()
         page.setStyleSheet("background:transparent;")
@@ -416,12 +555,18 @@ class MainWindowNavMixin:
         v.setSpacing(6)
 
         btns = []
+        submenu_items = submenu_items or {}
         for page_index, name in items:
             btn = QPushButton(name)
             btn.setObjectName("leftNavBtn")
             btn.setFixedHeight(40)
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
+            # 2026-12-20 用户口径：已选中的「记忆管理」再点一次不能有响应（也不能先变成
+            # 未选中的浅蓝底再被同步回来）。选中态只由 _sync_settings_nav 写 ——
+            # 这里让 Qt 的 nextCheckState 不自行 toggle，点击动作本身交给 clicked 里的
+            # `_on_settings_nav_clicked` 判断「是不是同一页」。
+            btn.nextCheckState = lambda: None
             btn.setStyleSheet(
                 ('QPushButton{background:transparent; color:' + COLOR_BLUE_DARK + '; border:1px solid transparent; border-radius:15px; font-size:13px;}QPushButton:hover{color:' + COLOR_BLUE_DARK + ';}QPushButton:checked{color:' + COLOR_WHITE + '; font-weight:bold;}')
             )
@@ -431,6 +576,15 @@ class MainWindowNavMixin:
             row.addWidget(btn)
             v.addLayout(row)
             btns.append((page_index, btn))
+            sub_items = submenu_items.get(page_index)
+            if sub_items:
+                sub = _NavSubmenu(sub_items, on_sub_pick, self)
+                sub_row = QHBoxLayout()
+                # 左右内边距相等 → 子菜单居中（之前 32/14 会往右偏 9px）。
+                sub_row.setContentsMargins(24, 0, 24, 0)
+                sub_row.addWidget(sub)
+                v.addLayout(sub_row)
+                self._memory_submenu = sub
 
         v.addStretch(1)
         return page, btns
@@ -443,13 +597,53 @@ class MainWindowNavMixin:
         return page
 
     def _build_left_settings_page(self):
-        """设置导航页（浅蓝底）：通用设置 / 权限管理（与设置导航同款）。"""
+        """设置导航页（浅蓝底）：通用设置 / 权限管理 / 记忆管理（带子菜单）。"""
+        memory_index = None
+        for i, (key, _name) in enumerate(self.SETTINGS_ITEMS):
+            if key == "memory":
+                memory_index = self.SETTINGS_BASE + i
         page, self._settings_nav_btns = self._build_left_nav_page(
             ((self.SETTINGS_BASE + i, name)
              for i, (_key, name) in enumerate(self.SETTINGS_ITEMS)),
-            self._show_settings_page,
+            self._on_settings_nav_clicked,
+            submenu_items=({memory_index: self.MEMORY_SECTIONS}
+                           if memory_index is not None else None),
+            on_sub_pick=self._pick_memory_section,
         )
         return page
+
+    def _on_settings_nav_clicked(self, index):
+        """设置区左侧主菜单点击（2026-12-20）。
+
+        ★已经停在目标设置页时**直接吞掉**这次重复点击：不 refresh、不重放滚动 / 进场动画、
+          按钮也不闪（选中态一直由 `_sync_settings_nav` 写）。用户口径：「选中记忆管理后，
+          若重复点击『记忆管理』仍会有响应……需要修复该问题」。
+        """
+        if self._right_stack.currentIndex() == index:
+            self._sync_settings_nav(index)
+            return
+        self._show_settings_page(index)
+
+    # ---- 记忆管理子菜单（左侧选中 / 右侧滚动分区，2026-12-20）----
+
+    def _pick_memory_section(self, key):
+        """左栏「记忆管理」子菜单被点击：在同一张记忆管理页里平滑滚到对应分区。"""
+        idx = getattr(self, "_settings_index", {}).get("memory")
+        panel = getattr(self, "_settings_panels", {}).get("memory")
+        if idx is None or panel is None:
+            return
+        if self._right_stack.currentIndex() != idx:
+            self._show_settings_page(idx)
+        scroll = getattr(panel, "scroll_to_section", None)
+        if callable(scroll):
+            scroll(str(key), animate=True)
+        self._on_memory_section_changed(str(key))
+
+    def _on_memory_section_changed(self, key):
+        """MemoryPanel 的选中分区变化（点击 / 滚动 / 进页复位）→ 同步左栏子菜单选中态。"""
+        sub = getattr(self, "_memory_submenu", None)
+        if sub is not None:
+            sub.set_active(str(key))
 
     # ---- 左栏形态（角色区 / 管理导航 / 设置导航）----
 
@@ -479,6 +673,11 @@ class MainWindowNavMixin:
         # （回角色区也要清 —— 否则下次进管理区之前，那个隐藏的按钮会一直是选中态。）
         for _page_index, btn in self._settings_nav_btns + self._manage_nav_btns:
             btn.setChecked(False)
+        sub = getattr(self, "_memory_submenu", None)
+        if sub is not None and mode != self.LEFT_MODE_SETTINGS:
+            # 离开设置区：子菜单立即收回（切页重新进入时再按目标页展开 / 收起）。
+            sub.set_expanded(False, animate=False)
+            sub.set_active("")
 
         if mode != self.LEFT_MODE_ROLE:
             # 进导航页：角色切换态与悬浮按钮都先收起，避免残留在浅蓝底上；

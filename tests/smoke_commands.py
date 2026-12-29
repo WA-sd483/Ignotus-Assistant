@@ -427,6 +427,18 @@ for text in ("休息", "休息吧", "休息一下", "我要休息了", "该睡�
     hit = cr.match_control(text)
     check(f"「{text}」→ sleep", bool(hit) and hit.intent == "sleep", str(hit))
 check("「你休息了吗」是疑问句，不触发休眠", cr.match_control("你休息了吗") is None)
+# ★2026-12-26（v0.12.2）：休眠判定放宽（数据表白名单：前置口语 + 核心词 + 语气 / 补语）——
+#   真机报「好了，你先休息吧」这类自然说法只触发新一轮对话、不睡；现在整句按白名单拼出来即命中。
+for _t in ("好了，你先休息吧", "你先休息吧", "好了，休息吧", "现在可以休息了", "快去睡觉吧",
+           "早点休息", "那我们先休息吧", "你也该休息了", "晚安了", "先去睡吧", "睡个好觉吧"):
+    _hit = cr.match_control(_t)
+    check(f"「{_t}」→ sleep（宽松句式白名单）", bool(_hit) and _hit.intent == "sleep", str(_hit))
+for _t in ("我不想休息", "别休息了", "不想睡觉", "休息一下再打开抖音", "他休息了",
+           "休息区在哪", "要不要休息一下", "休息好不好", "说晚安"):
+    check(f"「{_t}」不误判为休眠", cr.match_control(_t) is None, str(cr.match_control(_t)))
+check("信号词：不带「休息 / 睡」的普通短句仍不命中（不误伤闲聊）",
+      cr.match_control("我今天好累啊") is None and cr.match_control("我想吃火锅了") is None
+      and cr.match_control("我现在想看抖音了") is None)
 check("「开启静音模式」→ mute_on",
       _intent("开启静音模式") == "mute_on")
 check("「关闭静音模式了吗」是疑问句，不切静音",
@@ -509,6 +521,36 @@ _side = sr.match_setting_command("角色默认位置设为左边")
 check("「角色默认位置设为左边」→ pet_default_side=left",
       bool(_side) and _side.key == "pet_default_side" and _side.value == "left",
       str(_side))
+
+# ---- 默认输入模式（2026-12-28 v0.13.2）：语音指令切「语音输入 / 文字输入」----
+for _phrase, _want in (
+    ("切换到文字输入", "text"), ("切到文字输入", "text"), ("切到打字", "text"),
+    ("切换成文字输入", "text"), ("切回打字输入", "text"), ("换成打字输入", "text"),
+    ("改成文字输入", "text"), ("文字输入", "text"), ("用文字输入", "text"),
+    ("切换到语音输入", "voice"), ("切回语音", "voice"), ("用语音输入", "voice"),
+    ("改为语音输入", "voice"), ("语音输入", "voice"),
+):
+    _got_in = sr.match_setting_command(_phrase)
+    check(f"「{_phrase}」→ input_mode={_want}",
+          bool(_got_in) and _got_in.key == "input_mode" and _got_in.action == "set"
+          and _got_in.value == _want,
+          str(_got_in))
+for _phrase, _want in (
+    ("把输入模式改成文字", "text"), ("输入模式设为语音", "voice"),
+    ("默认输入模式设为文字", "text"), ("把默认输入模式调成打字", "text"),
+):
+    _got_in = sr.match_setting_command(_phrase)
+    check(f"「{_phrase}」→ input_mode={_want}",
+          bool(_got_in) and _got_in.key == "input_mode" and _got_in.value == _want,
+          str(_got_in))
+for _phrase in ("我在用文字输入", "文字输入是什么意思", "切换到文字输入吗",
+                "输入模式是什么", "给角色发文字消息"):
+    check(f"不让「{_phrase}」误切输入模式",
+          sr.match_setting_command(_phrase) is None,
+          str(sr.match_setting_command(_phrase)))
+check("「切换到左边」仍归 pet_default_side（新动词不抢旧设置的活）",
+      (lambda r: bool(r) and r.key == "pet_default_side" and r.value == "left")(
+          sr.match_setting_command("切换到左边")))
 
 print("== 6b1. 通用设置：自然说法 ==")
 _side_natural = {

@@ -125,8 +125,49 @@ class MainWindowStateMixin:
                             self._current_role_key, _name, seg, ink=False)
             elif m["role"] == "user":
                 self._chat_view.add_bubble("user", "你", m["text"], ink=False)
+            elif m["role"] == "vision":
+                # 视觉留痕（2026-12-17）：每次发送屏幕画面都在聊天区留一条灰字；
+                # 只在本次运行的内存聊天记录里，重启不保留（图片本来就不落盘）。
+                self._chat_view.add_system(m["text"])
+            elif m["role"] == "hands":
+                # 手部操作留痕（2026-12-18）：每一步的灰字（已点击 / 已读取 …）；
+                # 与视觉留痕同一套 —— 只在本次运行的内存聊天记录里，重启不保留。
+                self._chat_view.add_system(m["text"])
             elif m["text"] in STARTUP_STATUS_TEXTS:
                 self._chat_view.add_system(m["text"])
+
+    # ---- 视觉（2026-12-17）：设置页回调 / 用户互动回调（main.py 注入）----
+    def set_vision_enabled_cb(self, cb):
+        self._on_vision_enabled = cb
+
+    def notify_vision_enabled(self, on: bool) -> None:
+        if self._on_vision_enabled is not None:
+            self._on_vision_enabled(bool(on))
+
+    def set_vision_live_cb(self, cb):
+        self._on_vision_live = cb
+
+    def notify_vision_live_enabled(self, on: bool) -> None:
+        if self._on_vision_live is not None:
+            self._on_vision_live(bool(on))
+
+    def set_vision_rate_cb(self, cb):
+        self._on_vision_rate = cb
+
+    def notify_vision_rate(self, value) -> None:
+        if self._on_vision_rate is not None:
+            self._on_vision_rate(str(value))
+
+    # ---- 手（2026-12-18）：设置页「手」开关回调（main.py 注入）----
+    def set_hands_enabled_cb(self, cb):
+        self._on_hands_enabled = cb
+
+    def notify_hands_enabled(self, on: bool) -> None:
+        if self._on_hands_enabled is not None:
+            self._on_hands_enabled(bool(on))
+
+    def set_user_interaction_cb(self, cb):
+        self._user_interaction_cb = cb
 
     def mark_quitting(self):
         """标记「正在退出」。

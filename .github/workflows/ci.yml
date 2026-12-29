@@ -60,7 +60,9 @@ jobs:
           python-version: "3.13"
 
       - name: 装纯 Python 依赖
-        run: pip install pypinyin==0.55.0
+        # 视觉（2026-12-17）：smoke_vision 的纯逻辑部分需要 numpy + Pillow
+        # （与 requirements.txt 同版本；PySide6 / openai 缺失时该套件自己跳过 UI / AI 段）
+        run: pip install pypinyin==0.55.0 numpy==2.5.2 Pillow==12.3.0
 
       - name: 运行 smoke_foundation（77 项）
         env:
@@ -73,3 +75,36 @@ jobs:
           IGNOTUS_NO_AUDIO: "1"
           PYTHONIOENCODING: "utf-8"
         run: python tests/smoke_commands.py
+
+      # 记忆与遗忘（2026-12-16）：纯逻辑部分不需要 openai / PySide6；
+      # `smoke_memory` 自己把 IGNOTUS_MEMORY_DIR 指到临时目录，并在缺 openai / PySide6 时
+      # 自动跳过第 7 段 AI 接线 / 第 8 段面板检查（本机全量 venv 里 263 项全跑）。
+      - name: 运行 smoke_memory（记忆与遗忘）
+        env:
+          IGNOTUS_NO_AUDIO: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python tests/smoke_memory.py
+
+      # 记忆整理与学习（2026-12-19）：纯标准库 + 注入桩，不联网；缺 PySide6 时跳过面板段。
+      - name: 运行 smoke_learning（记忆整理与学习）
+        env:
+          IGNOTUS_NO_AUDIO: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python tests/smoke_learning.py
+
+      # 视觉（2026-12-17）：纯算法 / AST / 配置 / 语音指令均可离线跑；
+      # PySide6 / openai 缺失时对应段自动跳过（本机全量 venv 里 149 项全跑）。
+      - name: 运行 smoke_vision（视觉）
+        env:
+          IGNOTUS_NO_AUDIO: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python tests/smoke_vision.py
+
+      # 手部操作（2026-12-18）：纯逻辑（协议 / 清单 / 指纹 / 安全规则 / 任务状态机 / AST）离线可跑；
+      # 假窗口假鼠标，不碰真实窗口；PySide6 / openai 缺失时对应段自动跳过
+      # （本机全量 venv 里 163 项全跑）。
+      - name: 运行 smoke_hands（手部操作）
+        env:
+          IGNOTUS_NO_AUDIO: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python tests/smoke_hands.py

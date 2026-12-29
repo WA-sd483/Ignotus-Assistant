@@ -74,6 +74,30 @@ class ApiFormDialog(_CardDialog):
             attr, label, placeholder, initial = field[0], field[1], field[2], field[3]
             is_password = bool(field[4]) if len(field) > 4 else False
             choices = field[5] if len(field) > 5 else None
+            # 第 7 项（可省）="checkbox" ⇒ 勾选项（2026-12-17 视觉方案：API 弹窗「支持看图」）
+            kind = field[6] if len(field) > 6 else ""
+            if kind == "checkbox":
+                from PySide6.QtWidgets import QCheckBox
+                edit = QCheckBox(str(label).rstrip("：:"))
+                edit.setChecked(bool(initial))
+                edit.setCursor(Qt.PointingHandCursor)
+                # 勾选态除了蓝底方块，文字前再补一个「✓」，一眼能看出已勾上
+                edit.setText(("✓ " + str(label).rstrip("：:")) if edit.isChecked()
+                             else str(label).rstrip("：:"))
+                edit.toggled.connect(
+                    lambda on, w=edit, t=str(label).rstrip("："): w.setText(
+                        ("✓ " + t) if on else t))
+                edit.setStyleSheet(
+                    'QCheckBox{color:' + COLOR_TEXT + '; font-size:13px; background:transparent;'
+                    ' spacing:8px;}'
+                    'QCheckBox::indicator{width:16px; height:16px; border:1px solid ' + COLOR_BORDER + ';'
+                    ' border-radius:4px; background:' + COLOR_INPUT_BG + ';}'
+                    'QCheckBox::indicator:hover{border-color:' + COLOR_BLUE + ';}'
+                    'QCheckBox::indicator:checked{background:' + COLOR_BLUE + ';'
+                    ' border:1px solid ' + COLOR_BLUE + ';}')
+                fields_box.addWidget(edit)
+                self.edits[attr] = edit
+                continue
             # 旧标签写成「AI 名称：」是为了和输入框同行；现在标签独占一行，冒号去掉
             lbl = QLabel(str(label).rstrip("：:"))
             lbl.setStyleSheet(('color:' + COLOR_TEXT + '; font-size:13px; background:transparent;'))
@@ -148,7 +172,7 @@ class ApiFormDialog(_CardDialog):
         for edit in self.edits.values():
             if isinstance(edit, QComboBox):
                 edit.lineEdit().returnPressed.connect(self.accept)
-            else:
+            elif hasattr(edit, "returnPressed"):
                 edit.returnPressed.connect(self.accept)
 
         # ★联动放在**最后**：这时所有控件与初值都已就位，铺候选项才不会把初值冲掉。
@@ -194,6 +218,8 @@ class ApiFormDialog(_CardDialog):
 
     def get(self, attr: str) -> str:
         w = self.edits[attr]
+        if hasattr(w, "isChecked") and not isinstance(w, (QComboBox, QLineEdit)):
+            return bool(w.isChecked())
         if isinstance(w, QComboBox):
             # ★下拉的显示文本是「服务商名 · 地址」（给人看的），而**存进 config 的必须是
             #   纯地址**（`ai.py` 拿它直接拼 `/chat/completions`）。纯地址挂在候选项的

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """GUI chat; classes moved verbatim from app/gui.py."""
-from ..theme import (COLOR_BLUE, COLOR_BLUE_DARK, COLOR_BLUE_LIGHT, COLOR_INPUT_BG, COLOR_MUTED_GRAY, COLOR_TEXT, COLOR_TEXT_MUTED, COLOR_WHITE)
+from ..theme import (COLOR_BLUE, COLOR_BLUE_DARK, COLOR_BLUE_HOVER, COLOR_BLUE_LIGHT, COLOR_INPUT_BG, COLOR_MUTED_GRAY, COLOR_TEXT, COLOR_TEXT_MUTED, COLOR_WHITE)
 
 from ..common import *
 
@@ -294,6 +294,414 @@ class _Bubble(QWidget):
             self._fit_w = width
             self._lbl.setFixedWidth(width)
 
+class _CircleIconButton(QWidget):
+    """聊天输入区右下角的圆形切换钮（2026-12-28，v0.13.0；design.md §4.26）。
+
+    自绘 48×48 圆钮：常态主蓝、悬停渐变到深蓝（图标同时放大 1.12）、按下整圆缩 0.94；
+    图标纯白。`_icon_progress` 0 = 麦克风、1 = 向上箭头（发送）：
+      · p ≤ 0.5 画麦克风，缩放 1-2p（旧图标缩小消失）
+      · p > 0.5 画发送箭头，缩放 2p-1（新图标从最小放大）
+    两个图标共用一个进度 ⇒ 同一位置交接，不会出现两颗图标同时在屏上叠着。
+    """
+
+    SIZE = 48
+    HOVER_MS = 150
+    ICON_MS = 200
+    HOVER_SCALE = 1.12
+    PRESS_SCALE = 0.94
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.PointingHandCursor)
+        self._hover_t = 0.0
+        self._hovered = False
+        self._pressed = False
+        self._icon_mode = False       # False = 麦克风；True = 发送
+        self._icon_progress = 0.0     # 0 = 麦克风；1 = 发送
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(self.HOVER_MS)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_tick)
+        self._icon_anim = QVariantAnimation(self)
+        self._icon_anim.setDuration(self.ICON_MS)
+        self._icon_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._icon_anim.valueChanged.connect(self._on_icon_tick)
+
+    # ---- 状态读取（测试 / 截图用）----
+
+    @property
+    def icon_mode(self) -> bool:
+        return self._icon_mode
+
+    @property
+    def icon_progress(self) -> float:
+        return self._icon_progress
+
+    @property
+    def hover_t(self) -> float:
+        return self._hover_t
+
+    # ---- 动画 ----
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(float(self._hover_t))
+        self._hover_anim.setEndValue(float(target))
+        self._hover_anim.start()
+
+    def _on_hover_tick(self, value) -> None:
+        self._hover_t = float(value)
+        self.update()
+
+    def _on_icon_tick(self, value) -> None:
+        self._icon_progress = float(value)
+        self.update()
+
+    def set_icon_mode(self, on: bool) -> None:
+        """切换图标（False = 麦克风，True = 发送），旧图标缩小消失、新图标从最小放大。"""
+        target = 1.0 if on else 0.0
+        self._icon_mode = bool(on)
+        if abs(self._icon_progress - target) < 1e-6:
+            return
+        self._icon_anim.stop()
+        self._icon_anim.setStartValue(float(self._icon_progress))
+        self._icon_anim.setEndValue(float(target))
+        self._icon_anim.start()
+
+    def finish_animations(self) -> None:
+        """把悬停 / 图标切换动画直接落到终值（测试 / 截图用）。"""
+        self._hover_anim.stop()
+        self._icon_anim.stop()
+        self._hover_t = 1.0 if self._hovered else 0.0
+        self._icon_progress = 1.0 if self._icon_mode else 0.0
+        self.update()
+
+    # ---- 鼠标事件 ----
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._animate_hover(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self._animate_hover(0.0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            was = self._pressed
+            self._pressed = False
+            self.update()
+            if was and self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    # ---- 绘制 ----
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            base = min(self.width(), self.height()) / 2.0
+            press = self.PRESS_SCALE if self._pressed else 1.0
+            radius = base * press
+            color = _mix_color(COLOR_BLUE, COLOR_BLUE_HOVER, _clamp01(self._hover_t))
+            p.setPen(Qt.NoPen)
+            p.setBrush(color)
+            p.drawEllipse(QPointF(cx, cy), radius, radius)
+            icon_scale = (1.0 + (self.HOVER_SCALE - 1.0) * _clamp01(self._hover_t)) * press
+            progress = _clamp01(self._icon_progress)
+            if progress <= 0.5:
+                local = 1.0 - 2.0 * progress
+                if local > 0.0:
+                    self._paint_mic(p, cx, cy, icon_scale * local)
+            else:
+                local = 2.0 * progress - 1.0
+                if local > 0.0:
+                    self._paint_send(p, cx, cy, icon_scale * local)
+        finally:
+            p.end()
+
+    @staticmethod
+    def _icon_pen(p: QPainter, width: float) -> None:
+        pen = QPen(QColor(COLOR_WHITE))
+        pen.setWidthF(width)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+
+    def _paint_mic(self, p: QPainter, cx: float, cy: float, scale: float) -> None:
+        """纯白麦克风图标（描边，约 18px 见方）。"""
+        p.save()
+        try:
+            p.translate(cx, cy)
+            p.scale(scale, scale)
+            self._icon_pen(p, 1.8)
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(QRectF(-3.2, -9.0, 6.4, 10.6), 3.2, 3.2)
+            arc = QRectF(-6.4, -6.2, 12.8, 10.8)
+            p.drawArc(arc, 180 * 16, 180 * 16)
+            p.drawLine(QPointF(0.0, 4.6), QPointF(0.0, 7.4))
+            p.drawLine(QPointF(-4.0, 7.4), QPointF(4.0, 7.4))
+        finally:
+            p.restore()
+
+    def _paint_send(self, p: QPainter, cx: float, cy: float, scale: float) -> None:
+        """纯白发送图标（实心向上箭头：尖顶、两翼、底边内凹；约 16×17px，v0.13.1 改）。"""
+        p.save()
+        try:
+            p.translate(cx, cy)
+            p.scale(scale, scale)
+            path = QPainterPath()
+            path.moveTo(0.0, -8.6)
+            path.lineTo(7.2, 7.4)
+            path.lineTo(0.0, 3.2)
+            path.lineTo(-7.2, 7.4)
+            path.closeSubpath()
+            self._icon_pen(p, 1.6)
+            p.setBrush(QColor(COLOR_WHITE))
+            p.drawPath(path)
+        finally:
+            p.restore()
+
+
+class ChatInputBar(QWidget):
+    """聊天页右下角的浮动输入条（2026-12-28，v0.13.0；design.md §4.26）。
+
+    语音态：只有一颗圆形麦克风钮；点一下 → 图标缩小消失、从最小放大出「发送」箭头，
+    同时以按钮为起点**向左**伸出文本框（0 → 目标宽，360ms；左右两侧各留 24px 视觉等距）。
+    打字态：输入框为空时点按钮（或按 Esc）切回语音；有文字时点按钮 / 回车 = 发送。
+    发送结果由 `on_submit(text)` 返回：True 清空并保持焦点；False 弹顶部提示「角色回复中，请稍候」。
+    """
+
+    MARGIN_RIGHT = 24
+    MARGIN_BOTTOM = 24
+    BUTTON_D = 48
+    INPUT_H = 44
+    GAP = 8
+    INPUT_MIN_W = 120
+    EXPAND_MS = 360
+    TOAST_MS = 1600
+    TOAST_H = 48                  # 与顶部导航栏（标题栏）同高
+    TOAST_RADIUS = 12             # 连续曲率圆角（长方形圆角，不是胶囊；v0.13.2）
+    TOAST_TEXT = "角色回复中，请稍候"
+    PLACEHOLDER = "输入消息…"
+
+    def __init__(self, host):
+        super().__init__(host)
+        self._host = host
+        self._text_mode = False
+        self._expand_t = 0.0
+        self._target_w = 0
+        self.on_mode_change = None    # callable(is_text: bool)
+        self.on_submit = None         # callable(text: str) -> bool
+        self.setStyleSheet("background:transparent;")
+        self._button = _CircleIconButton(self)
+        self._button.clicked.connect(self._on_button_clicked)
+        self._edit = QLineEdit(self)
+        self._edit.setObjectName("chatInput")
+        self._edit.RADIUS = 22.0      # 胶囊圆角（SquircleLineEdit 自绘底色 / 边框 / 聚焦色）
+        self._edit.setPlaceholderText(self.PLACEHOLDER)
+        self._edit.setFixedHeight(self.INPUT_H)
+        self._edit.setStyleSheet(
+            "QLineEdit#chatInput{background:transparent; border:none; padding:0px 14px; "
+            "font-size:13px; color:" + COLOR_TEXT + ";}"
+        )
+        self._edit.returnPressed.connect(self._on_return_pressed)
+        self._edit.installEventFilter(self)
+        self._edit.hide()
+        self._expand_anim = QVariantAnimation(self)
+        self._expand_anim.setDuration(self.EXPAND_MS)
+        self._expand_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._expand_anim.valueChanged.connect(self._on_expand_tick)
+        self._expand_anim.finished.connect(self._on_expand_finished)
+        # 顶部提示（父为聊天页，不随输入条几何裁剪）
+        # ★v0.13.2：胶囊（border-radius:24px）改为连续曲率长方形圆角（SquircleLabel 自绘底 +
+        #   高 48px 同导航栏）；圆角半径 TOAST_RADIUS=12（< 高的一半 ⇒ 不是胶囊）。
+        self._toast = SquircleLabel(
+            self.TOAST_TEXT, fill=COLOR_BLUE_LIGHT, radius=self.TOAST_RADIUS, parent=host)
+        self._toast.setAlignment(Qt.AlignCenter)
+        self._toast.setFixedHeight(self.TOAST_H)
+        self._toast.setStyleSheet(
+            "background:transparent; color:" + COLOR_BLUE_DARK + "; padding:0px 18px; font-size:12px;"
+        )
+        self._toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(self.TOAST_MS)
+        self._toast_timer.timeout.connect(self._toast.hide)
+        self.reposition()
+
+    # ---- 只读状态 ----
+
+    @property
+    def text_mode(self) -> bool:
+        return self._text_mode
+
+    @property
+    def button(self) -> _CircleIconButton:
+        return self._button
+
+    @property
+    def edit(self) -> QLineEdit:
+        return self._edit
+
+    @property
+    def toast(self) -> QLabel:
+        return self._toast
+
+    @property
+    def expand_t(self) -> float:
+        return self._expand_t
+
+    @property
+    def target_width(self) -> int:
+        return self._target_w
+
+    # ---- 布局 ----
+
+    def _calc_target_w(self) -> int:
+        # 展开到底时左右两侧各留 `MARGIN_RIGHT`（输入框左缘到聊天区左缘 = 按钮右缘到聊天区右缘）
+        avail = self._host.width() - 2 * self.MARGIN_RIGHT - self.BUTTON_D - self.GAP
+        return max(self.INPUT_MIN_W, avail)
+
+    def reposition(self) -> None:
+        """聊天页尺寸变化时重摆（右下角锚定 + 顶部提示居中）。"""
+        self._target_w = self._calc_target_w()
+        self._layout_children()
+
+    def _layout_children(self) -> None:
+        host_w = max(1, self._host.width())
+        host_h = max(1, self._host.height())
+        if self._target_w <= 0:
+            self._target_w = self._calc_target_w()
+        w_in = int(round(self._target_w * _clamp01(self._expand_t)))
+        gap = self.GAP if w_in > 0 else 0
+        total_w = self.BUTTON_D + gap + w_in
+        x0 = host_w - self.MARGIN_RIGHT - total_w
+        y0 = host_h - self.MARGIN_BOTTOM - self.BUTTON_D
+        self.setGeometry(x0, y0, total_w, self.BUTTON_D)
+        self._button.setGeometry(w_in + gap, 0, self.BUTTON_D, self.BUTTON_D)
+        self._edit.setFixedWidth(w_in)
+        self._edit.setGeometry(0, (self.BUTTON_D - self.INPUT_H) // 2, w_in, self.INPUT_H)
+        self._edit.setVisible(w_in > 0 and (self._text_mode or self._expand_t > 0.0))
+        self._place_toast()
+
+    def _place_toast(self) -> None:
+        self._toast.adjustSize()
+        x = max(0, (self._host.width() - self._toast.width()) // 2)
+        self._toast.move(x, 16)
+
+    # ---- 动画 ----
+
+    def _on_expand_tick(self, value) -> None:
+        self._expand_t = float(value)
+        self._layout_children()
+
+    def _on_expand_finished(self) -> None:
+        if not self._text_mode:
+            self._expand_t = 0.0
+            self._layout_children()
+            self._edit.clear()
+            self._edit.hide()
+
+    def finish_animations(self) -> None:
+        """把展开 / 收起的动画直接落到终值（测试 / 截图用）。"""
+        self._button.finish_animations()
+        self._expand_anim.stop()
+        self._expand_t = 1.0 if self._text_mode else 0.0
+        self._layout_children()
+
+    # ---- 状态切换 ----
+
+    def set_text_mode(self, on: bool, notify: bool = True) -> None:
+        on = bool(on)
+        if on == self._text_mode:
+            return
+        self._text_mode = on
+        self._button.set_icon_mode(on)
+        self._expand_anim.stop()
+        self._expand_anim.setStartValue(float(self._expand_t))
+        self._expand_anim.setEndValue(1.0 if on else 0.0)
+        if on:
+            self._edit.clear()
+        else:
+            self._edit.clear()
+            self._toast_timer.stop()
+            self._toast.hide()
+        self._expand_anim.start()
+        self._layout_children()
+        if on:
+            QTimer.singleShot(0, self._focus_edit)
+        if notify and self.on_mode_change is not None:
+            self.on_mode_change(on)
+
+    def _focus_edit(self) -> None:
+        if self._text_mode:
+            self._edit.setFocus()
+
+    # ---- 交互 ----
+
+    def _on_button_clicked(self) -> None:
+        if not self._text_mode:
+            self.set_text_mode(True)
+            return
+        text = self._edit.text().strip()
+        if not text:
+            self.set_text_mode(False)
+            return
+        self._submit(text)
+
+    def _on_return_pressed(self) -> None:
+        text = self._edit.text().strip()
+        if text:
+            self._submit(text)
+
+    def _submit(self, text: str) -> bool:
+        text = (text or "").strip()
+        if not text:
+            return False
+        ok = True
+        if self.on_submit is not None:
+            ok = bool(self.on_submit(text))
+        if ok:
+            self._edit.clear()
+            # 提交的可能是「切回语音输入」这条指令：输入条已经收起时别再给隐藏的文本框设焦点
+            if self._text_mode:
+                self._edit.setFocus()
+        else:
+            self.show_busy_toast()
+        return ok
+
+    def show_busy_toast(self) -> None:
+        """回复进行中：聊天区上方居中弹提示（1.6s 后自动消失；再触发重新计时）。"""
+        self._toast.setText(self.TOAST_TEXT)
+        self._place_toast()
+        self._toast.show()
+        self._toast.raise_()
+        self._toast_timer.start(self.TOAST_MS)
+
+    def eventFilter(self, obj, ev):
+        if (obj is self._edit and ev.type() == QEvent.KeyPress
+                and ev.key() == Qt.Key_Escape):
+            if self._text_mode:
+                self.set_text_mode(False)
+            return True
+        return super().eventFilter(obj, ev)
+
+
 class ChatView(QWidget):
     """聊天气泡列表：角色消息（头像+气泡靠左），我的消息（气泡无头像靠右）。"""
 
@@ -308,6 +716,7 @@ class ChatView(QWidget):
     # ---- 「一条回复 = 一个组」的两个竖直间距（2026-10-08 第十八批 `rev62`，用户口径）----
     ROW_GAP = 14           # 不同消息之间（`_rows_lay` 的行间距，保持现状）
     GROUP_GAP = 6          # **同一条回复内**、后续气泡与上一个气泡的间距（缩短为 6px）
+    INPUT_RESERVE_BOTTOM = 64   # 聊天页底部给悬浮输入条（按钮 / 文本框）留的空白（v0.13.0）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -323,7 +732,9 @@ class ChatView(QWidget):
         self._container.setStyleSheet(('background:' + COLOR_WHITE + ';'))
         self._rows_lay = QVBoxLayout(self._container)
         # 左右外边距必须与 `ROW_MARGIN` 一致（气泡上限是按它算出来的）
-        self._rows_lay.setContentsMargins(self.ROW_MARGIN, 20, self.ROW_MARGIN, 20)
+        # 底部额外留出 `INPUT_RESERVE_BOTTOM`：悬浮的语音 / 打字切换按钮与文本框不挡住最后一条消息
+        self._rows_lay.setContentsMargins(
+            self.ROW_MARGIN, 20, self.ROW_MARGIN, 20 + self.INPUT_RESERVE_BOTTOM)
         self._rows_lay.setSpacing(self.ROW_GAP)
         self._rows_lay.addStretch(1)
         self._scroll.setWidget(self._container)
@@ -351,6 +762,10 @@ class ChatView(QWidget):
         self._last_content_w = -1
         # 视口尺寸变化（拖窗口 / 竖向滚动条出现或消失）都要重算气泡宽度
         self._scroll.viewport().installEventFilter(self)
+        # 右下角浮动的语音 / 打字切换输入条（悬浮层，不归布局管；位置由 `reposition()` 摆）
+        self.input_bar = ChatInputBar(self)
+        self.input_bar.raise_()
+        self.input_bar.reposition()
 
     # ---- 气泡宽度 ----
 
@@ -390,6 +805,9 @@ class ChatView(QWidget):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._sync_bubble_widths()
+        bar = getattr(self, "input_bar", None)
+        if bar is not None:
+            bar.reposition()
 
     def eventFilter(self, obj, ev):
         # 竖向滚动条出现/消失时视口会变窄，气泡宽度要跟着收回来

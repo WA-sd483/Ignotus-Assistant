@@ -128,7 +128,12 @@ def setup(level: int = logging.INFO) -> Path | None:
     try:
         path = _attach_file_handler(logger, level)
     except OSError:
-        pass                            # 目录只读 / 无权限 ⇒ 退化为「只在内存里」
+        # 目录只读 / 无权限 ⇒ 退化为「只在内存里」。★必须补一个 NullHandler：
+        # 否则 Python 的 logging.lastResort 会把后台线程里带 exc_info 的 WARNING
+        # 整段 traceback 直接打到终端（2026-12-17 实测：进程完整性级别受限时
+        # 日志目录建不出来，记忆保存失败的告警刷了一屏）。补上后照旧静默，不留屏。
+        if not logger.handlers:
+            logger.addHandler(logging.NullHandler())
 
     _install_hooks(logger)
     _enable_faulthandler()

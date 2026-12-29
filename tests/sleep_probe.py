@@ -1,26 +1,25 @@
-"""静音模式「睡下」探针：真实跑一次 `app.main.main()`，按脚本注入语音识别结果。
+"""静音模式「睡下」/「回复中不接新指令」探针：真实跑一次 `app.main.main()`，按脚本注入识别结果。
 
 由 `tests/smoke_sleep.py` 以子进程调用（QApplication 一个进程只能建一个，而
 「流式主路径」与「非流式回退路径」必须各跑一个进程才能分别验证）。
 
 环境变量：
     SLEEP_PROBE_OUT   结果 JSON 的写出路径（必填）
-    SLEEP_PROBE_MODE  "stream"   = 走流式主路径（`chat_stream`）
+    SLEEP_PROBE_MODE  "stream"   = 走流式主路径（`chat_stream`）；休眠指令 → 角色回一句 → 睡下
                       "fallback" = 走非流式回退路径（`chat_stream` 报 truncated → `chat_once`）
-                      "rewake"   = ★第一句已可见后，再喊一次唤醒词（正常交流）
+                      "rewake"   = ★醒着时再喊唤醒词：回复进行中忽略、回复收完后再喊走正常交流
                       "rewake_early" = ★首唤招呼还没可见时，再喊一次唤醒词（必须被忽略）
+                      "midreply" = ★回复进行中（思考 / 说话 / 气泡显示）再说话必须被忽略；
+                                   等这一轮彻底收完再说话要能正常接下一轮
 
-三条路径要分别验的原因（很关键）：
-  - 流式路径：`go_idle` 能把在途流水线 `cancel()` 掉，`on_finished` 根本不会发 →
-    迟到的 `tts_done` 被掐断在源头；
+几条路径要分别验的原因（很关键）：
+  - 流式路径：旧版 `go_idle` 能把在途流水线 `cancel()` 掉；新版休眠不再立刻 `go_idle`，
+    而是先回一轮、回复完整显示（气泡淡出结束）后才 `go_idle`；
   - 回退路径：`on_tts_ready` 挂的是**裸 `QTimer.singleShot`**，`cancel()` 管不着它 →
-    这条迟到的 `tts_done` 只能靠 `back_to_listening` 里的 `asleep` 守卫挡住。
-两种都要验，否则「把守卫删掉」这一类改动会溜过去。
-  - `rewake` 路径：要验的是**「已经醒了」这件事必须留痕** —— 她思考/说话那几秒里
-    `listening["active"]` 是 `False`，改之前再喊一次唤醒词会**又**唤醒一遍
-    （又弹「已唤醒」、又主动打招呼）。★这条**必须在 `active == False` 的窗口里**验，
-    所以在 `rewake` 模式里给 AI 加了一段**人为延迟**（`AI_DELAY`）把窗口撑开 ——
-    真机这窗口是「AI 延迟 + 合成耗时」（几秒），探针里不撑开就瞬间关闭、复现不出 bug。
+    这条迟到的 `tts_done` 只能靠 `back_to_listening` 里的 `asleep` / 休眠收尾守卫挡住。
+  - `rewake` / `midreply` 路径：要验的是 **回复进行中不接收新话**（2026-12-26 v0.12.2
+    用户报的 bug：回复途中再说话会直接开下一轮）—— 所以给 AI 加一段**人为延迟**
+    （`AI_DELAY`）把「思考 / 说话 / 气泡还在显示」的窗口撑开，真机这几秒靠模型与合成耗时。
 
 探针**不联网、不写真 config、不碰注册表**：`load_config` / `save_config` / `autostart`
 全部替换为假实现，`app.asr` / `app.tts` / `app.ai.chat_stream` / `app.ai.chat_once` 用替身。
@@ -39,11 +38,10 @@ sys.path.insert(0, str(BASE))
 OUT = Path(os.environ["SLEEP_PROBE_OUT"])
 MODE = os.environ.get("SLEEP_PROBE_MODE", "stream")
 
-# ★只有 `rewake` 模式给 AI 加延迟：真机上「想」这一步要好几秒，那段窗口里
-#   `listening["active"]` 是 False；不模拟它，「醒着再喊唤醒词」这条路走不到。
-#   ★其它模式**必须保持 0**：`stream`/`fallback` 两条路径的脚本是按毫秒卡着写的
-#   （「休息吧」要落在说话态还没结束的时候），多一秒延迟会把它们的时序全改掉。
-AI_DELAY = 1.0 if MODE in ("rewake", "rewake_early") else 0.0
+# ★`rewake` / `rewake_early` / `midreply` 给 AI 加延迟：真机上「想」这一步要好几秒，
+#   那段窗口里 `listening["active"]` 是 False；不模拟它，回复进行中的几个窗口走不到。
+#   ★`stream` / `fallback` 两条路径**必须保持 0**：它们的脚本是按毫秒卡着写的。
+AI_DELAY = 1.0 if MODE in ("rewake", "rewake_early", "midreply") else 0.0
 
 
 def _stub(name, **attrs):
@@ -91,18 +89,21 @@ _stub(
 from app import ai as aimod  # noqa: E402
 from app import autostart  # noqa: E402
 
-# 回复文本刻意开短且**保持一句话**：2026-12-04 起分段回复固定开启，两句会被拆成两个气泡、
-# 分次期间 `_split_speaking()` 会按既有口径拦住「休息吧」；本探针只验睡眠，故用单句。
+# 回复文本刻意开短且**保持一句话**：2026-12-04 起分段回复固定开启，两句会被拆成两个气泡；
+# 本探针只验睡眠 / 回复中收尾，故用单句（12 字：静音停留 1.2s、气泡停留 2.64s）。
 REPLY_ZH = "老师好呀，爱丽丝在的哦。"
 REPLY_JA = "はい！"
 
 
 def _fake_chat_stream(api, persona, history, user_text, action_result=None,
                       on_event=None, zh_only=False, split_reply=False,
-                      should_stop=None, ja_retry_limit=None):
+                      should_stop=None, ja_retry_limit=None, memory_block=None,
+                      images=None, look_enabled=False, vision_followup=False,
+                      hands_hint=False, hands_active=False, hands_context=None,
+                      learn_active=False, trigger_active=False):
     CALLS["stream"] += 1
-    # ★`rewake` 模式：先把「想」这一步拖住 —— 这 1 秒里 `listening["active"]` 是 False，
-    #   正是「醒着但不在聆听」那个窗口（脚本要在这个窗口里再喊一次唤醒词）。
+    # ★`rewake` / `rewake_early` / `midreply` 模式：先把「想」这一步拖住 —— 这 1 秒里
+    #   `listening["active"]` 是 False，正是「醒着但不在聆听 / 还在思考」的窗口。
     if AI_DELAY:
         time.sleep(AI_DELAY)
     if MODE == "fallback":
@@ -115,13 +116,18 @@ def _fake_chat_stream(api, persona, history, user_text, action_result=None,
 
 
 def _fake_chat_once(api, persona, history, user_text, action_result=None, zh_only=False,
-                    split_reply=False):
+                    split_reply=False, memory_block=None, images=None,
+                    look_enabled=False, vision_followup=False,
+                    hands_hint=False, hands_active=False, hands_context=None,
+                    learn_active=False, trigger_active=False):
     CALLS["once"] += 1
     return {"zh": REPLY_ZH, "ja": REPLY_JA}
 
 
 aimod.chat_stream = _fake_chat_stream
 aimod.chat_once = _fake_chat_once
+# 记忆抽取的辅助调用桩：探针里不联网，返回空数组（不产生任何条目）。
+aimod.aux_complete = lambda *a, **k: "[]"
 
 # 注册表只读化
 autostart.current_command = lambda: ""
@@ -225,6 +231,7 @@ def _snap(tag):
         "wake_msgs": sum(1 for x in MSGS if "已唤醒" in x),
         "stream_calls": CALLS["stream"],
         "once_calls": CALLS["once"],
+        "msgs": len(MSGS),
     }
 
 
@@ -250,27 +257,53 @@ class _ScriptedApp(QApplication):
             loop.exec()
             return 0
         if MODE == "rewake":
-            # ★第一句已经可见后，再喊一次唤醒词：这是 2026-09-27 拍板的「正常交流」，
-            #   不能被新的首唤去重误伤。第一次招呼在 ~1.15s 完成并上屏，这里等到 1.6s。
+            # ★醒着时再喊唤醒词（v0.12.2 口径）：
+            #   · 回复正在进行 / 气泡还在显示 ⇒ 一律忽略（既不再唤醒，也不开新轮）；
+            #   · 这一轮彻底收完之后再喊 ⇒ 当普通说话走正常交流（不再重复唤醒）。
+            #   第一次招呼：AI 1.0s（+首次导入）+ 静音停留 1.2s + 气泡停留 2.64s + 淡出 0.2s；
+            #   脚本按 1.6s（回复中）/ 5.6s（应已收完）卡点。
             QTimer.singleShot(150, lambda: _feed("爱丽丝"))        # 第一次唤醒（只有名字）
             QTimer.singleShot(500, lambda: _snap("after_first_wake"))
-            QTimer.singleShot(1600, lambda: _feed("爱丽丝"))       # 第一句已可见
-            QTimer.singleShot(1900, lambda: _snap("after_second_wake"))
-            QTimer.singleShot(3400, lambda: _snap("settled"))
-            QTimer.singleShot(3700, loop.quit)
+            QTimer.singleShot(1600, lambda: _feed("爱丽丝"))       # 回复显示中 → 必须忽略
+            QTimer.singleShot(2500, lambda: _snap("during_reply"))
+            QTimer.singleShot(5600, lambda: _feed("爱丽丝"))       # 这一轮收完 → 正常交流
+            QTimer.singleShot(7400, lambda: _snap("after_second_send"))
+            QTimer.singleShot(9900, lambda: _snap("settled"))
+            QTimer.singleShot(10200, loop.quit)
             loop.exec()
             return 0
-        QTimer.singleShot(150, lambda: _feed("爱丽丝你好"))    # 唤醒 + 指令 → 静音回复
-        QTimer.singleShot(600, lambda: _feed("休息吧"))         # 睡下（此刻说话态还没结束）
-        QTimer.singleShot(1500, lambda: _snap("before_probe"))  # 基准：迟到的收尾早该发生
-        QTimer.singleShot(1600, lambda: _feed("现在几点了"))     # 睡下后 → 必须被忽略
-        QTimer.singleShot(2100, lambda: _snap("after_sleep"))
+        if MODE == "midreply":
+            # ★回复进行中（思考 / 说话 / 气泡还在显示）再说话：一律忽略、不打断、不开新轮。
+            #   时间线（AI 1.0s + 首次导入）：回复 ≈1.5s 上屏 → 静音停留到 ≈2.7s
+            #   → 气泡停留到 ≈4.2s → 淡出结束 ≈4.4s（这之后才算彻底收完）。
+            QTimer.singleShot(150, lambda: _feed("爱丽丝你好"))
+            # ① 思考中（带唤醒词）：旧行为会直接开新一轮并打断上一轮
+            QTimer.singleShot(700, lambda: _feed("爱丽丝，今天天气不错"))
+            # ② 说话态 / 静音时长内（不带唤醒词）：旧行为 listening 已被提前接回
+            QTimer.singleShot(1600, lambda: _feed("今天天气不错"))
+            # ③ 语音已收尾、气泡还在显示（listen_ui_pending）：旧行为照收
+            QTimer.singleShot(2800, lambda: _feed("今天天气不错"))
+            QTimer.singleShot(3300, lambda: _snap("during"))
+            QTimer.singleShot(5800, lambda: _feed("今天天气不错"))  # 彻底收完 → 正常接下一轮
+            QTimer.singleShot(7600, lambda: _snap("after_complete"))
+            QTimer.singleShot(7900, loop.quit)
+            loop.exec()
+            return 0
+        # ---- stream / fallback：休眠指令 → 角色按人设回一轮 → 完整显示后睡下 ----
+        # 唤醒词 + 休眠指令同一句：只产生这一轮休眠回复（结果可确定），之后任何输入都必须被忽略。
+        QTimer.singleShot(150, lambda: _feed("爱丽丝，休息吧"))
+        QTimer.singleShot(700, lambda: _feed("现在几点了"))       # 休眠回复进行中 → 必须忽略
+        QTimer.singleShot(1200, lambda: _feed("爱丽丝"))          # 休眠回复进行中喊名字 → 同样忽略
+        QTimer.singleShot(1800, lambda: _snap("during_sleep_reply"))
+        QTimer.singleShot(5000, lambda: _snap("after_sleep"))     # 气泡淡出结束 → 已睡下
+        QTimer.singleShot(5300, lambda: _feed("现在几点了"))      # 睡下后 → 必须被忽略
+        QTimer.singleShot(5700, lambda: _snap("after_sleep_2"))
         if MODE == "stream":
-            QTimer.singleShot(2300, lambda: _feed("爱丽丝"))     # 唤醒 → 应当解除「睡下」
-            QTimer.singleShot(3000, lambda: _snap("after_wake"))
-            QTimer.singleShot(3300, loop.quit)
+            QTimer.singleShot(6000, lambda: _feed("爱丽丝"))      # 唤醒 → 应当解除「睡下」
+            QTimer.singleShot(7600, lambda: _snap("after_wake"))
+            QTimer.singleShot(8000, loop.quit)
         else:
-            QTimer.singleShot(2300, loop.quit)
+            QTimer.singleShot(6100, loop.quit)
         loop.exec()
         return 0
 

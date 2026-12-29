@@ -114,9 +114,10 @@ check("开机自启开着 ⇒ ok", health.check_autostart(_cfg(autostart=True)).
 
 # ---- 聚合 ----
 _all = health.check_all(_cfg(), tts_installed=True, asr_ok=True)
-check("check_all 返回 6 条，且 key 唯一", len(_all) == 6 and len({c.key for c in _all}) == 6)
-check("summary 数得对（默认配置：api/whitelist 两条 fail，autostart 一条 warn）",
-      health.summary(_all) == (3, 1, 2), str(health.summary(_all)))
+check("check_all 返回 8 条（2026-12-17 视觉 + 2026-12-18 手各新增一条），且 key 唯一",
+      len(_all) == 8 and len({c.key for c in _all}) == 8)
+check("summary 数得对（★视觉/手恒开：api/whitelist 两条 fail，autostart + 视觉（无看图 API）两条 warn，手 OK）",
+      health.summary(_all) == (4, 2, 2), str(health.summary(_all)))
 
 # ---- ★启动提示区（2026-10-02 改口径：白名单常显 + 语音只启动说一次）----
 # 文案是**用户逐字给的**，这里钉死，防以后被"顺手润色"掉。
@@ -770,8 +771,8 @@ check("★全通过 ⇒ 汇总染成成功绿 #1E8E3E（design.md §1 语义色�
 # ★★六条并进**一张**分组卡（用户口径「仅用一个文本框」）
 _cards = _d2.findChildren(gui._SettingGroupCard)
 _boxes = _d2.findChildren(gui.QFrame, "presetFieldBox")
-check("★★六条并进**一张** `_SettingGroupCard`（不再是六个 #presetFieldBox 小框）",
-      len(_cards) == 1 and len(_cards[0]._rows) == 6 and not _boxes,
+check("★★八条并进**一张** `_SettingGroupCard`（不再是八个 #presetFieldBox 小框）",
+      len(_cards) == 1 and len(_cards[0]._rows) == 8 and not _boxes,
       "cards=%d rows=%d boxes=%d" % (len(_cards), len(_cards[0]._rows) if _cards else -1,
                                     len(_boxes)))
 check("自检弹窗卡片保留调整前的 10px 外框（不随管理 / 设置页放大）",
