@@ -745,6 +745,25 @@ check("用户自己加的「标题里的文字」命中 ⇒ protected", _rp.stat
 # 通过 tools 的同一套保存 / 读取方式：默认 / 固定项不可删 / 恢复默认
 from app import tools as toolsmod  # noqa: E402
 
+# ★2026-12-29（CI 修复）：把「打开类」查找与本机环境隔开 —— 36 / 37 段里「打开抖音 / 帮我打开B站」
+#   以前读的是本机浏览器真实收藏夹（Edge / Chrome 书签）；CI runner 没有收藏夹 ⇒ 落到 search，
+#   三条断言变红、lc.remember 校验目标直接抛 ValueError。这里固定两条假书签 + 本地文件查找短路，
+#   让 36 / 37 段在任何机器上结果一致（不依赖本机收藏夹 / 桌面文件）。
+_BM_FIXTURE = Path(_ROOT) / "Bookmarks.fixture.json"
+_BM_FIXTURE.write_text(json.dumps({
+    "roots": {"bookmark_bar": {"children": [
+        {"name": "抖音", "type": "url", "url": "https://www.douyin.com/"},
+        {"name": "B站", "type": "url", "url": "https://www.bilibili.com/"},
+    ]}},
+}, ensure_ascii=False), encoding="utf-8")
+toolsmod._bookmark_files = lambda: [str(_BM_FIXTURE)]
+toolsmod._search_local = lambda keyword: None
+check("★CI 确定性：打开类查找用固定书签夹具（不读本机收藏夹 / 桌面文件）",
+      toolsmod._bookmark_files() == [str(_BM_FIXTURE)]
+      and (toolsmod._bookmark_matches("抖音") or [{}])[0].get("target") == "https://www.douyin.com/"
+      and (toolsmod._bookmark_matches("B站") or [{}])[0].get("target") == "https://www.bilibili.com/"
+      and toolsmod._search_local("抖音") is None)
+
 _orig_perms = copy.deepcopy(toolsmod.get_permissions())
 try:
     toolsmod.apply_permissions(copy.deepcopy(_orig_perms))
